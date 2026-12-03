@@ -2,6 +2,10 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
+const ipv6_loopback = @import("ipv6_loopback.zig");
+const local_address = @import("local_address.zig");
+const tls_roots = @import("tls_roots.zig");
+const net_proxy = @import("net_proxy.zig");
 
 /// Long-lived HTTP client wrapper that keeps std's ConnectionPool alive
 /// across requests to one product origin. std already implements acquire,
@@ -22,8 +26,9 @@ pub const HttpPool = struct {
     setup_lock: std.Io.RwLock = .init,
     /// Pooled connections idle longer than this are closed instead of reused.
     /// std's pool has no liveness tracking; a gracefully-idle-closed
-    /// connection fails only when the next request reads from it, which lands
-    /// in the delivery-ambiguity retry path. Bounding idle age keeps that
+    /// connection fails only when the next request writes to it or reads its
+    /// head. `openRequest` reports reuse so the gateway client can resend that
+    /// request once on a fresh connection. Bounding idle age keeps that
     /// rare. One conservative timestamp is enough: the pool only gains free
     /// connections at noteActivity-stamped completions, so when
     /// now - last_activity > ttl every free connection is provably stale.
@@ -31,6 +36,10 @@ pub const HttpPool = struct {
     last_activity_ms: std.atomic.Value(i64) = .init(0),
     warm_started: std.atomic.Value(bool) = .init(false),
     warm_done: std.atomic.Value(bool) = .init(false),
+    /// Connection opens running on their own threads (src/gateway/client.zig
+    /// OpenJob). One a request walked away from may still be inside a
+    /// DNS lookup that never returns.
+    open_jobs: std.atomic.Value(u32) = .init(0),
     deinitialized: bool = false,
 
     pub const DestroyDisposition = enum {
@@ -40,30 +49,58 @@ pub const HttpPool = struct {
         /// pool is intentionally leaked; only reachable while a process is
         /// exiting or abandoning state, so the memory dies with the process.
         abandoned_warm_flight,
+        /// A connection open a request walked away from still owns the
+        /// client; the pool is leaked the same way.
+        abandoned_open_job,
     };
 
     pub fn init(alloc: std.mem.Allocator) HttpPool {
-        return .{ .client = .{ .allocator = alloc, .io = io_mod.getIo() } };
+        return .{ .client = net_proxy.newClient(alloc) };
     }
 
-    /// Tears the pool down. When a warm flight is still inside connect, waits
+    /// Tears the pool down. When a warm flight is still inside connect, or a
+    /// connection open a request walked away from is still running, waits
     /// briefly for it, then abandons rather than freeing memory the thread is
     /// using (only reachable on process-abandon paths).
     pub fn deinit(self: *HttpPool) DestroyDisposition {
         if (self.deinitialized) return .destroyed;
         self.deinitialized = true;
-        if (self.warm_started.load(.acquire) and !self.warm_done.load(.acquire)) {
-            var waited_ms: u64 = 0;
-            while (!self.warm_done.load(.acquire) and waited_ms < 500) : (waited_ms += 10) {
-                io_mod.sleep(10 * std.time.ns_per_ms);
-            }
-            if (!self.warm_done.load(.acquire)) {
-                debug_trace.logf("gateway", "pool_deinit result=abandoned_warm_flight", .{});
-                return .abandoned_warm_flight;
-            }
+        if (self.warm_started.load(.acquire) and !waitBriefly(self, warmFlightDone)) {
+            debug_trace.logf("gateway", "pool_deinit result=abandoned_warm_flight", .{});
+            return .abandoned_warm_flight;
+        }
+        if (!waitBriefly(self, openJobsDone)) {
+            debug_trace.logf("gateway", "pool_deinit result=abandoned_open_job jobs={d}", .{self.open_jobs.load(.acquire)});
+            return .abandoned_open_job;
         }
         self.client.deinit();
         return .destroyed;
+    }
+
+    /// Waits up to 500 ms for `done`; true when it came.
+    fn waitBriefly(self: *const HttpPool, comptime done: fn (*const HttpPool) bool) bool {
+        var waited_ms: u64 = 0;
+        while (!done(self) and waited_ms < 500) : (waited_ms += 10) {
+            io_mod.sleep(10 * std.time.ns_per_ms);
+        }
+        return done(self);
+    }
+
+    fn warmFlightDone(self: *const HttpPool) bool {
+        return self.warm_done.load(.acquire);
+    }
+
+    fn openJobsDone(self: *const HttpPool) bool {
+        return self.open_jobs.load(.acquire) == 0;
+    }
+
+    pub fn beginOpenJob(self: *HttpPool) void {
+        _ = self.open_jobs.fetchAdd(1, .acq_rel);
+    }
+
+    /// A job's last touch of the pool.
+    pub fn endOpenJob(self: *HttpPool) void {
+        _ = self.open_jobs.fetchSub(1, .acq_rel);
     }
 
     pub fn noteActivity(self: *HttpPool) void {
@@ -84,23 +121,19 @@ pub const HttpPool = struct {
     fn warm(self: *HttpPool, url: []const u8) void {
         const io = io_mod.getIo();
         const uri = std.Uri.parse(url) catch return;
-        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return;
-        if (protocol == .tls) {
-            // Client.connect skips the TLS preamble that Client.request
-            // performs; Tls.create requires ca_bundle loaded and now set.
-            self.ensureTlsReady() catch |err| {
-                debug_trace.logf("gateway", "pool_warm result=error stage=tls_init err={s}", .{@errorName(err)});
-                return;
-            };
-        }
+        // Client.connect skips the TLS preamble that Client.request performs;
+        // Tls.create requires the roots loaded and now set.
+        tls_roots.prepareClient(&self.client, uri) catch |err| {
+            debug_trace.logf("gateway", "pool_warm result=error stage=tls_init err={s}", .{@errorName(err)});
+            return;
+        };
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = std.Io.net.HostName.fromUri(uri, &host_buf) catch return;
-        const port: u16 = uri.port orelse defaultPort(protocol);
+        const to = ipv6_loopback.poolCriteria(uri, &host_buf) orelse return;
         const started = io_mod.milliTimestamp();
         const conn = conn: {
             self.setup_lock.lockSharedUncancelable(io);
             defer self.setup_lock.unlockShared(io);
-            break :conn self.client.connect(host, port, protocol) catch |err| {
+            break :conn net_proxy.connect(&self.client, to.host, to.port, to.protocol) catch |err| {
                 debug_trace.logf("gateway", "pool_warm result=error err={s}", .{@errorName(err)});
                 return;
             };
@@ -108,27 +141,6 @@ pub const HttpPool = struct {
         self.client.connection_pool.release(conn, io);
         self.noteActivity();
         debug_trace.logf("gateway", "pool_warm result=ok elapsed_ms={d}", .{io_mod.milliTimestamp() - started});
-    }
-
-    /// Mirrors the cert-bundle preamble of std.http.Client.request so direct
-    /// Client.connect calls are safe. Concurrent with real requests by lock.
-    fn ensureTlsReady(self: *HttpPool) !void {
-        const client = &self.client;
-        const io = client.io;
-        {
-            try client.ca_bundle_lock.lockShared(io);
-            defer client.ca_bundle_lock.unlockShared(io);
-            if (client.now != null) return;
-        }
-        var bundle: std.crypto.Certificate.Bundle = .empty;
-        defer bundle.deinit(client.allocator);
-        const now = std.Io.Clock.real.now(io);
-        bundle.rescan(client.allocator, io, now) catch return error.CertificateBundleLoadFailure;
-        try client.ca_bundle_lock.lock(io);
-        defer client.ca_bundle_lock.unlock(io);
-        if (client.now != null) return; // a concurrent request loaded it first
-        client.now = now;
-        std.mem.swap(std.crypto.Certificate.Bundle, &client.ca_bundle, &bundle);
     }
 
     /// Spawns the warmer on a detached thread, at most once per pool.
@@ -158,19 +170,71 @@ pub const HttpPool = struct {
     }
 
     /// Opens a request on the shared client with a current certificate
-    /// clock. The setup lock is held shared through connection setup; the
-    /// exclusive holder only stores a timestamp, so the wait is bounded.
+    /// clock, and reports whether it reuses an idle pooled connection, which
+    /// the server may have closed while it sat idle. When none is idle, std
+    /// may still reuse one that another request released in between; that
+    /// counts as fresh, so its failures are reported. The setup lock is held
+    /// shared through connection setup; the exclusive holder only stores a
+    /// timestamp, so the wait is bounded.
     pub fn openRequest(
         self: *HttpPool,
         method: std.http.Method,
         uri: std.Uri,
         options: std.http.Client.RequestOptions,
-    ) std.http.Client.RequestError!std.http.Client.Request {
+    ) (net_proxy.OpenError || tls_roots.PrepareError)!PooledRequest {
+        try tls_roots.prepareClient(&self.client, uri);
         self.refreshTlsClock();
         const io = self.client.io;
         self.setup_lock.lockSharedUncancelable(io);
         defer self.setup_lock.unlockShared(io);
-        return self.client.request(method, uri, options);
+        var pooled_options = options;
+        const idle = if (options.connection == null) self.takeIdleConnection(uri) else null;
+        if (idle) |connection| pooled_options.connection = connection;
+        const request = net_proxy.open(&self.client, method, uri, pooled_options) catch |err| {
+            if (idle) |connection| self.client.connection_pool.release(connection, io);
+            return err;
+        };
+        return .{ .request = request, .reused = idle != null };
+    }
+
+    /// Takes an idle pooled connection to the URI's origin. Returns null when
+    /// none is free or a proxy carries the request, in which case std connects
+    /// as usual. A connection whose local address left the machine, after a
+    /// network change, can never answer again, so it is closed instead.
+    fn takeIdleConnection(self: *HttpPool, uri: std.Uri) ?*std.http.Client.Connection {
+        var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
+        const criteria = ipv6_loopback.poolCriteria(uri, &host_buf) orelse return null;
+        const proxy = switch (criteria.protocol) {
+            .plain => self.client.http_proxy,
+            .tls => self.client.https_proxy,
+        };
+        if (proxy != null) return null;
+        const io = self.client.io;
+        while (true) {
+            const connection = (self.client.connection_pool.findConnection(io, criteria) catch |err| switch (err) {
+                error.Canceled => {
+                    io.recancel();
+                    return null;
+                },
+            }) orelse return null;
+            if (!addressGone(connection)) return connection;
+            self.destroyTaken(io, connection);
+            debug_trace.logf("gateway", "event=pool_drop_address_gone dropped=idle connection reason=its local address left the machine", .{});
+        }
+    }
+
+    fn addressGone(connection: *std.http.Client.Connection) bool {
+        const address = local_address.of(connection.stream_writer.stream.socket.handle) orelse return false;
+        return local_address.missing(address);
+    }
+
+    /// Destroys a connection `findConnection` returned, which sits on the
+    /// used list; destroy does not touch the lists.
+    fn destroyTaken(self: *HttpPool, io: std.Io, connection: *std.http.Client.Connection) void {
+        self.client.connection_pool.mutex.lockUncancelable(io);
+        self.client.connection_pool.used.remove(&connection.pool_node);
+        self.client.connection_pool.mutex.unlock(io);
+        connection.destroy(io);
     }
 
     /// std sets `client.now` once, when the CA bundle first loads, so a
@@ -195,18 +259,22 @@ pub const HttpPool = struct {
         const now = io_mod.milliTimestamp();
         const idle_ms = now - last;
         if (idle_ms <= self.ttl_ms) return;
+        const drained = self.closeIdleConnections(url);
+        // Refresh the stamp so a run of misses does not re-drain every call.
+        self.last_activity_ms.store(now, .release);
+        if (drained > 0) {
+            debug_trace.logf("gateway", "pool_drain_stale count={d} idle_ms={d} ttl_ms={d}", .{ drained, idle_ms, self.ttl_ms });
+        }
+    }
+
+    /// Closes every idle pooled connection to the URL's origin and returns
+    /// how many it closed.
+    pub fn closeIdleConnections(self: *HttpPool, url: []const u8) usize {
         const io = io_mod.getIo();
-        const uri = std.Uri.parse(url) catch return;
-        const protocol = std.http.Client.Protocol.fromUri(uri) orelse return;
+        const uri = std.Uri.parse(url) catch return 0;
         var host_buf: [std.Io.net.HostName.max_len]u8 = undefined;
-        const host = std.Io.net.HostName.fromUri(uri, &host_buf) catch return;
-        const port: u16 = uri.port orelse defaultPort(protocol);
-        const criteria: std.http.Client.ConnectionPool.Criteria = .{
-            .host = host,
-            .port = port,
-            .protocol = protocol,
-        };
-        var drained: usize = 0;
+        const criteria = ipv6_loopback.poolCriteria(uri, &host_buf) orelse return 0;
+        var closed: usize = 0;
         while (true) {
             // A cancelled drain stops early and leaves the cancellation pending.
             const conn = (self.client.connection_pool.findConnection(io, criteria) catch |err| switch (err) {
@@ -215,27 +283,17 @@ pub const HttpPool = struct {
                     break;
                 },
             }) orelse break;
-            // findConnection moves the connection to the used list; unlink it
-            // there before destroying, since destroy does not touch the lists.
-            self.client.connection_pool.mutex.lockUncancelable(io);
-            self.client.connection_pool.used.remove(&conn.pool_node);
-            self.client.connection_pool.mutex.unlock(io);
-            conn.destroy(io);
-            drained += 1;
+            self.destroyTaken(io, conn);
+            closed += 1;
         }
-        // Refresh the stamp so a run of misses does not re-drain every call.
-        self.last_activity_ms.store(now, .release);
-        if (drained > 0) {
-            debug_trace.logf("gateway", "pool_drain_stale count={d} idle_ms={d} ttl_ms={d}", .{ drained, idle_ms, self.ttl_ms });
-        }
+        return closed;
     }
+};
 
-    fn defaultPort(protocol: std.http.Client.Protocol) u16 {
-        return switch (protocol) {
-            .plain => 80,
-            .tls => 443,
-        };
-    }
+/// A request opened on the pool, and whether it reuses an idle connection.
+const PooledRequest = struct {
+    request: std.http.Client.Request,
+    reused: bool,
 };
 
 test "warm and drain tolerate malformed urls without touching the pool" {
@@ -305,9 +363,64 @@ test "openRequest advances a stale clock before connection setup" {
     const before = std.Io.Clock.real.now(zio);
 
     // The listen backlog completes the connect without any server accept.
-    var req = try pool.openRequest(.POST, try std.Uri.parse(url), .{});
-    defer req.deinit();
+    var opened = try pool.openRequest(.POST, try std.Uri.parse(url), .{});
+    defer opened.request.deinit();
     try std.testing.expect(pool.client.now.?.nanoseconds >= before.nanoseconds);
+    try std.testing.expect(!opened.reused);
+}
+
+test "openRequest reports a reused idle connection and returns it to the pool" {
+    const zio = io_mod.getIo();
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(zio, .{ .reuse_address = true });
+    defer server.deinit(zio);
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool = HttpPool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    // The listen backlog completes the connect without any server accept.
+    pool.warm(url);
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+    var opened = try pool.openRequest(.POST, uri, .{});
+    try std.testing.expect(opened.reused);
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+    opened.request.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+    try std.testing.expectEqual(@as(usize, 1), pool.closeIdleConnections(url));
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+    try std.testing.expectEqual(@as(usize, 0), pool.closeIdleConnections("not a url"));
+}
+
+test "plain http to [::1] opens on the IPv6 loopback, and its idle connection is warmed, reused and drained like any other" {
+    const zio = io_mod.getIo();
+    var server = try @import("testing_listener.zig").listenIpv6Loopback(zio);
+    defer server.deinit(zio);
+    const url = try std.testing.allocator.print("http://[::1]:{d}/v1/chat/completions", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool = HttpPool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+
+    // The listen backlog completes the connect without any server accept.
+    var first = try pool.openRequest(.POST, uri, .{});
+    try std.testing.expect(!first.reused);
+    first.request.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+    var second = try pool.openRequest(.POST, uri, .{});
+    try std.testing.expect(second.reused);
+    second.request.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pool.closeIdleConnections(url));
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+
+    pool.warm(url);
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
 }
 
 test "drain evicts a real parked connection past the TTL" {
@@ -329,4 +442,33 @@ test "drain evicts a real parked connection past the TTL" {
     pool.last_activity_ms.store(io_mod.milliTimestamp() - 1000, .release);
     _ = pool.clientFor(url);
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+}
+
+test "openRequest closes an idle connection whose local address left the machine" {
+    if (comptime !local_address.supported) return error.SkipZigTest;
+    const zio = io_mod.getIo();
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var server = try address.listen(zio, .{ .reuse_address = true });
+    defer server.deinit(zio);
+    const url = try std.testing.allocator.print("http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
+    defer std.testing.allocator.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool = HttpPool.init(std.testing.allocator);
+    defer _ = pool.deinit();
+    // The listen backlog completes the connect without any server accept.
+    pool.warm(url);
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+    local_address.test_missing = true;
+    var opened = pool.openRequest(.POST, uri, .{}) catch |err| {
+        local_address.test_missing = false;
+        return err;
+    };
+    local_address.test_missing = false;
+    // The idle connection was closed, and the request dialed a fresh one.
+    try std.testing.expect(!opened.reused);
+    try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+    opened.request.deinit();
+    try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
 }

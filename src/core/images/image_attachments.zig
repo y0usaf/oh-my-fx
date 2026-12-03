@@ -1,19 +1,31 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
+const agents = @import("../agents/agents.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const file_picker_path = @import("../input/file_picker_path.zig");
 const builtin = @import("builtin");
+const child_wait = @import("../shared/child_wait.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const display_width = @import("../shared/display_width.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const file_mutation_contract = @import("../tooling/file_mutation_contract.zig");
 const image_data = @import("image_data.zig");
+const image_route = @import("image_route.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
+const testing_pid = @import("../shared/testing_pid.zig");
 const png_downscale = @import("png_downscale.zig");
+const terminal_env = @import("../shared/terminal_env.zig");
 const types = @import("../shared/types.zig");
 const pathing = @import("../workspace/pathing.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 pub const max_image_bytes: usize = 20 * 1024 * 1024;
+/// The most images, and image bytes together, one libfx prompt holds: the
+/// limits `sdk/fx-sdk.js` takes a prompt within (`maxPromptImages` and
+/// `maxPromptImagesBytes`), which the core holds a prompt to as well.
+pub const max_libfx_prompt_images: usize = 8;
+pub const max_libfx_prompt_images_bytes: usize = 6 * 1024 * 1024;
 const max_encoded_image_bytes: usize = 5 * 1024 * 1024;
 pub const image_too_large_notice = "image exceeds the 20 MiB limit";
 pub const image_preparation_failed_notice = "Unable to prepare this image for upload. Use a smaller image.";
@@ -245,8 +257,10 @@ pub fn createTempSnapshotDir(alloc: std.mem.Allocator) ![]u8 {
     for (0..16) |_| {
         var suffix: u64 = undefined;
         io_mod.getIo().random(std.mem.asBytes(&suffix));
+        // Fixed width, so the model's note naming a snapshot here is the
+        // same length in every process.
         const path = try alloc.print(
-            "{s}/fx-image-snapshots-{x}",
+            "{s}/fx-image-snapshots-{x:0>16}",
             .{ temp_root, suffix },
         );
         errdefer alloc.free(path);
@@ -325,7 +339,7 @@ pub fn captureImageAttachmentForAdmission(
     app: *App,
     attachment: *types.ImageAttachment,
 ) !CaptureAdmissionResult {
-    App.captureImageAttachment(app, attachment) catch |err| {
+    App.captureImageAttachment(app, agents.screenAgentOf(app), attachment) catch |err| {
         const notice = captureRejectionNotice(err) orelse return err;
         if (comptime !@hasDecl(App, "writeDomainNotice")) return err;
         try app.writeDomainNotice(.{
@@ -382,7 +396,10 @@ pub fn captureImageSnapshotWithBudget(
     if (attachment.id == 0) return error.InvalidImageId;
     try budget.check();
 
-    var source = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), attachment.path, .{});
+    var source = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), attachment.path, .follow) catch |err| return switch (err) {
+        error.DurablePathUnsafe => error.NotRegularFile,
+        else => err,
+    };
     defer source.close(io_mod.getIo());
     const source_stat = try source.stat(io_mod.getIo());
     return captureImageSnapshotFromOpenFileWithBudget(
@@ -450,7 +467,7 @@ pub fn openVisionRegularFile(canonical_path: []const u8) !VisionRegularFile {
     if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
     if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
 
-    const fd = std.posix.openat(cwd.handle, canonical_path, flags, 0) catch |err| switch (err) {
+    const fd = io_mod.openat(cwd.handle, canonical_path, flags, 0) catch |err| switch (err) {
         error.NoDevice, error.SymLinkLoop, error.NotDir => return error.NotRegularFile,
         else => return err,
     };
@@ -757,6 +774,7 @@ fn streamSourceToFile(
         hasher.update(transfer_buffer[0..n]);
         try destination.writeStreamingAll(io_mod.getIo(), transfer_buffer[0..n]);
         written += n;
+        if (n < transfer_buffer.len) break;
     }
     try budget.check();
     try destination.sync(io_mod.getIo());
@@ -799,7 +817,7 @@ const SnapshotFileReader = struct {
 /// Cached header dimensions of immutable snapshots, keyed by snapshot digest.
 /// File size is checked again on each request. Keys are owned by the allocator
 /// passed alongside the cache.
-pub const AttachmentDimensionCache = std.StringHashMapUnmanaged(?image_data.Dimensions);
+pub const AttachmentDimensionCache = collections.StringArrayMap(?image_data.Dimensions);
 
 /// Pixel size of an attachment, or null when it cannot be read. Unreadable
 /// snapshots are reported where the request loads them.
@@ -809,18 +827,18 @@ fn attachmentDimensions(
     attachment: types.ImageAttachment,
 ) std.mem.Allocator.Error!?image_data.Dimensions {
     if (attachment.inline_data) |bytes| return image_data.imageDimensions(bytes);
-    const path = attachment.snapshot_path orelse return null;
-    const digest = attachment.snapshot_sha256 orelse return probeSnapshotDimensions(path);
+    const source = imageFile(attachment) orelse return null;
+    const digest = attachment.snapshot_sha256 orelse return probeSnapshotDimensions(source);
     if (cache.get(digest)) |cached| return cached;
-    const dimensions = probeSnapshotDimensions(path);
+    const dimensions = probeSnapshotDimensions(source);
     const key = try cache_alloc.dupe(u8, digest);
     errdefer cache_alloc.free(key);
     try cache.put(cache_alloc, key, dimensions);
     return dimensions;
 }
 
-fn probeSnapshotDimensions(path: []const u8) ?image_data.Dimensions {
-    var file = openSnapshotFileNoFollow(path) catch return null;
+fn probeSnapshotDimensions(source: ImageFile) ?image_data.Dimensions {
+    var file = source.open() catch return null;
     defer file.close(io_mod.getIo());
     const reader: SnapshotFileReader = .{ .file = file };
     return reader.dimensions();
@@ -828,11 +846,11 @@ fn probeSnapshotDimensions(path: []const u8) ?image_data.Dimensions {
 
 fn attachmentRawBytes(attachment: types.ImageAttachment) ?usize {
     if (attachment.inline_data) |bytes| return bytes.len;
-    const path = attachment.snapshot_path orelse return null;
-    var file = openSnapshotFileNoFollow(path) catch return null;
+    const source = imageFile(attachment) orelse return null;
+    var file = source.open() catch return null;
     defer file.close(io_mod.getIo());
     const stat = file.stat(io_mod.getIo()) catch return null;
-    if (stat.kind != .file or stat.nlink != 1) return null;
+    if (!source.accepts(stat)) return null;
     return std.math.cast(usize, stat.size);
 }
 
@@ -848,6 +866,107 @@ pub fn attachmentEncodedBytes(attachment: types.ImageAttachment) ?usize {
     return image_data.encodedImageBytes(size);
 }
 
+/// Leaves the images the session dropped out of a request, each with a note
+/// in its place, so no later projection or provider sees an image without
+/// bytes. Returns `messages` itself when none were dropped, otherwise a copy
+/// allocated in `arena`. History is not modified.
+pub fn withholdDroppedImages(arena: std.mem.Allocator, messages: []const types.ChatMessage) ![]const types.ChatMessage {
+    var result: ?[]types.ChatMessage = null;
+    for (messages, 0..) |message, index| {
+        if (message.tool_result_memory) |memory| {
+            var dropped_tools: usize = 0;
+            for (memory.tool_images) |image| {
+                if (image.droppedFromSession()) dropped_tools += 1;
+            }
+            if (dropped_tools > 0) {
+                const projected = result orelse try arena.dupe(types.ChatMessage, messages);
+                result = projected;
+                const kept = try arena.alloc(types.ToolImage, memory.tool_images.len - dropped_tools);
+                var next: usize = 0;
+                for (memory.tool_images) |image| {
+                    if (image.droppedFromSession()) continue;
+                    kept[next] = image;
+                    next += 1;
+                }
+                var withheld = memory;
+                withheld.tool_images = kept;
+                projected[index].tool_result_memory = withheld;
+                const notice = if (dropped_tools == 1)
+                    "[1 image from this result is no longer in this session, which keeps only its newest images.]\n"
+                else
+                    try arena.print("[{d} images from this result are no longer in this session, which keeps only its newest images.]\n", .{dropped_tools});
+                projected[index].content = try std.mem.concat(arena, u8, &.{ notice, message.content orelse "" });
+            }
+        }
+        var dropped: usize = 0;
+        for (message.images) |image| {
+            if (image.droppedFromSession()) dropped += 1;
+        }
+        if (dropped == 0) continue;
+        const projected = result orelse try arena.dupe(types.ChatMessage, messages);
+        result = projected;
+        const kept = try arena.alloc(types.ImageAttachment, message.images.len - dropped);
+        var notice: std.Io.Writer.Allocating = .init(arena);
+        var next: usize = 0;
+        for (message.images) |image| {
+            if (image.droppedFromSession()) {
+                notice.writer.print("[Image #{d} is no longer in this session, which keeps only its newest images.]\n", .{image.id}) catch return error.OutOfMemory;
+            } else {
+                kept[next] = image;
+                next += 1;
+            }
+        }
+        projected[index].images = kept;
+        projected[index].content = try std.mem.concat(arena, u8, &.{ notice.written(), projected[index].content orelse "" });
+    }
+    return result orelse messages;
+}
+
+/// Leaves the user images in `messages` out of a request when the image
+/// route core withholds earlier images (`held`), each with a note in its
+/// place that says why, so the model knows an image exists that it cannot
+/// see. The core fails a request whose images attached this turn have no
+/// route, so on that route every user image left is an earlier one. Images
+/// that go inline or through the vision tool are not withheld here, and
+/// images the session dropped stay for `withholdDroppedImages` to note.
+/// Returns `messages` itself when nothing is withheld, otherwise a copy
+/// allocated in `arena`. History is not modified.
+pub fn withholdEarlierImages(
+    arena: std.mem.Allocator,
+    messages: []const types.ChatMessage,
+    held: image_route.ToolImages,
+) ![]const types.ChatMessage {
+    const reason: []const u8 = switch (held) {
+        .none, .attached, .withheld_fallback => return messages,
+        .withheld_unknown => "fx could not confirm image input support for this model (the model is not listed in the model catalog, or the catalog is unavailable). It stays in this session and can be sent again once support is confirmed; until then, ask the user to describe it if you need it.",
+        .withheld_dead_end => "this model does not accept inline images and no vision fallback is available. Ask the user to describe it or switch to a vision-capable model if you need it.",
+    };
+    var result: ?[]types.ChatMessage = null;
+    for (messages, 0..) |message, index| {
+        var withheld: usize = 0;
+        for (message.images) |image| {
+            if (!image.droppedFromSession()) withheld += 1;
+        }
+        if (withheld == 0) continue;
+        const projected = result orelse try arena.dupe(types.ChatMessage, messages);
+        result = projected;
+        const dropped = try arena.alloc(types.ImageAttachment, message.images.len - withheld);
+        var notice: std.Io.Writer.Allocating = .init(arena);
+        var next: usize = 0;
+        for (message.images) |image| {
+            if (image.droppedFromSession()) {
+                dropped[next] = image;
+                next += 1;
+                continue;
+            }
+            notice.writer.print("[Image #{d} was not sent with this request: {s}]\n", .{ image.id, reason }) catch return error.OutOfMemory;
+        }
+        projected[index].images = dropped;
+        projected[index].content = try std.mem.concat(arena, u8, &.{ notice.written(), message.content orelse "" });
+    }
+    return result orelse messages;
+}
+
 fn writeWithheldAttachmentNotice(
     writer: *std.Io.Writer,
     attachment: types.ImageAttachment,
@@ -856,7 +975,7 @@ fn writeWithheldAttachmentNotice(
 ) std.Io.Writer.Error!void {
     if (dimensions) |size| {
         try writer.print("[Image #{d} not sent: {s} is {d}x{d} pixels. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, attachment.media_type, size.width, size.height, max_dimension });
-    } else if (attachment.source_ref != null and attachment.inline_data == null and attachment.snapshot_path == null) {
+    } else if (attachment.source_ref != null and attachment.inline_data == null and imageFile(attachment) == null) {
         try writer.print("[Image #{d} not sent: only a host source reference was supplied. This request permits at most {d} per side and 5 MiB encoded per image. ", .{ attachment.id, max_dimension });
     } else {
         try writer.print("[Image #{d} not sent: its dimensions could not be verified. ", .{attachment.id});
@@ -865,17 +984,15 @@ fn writeWithheldAttachmentNotice(
         try image_data.writeHostImageRecoveryNotice(writer, source_ref, max_dimension);
         return;
     }
-    if (attachment.inline_data == null) {
-        if (attachment.snapshot_path) |path| {
-            try writer.print("The original is saved at {s}. Use an available image tool to save a smaller copy to a new file", .{path});
-            // Snapshots are named .bin, which hides the type from tools
-            // that choose a decoder by file name.
-            if (mediaTypeExtension(attachment.media_type)) |extension| {
-                try writer.print(" ending in {s}", .{extension});
-            }
-            try writer.writeAll(", then read_file the copy. If no image tool is available, ask the user before installing one.]\n");
-            return;
+    if (savedImagePath(attachment)) |path| {
+        try writer.print("The original is saved at {s}. Use an available image tool to save a smaller copy to a new file", .{path});
+        // Saved files are named .bin or by their hash, which hides the type
+        // from tools that choose a decoder by file name.
+        if (mediaTypeExtension(attachment.media_type)) |extension| {
+            try writer.print(" ending in {s}", .{extension});
         }
+        try writer.writeAll(", then read_file the copy. If no image tool is available, ask the user before installing one.]\n");
+        return;
     }
     try writer.writeAll("No local image file is available; ask the user for a smaller copy.]\n");
 }
@@ -897,9 +1014,10 @@ pub const AttachmentProjection = struct {
     messages: []const types.ChatMessage,
 };
 
-/// Leaves unsafe attachments out of the request and gives the model a source
-/// path when one exists. History is not modified. `cache` and its keys use
-/// `cache_alloc` and should outlive the requests of one turn.
+/// Leaves unsafe attachments out of the request and gives the model the
+/// path of each one's saved copy (`savedImagePath`) when it has one.
+/// History is not modified. `cache` and its keys use `cache_alloc` and
+/// should outlive the requests of one turn.
 pub fn withholdOversizedAttachments(
     arena: std.mem.Allocator,
     cache_alloc: std.mem.Allocator,
@@ -933,6 +1051,221 @@ pub fn withholdOversizedAttachments(
         projected[index].content = try std.mem.concat(arena, u8, &.{ notice.written(), message.content orelse "" });
     }
     return .{ .messages = result orelse messages };
+}
+
+/// The file the model may open for `image`, or null: a session's blob
+/// (D89), otherwise the snapshot of an image not held inline. Inline bytes
+/// without a blob own the image, and a snapshot beside them lasts only as
+/// long as the process.
+pub fn savedImagePath(image: types.ImageAttachment) ?[]const u8 {
+    if (image.blob_path) |path| return path;
+    if (image.inline_data != null) return null;
+    return image.snapshot_path;
+}
+
+/// Names the saved file behind each image a request sends, so the model can
+/// open the image it sees with tools instead of searching the disk for it.
+/// Only the session's own copy is named, never the path the user attached
+/// from: that file can change after it was attached, and the copy holds
+/// the bytes the model sees (`savedImagePath`). Returns `messages` itself
+/// when no image has a saved file, otherwise a copy allocated in `arena`.
+/// History is not modified.
+pub fn noteAttachmentLocations(arena: std.mem.Allocator, messages: []const types.ChatMessage) ![]const types.ChatMessage {
+    var result: ?[]types.ChatMessage = null;
+    for (messages, 0..) |message, index| {
+        var notes: std.Io.Writer.Allocating = .init(arena);
+        for (message.images) |image| {
+            const path = savedImagePath(image) orelse continue;
+            writeSavedImageNote(&notes.writer, image, path) catch return error.OutOfMemory;
+            notes.writer.writeAll("\n") catch return error.OutOfMemory;
+        }
+        if (notes.written().len == 0) continue;
+        const projected = result orelse try arena.dupe(types.ChatMessage, messages);
+        result = projected;
+        projected[index].content = try std.mem.concat(arena, u8, &.{ notes.written(), message.content orelse "" });
+    }
+    return result orelse messages;
+}
+
+fn writeSavedImageNote(writer: *std.Io.Writer, image: types.ImageAttachment, path: []const u8) std.Io.Writer.Error!void {
+    // Quoted, because a home folder can hold spaces or brackets.
+    try writer.print("[Image #{d} ({s}) is saved at ", .{ image.id, image.media_type });
+    try text_utils.writeJsonCompact(path, writer);
+    try writer.writeAll(".]");
+}
+
+/// `catalog` with the saved file of each image in `saved`, matched by id: a
+/// turn's prompt images get theirs once the session saves them (D89), after
+/// the catalog was taken. Returns `catalog` itself when nothing changes,
+/// otherwise a copy in `arena` that borrows the rest of both.
+pub fn withSavedFiles(
+    arena: std.mem.Allocator,
+    catalog: []types.ImageAttachment,
+    saved: []const types.ImageAttachment,
+) std.mem.Allocator.Error![]types.ImageAttachment {
+    var result: ?[]types.ImageAttachment = null;
+    for (catalog, 0..) |image, index| {
+        if (image.blob_path != null) continue;
+        const match = findById(saved, image.id) orelse continue;
+        const blob = match.blob_path orelse continue;
+        const copy = result orelse try arena.dupe(types.ImageAttachment, catalog);
+        result = copy;
+        copy[index].blob_path = blob;
+    }
+    return result orelse catalog;
+}
+
+test "a catalog takes the saved file of each prompt image, by id, and keeps the rest" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var catalog = [_]types.ImageAttachment{
+        .{ .id = 1, .path = @constCast("/Users/example/old.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/s/blobs/old") },
+        .{ .id = 2, .path = @constCast("/Users/example/new.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("AAAA") },
+    };
+    const saved = [_]types.ImageAttachment{
+        .{ .id = 2, .path = @constCast("/Users/example/new.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/s/blobs/new") },
+    };
+    const named = try withSavedFiles(arena, &catalog, &saved);
+    try std.testing.expect(named.ptr != &catalog);
+    try std.testing.expectEqualStrings("/s/blobs/old", named[0].blob_path.?);
+    try std.testing.expectEqualStrings("/s/blobs/new", named[1].blob_path.?);
+    try std.testing.expectEqualStrings("/s/blobs/new", savedImagePath(named[1]).?);
+    try std.testing.expect(catalog[1].blob_path == null);
+    // Nothing saved, or nothing new: the catalog itself comes back.
+    try std.testing.expectEqual(@as([*]types.ImageAttachment, &catalog), (try withSavedFiles(arena, &catalog, &.{})).ptr);
+    try std.testing.expectEqual(named.ptr, (try withSavedFiles(arena, named, &saved)).ptr);
+}
+
+/// Gives each `[Image #N]` in `text` the saved file of image N in `catalog`,
+/// as the note each request gives the model (`noteAttachmentLocations`), so a
+/// subagent that reads the text can open the image its parent sees. A
+/// placeholder for an image `catalog` lacks, or one with no saved file, stays
+/// as written. Returns `text` itself when nothing changes, otherwise a copy
+/// allocated in `arena`.
+pub fn nameSavedImages(arena: std.mem.Allocator, text: []const u8, catalog: []const types.ImageAttachment) std.mem.Allocator.Error![]const u8 {
+    const opening = "[Image #";
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var copied: usize = 0;
+    var cursor: usize = 0;
+    var changed = false;
+    while (std.mem.findPos(u8, text, cursor, opening)) |start| {
+        const digits_start = start + opening.len;
+        var end = digits_start;
+        while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        cursor = digits_start;
+        if (end == digits_start or end >= text.len or text[end] != ']') continue;
+        const id = std.fmt.parseInt(usize, text[digits_start..end], 10) catch continue;
+        const image = findById(catalog, id) orelse continue;
+        const path = savedImagePath(image) orelse continue;
+        out.writer.writeAll(text[copied..start]) catch return error.OutOfMemory;
+        writeSavedImageNote(&out.writer, image, path) catch return error.OutOfMemory;
+        copied = end + 1;
+        cursor = copied;
+        changed = true;
+    }
+    if (!changed) return text;
+    out.writer.writeAll(text[copied..]) catch return error.OutOfMemory;
+    return out.written();
+}
+
+/// The catalog the placeholder tests read: two images with saved files and
+/// one held only inline, which has none.
+const placeholder_catalog = [_]types.ImageAttachment{
+    .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/a") },
+    .{ .id = 2, .path = @constCast("/Users/example/b.jpg"), .media_type = @constCast("image/jpeg"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/b \"q\"") },
+    .{ .id = 3, .path = @constCast("/Users/example/c.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("AAAA") },
+};
+
+/// Whether `text` holds a placeholder `nameSavedImages` names with
+/// `placeholder_catalog`, found the plain way: each `[Image #` with digits
+/// and `]` after it.
+fn holdsNamedPlaceholder(text: []const u8) bool {
+    var index: usize = 0;
+    while (std.mem.findPos(u8, text, index, "[Image #")) |start| {
+        index = start + 1;
+        var end = start + "[Image #".len;
+        const digits = end;
+        while (end < text.len and std.ascii.isDigit(text[end])) end += 1;
+        if (end == digits or end >= text.len or text[end] != ']') continue;
+        const id = std.fmt.parseInt(usize, text[digits..end], 10) catch continue;
+        if (id == 1 or id == 2) return true;
+    }
+    return false;
+}
+
+/// The laws of `nameSavedImages` on one text: the text itself comes back
+/// when it names no saved image; otherwise no such placeholder is left, each
+/// one grew by at most one note, and valid UTF-8 stays valid.
+fn checkNameSavedImages(text: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const named = try nameSavedImages(arena_state.allocator(), text, &placeholder_catalog);
+    const names = holdsNamedPlaceholder(text);
+    try std.testing.expectEqual(!names, named.ptr == text.ptr and named.len == text.len);
+    try std.testing.expect(!holdsNamedPlaceholder(named));
+    const longest_note = "[Image #00000000000000000001 (image/jpeg) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/b \\\"q\\\"\".]".len;
+    try std.testing.expect(named.len <= text.len + std.mem.count(u8, text, "[Image #") * longest_note);
+    if (std.unicode.utf8ValidateSlice(text)) try std.testing.expect(std.unicode.utf8ValidateSlice(named));
+}
+
+fn fuzzNameSavedImages(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len = smith.slice(&buffer);
+    try checkNameSavedImages(buffer[0..len]);
+}
+
+test "image placeholders in a message to a subagent keep their laws on fuzzed text" {
+    try std.testing.fuzz({}, fuzzNameSavedImages, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "Fix [Image #1] and [Image #2].",
+            "[Image #01][Image #3][Image #9][Image #]",
+            "[Image #[Image #2]] [Image #1 [Image #1",
+            "[Image #99999999999999999999] \xe2\x80\xae[Image #2]\x00",
+        }) ++ @import("fuzz_corpus").subagent_image_names.*),
+    });
+}
+
+test "every saved input of the subagent_image_names fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").subagent_image_names);
+}
+
+test "image placeholders keep their laws on seeded random text" {
+    var prng: std.Random.DefaultPrng = .init(20261201);
+    const random = prng.random();
+    const pieces = [_][]const u8{ "[Image #", "1", "2", "3", "01", "]", " ", "x", "\xe2\x80\xae", "\x00", "99999999999999999999", "[" };
+    var buffer: [256]u8 = undefined;
+    for (0..2000) |_| {
+        var len: usize = 0;
+        for (0..random.uintLessThan(usize, 16)) |_| {
+            const piece = pieces[random.uintLessThan(usize, pieces.len)];
+            if (len + piece.len > buffer.len) break;
+            @memcpy(buffer[len..][0..piece.len], piece);
+            len += piece.len;
+        }
+        try checkNameSavedImages(buffer[0..len]);
+    }
+}
+
+test "each placeholder of a saved image names its file, and every other text stays" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{
+        .{ .id = 4, .path = @constCast("/Users/example/shot.png"), .media_type = @constCast("image/png"), .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/ab\"c") },
+        .{ .id = 5, .path = @constCast("/Users/example/live.png"), .media_type = @constCast("image/png"), .inline_data = @constCast("AAAA") },
+    };
+    try std.testing.expectEqualStrings(
+        "see [Image #4 (image/png) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\\\"c\".], twice [Image #4 (image/png) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\\\"c\".]",
+        try nameSavedImages(arena, "see [Image #4], twice [Image #4]", &catalog),
+    );
+    // No saved file, an id the catalog lacks, and text that only looks like a
+    // placeholder all stay as written, and the text itself comes back.
+    const unchanged = "[Image #5] [Image #9] [Image #] [Image #4 [Image #x] [Image #4";
+    try std.testing.expectEqual(unchanged.ptr, (try nameSavedImages(arena, unchanged, &catalog)).ptr);
+    try std.testing.expectEqualStrings("[Image #9][Image #4 (image/png) is saved at \"/Users/example/.fx/sessions/v2/s/blobs/ab\\\"c\".]", try nameSavedImages(arena, "[Image #9][Image #4]", &catalog));
+    try std.testing.expectEqualStrings("", try nameSavedImages(arena, "", &catalog));
 }
 
 fn syncSnapshotDirectory(snapshot_dir: std.Io.Dir) !void {
@@ -1063,6 +1396,41 @@ fn openOrCreateSnapshotDirectoryNoFollow(path: []const u8) !std.Io.Dir {
     };
 }
 
+/// The file that holds an image's bytes when they are not inline: the blob
+/// its session saved it as (D89), or else its captured snapshot. Readers
+/// check the bytes against the image's digest either way.
+const ImageFile = struct {
+    path: []const u8,
+    /// A fork hard-links its source's blobs (D44), so a blob may have more
+    /// than one link. A snapshot in the shared temporary folder must have
+    /// only its own.
+    blob: bool,
+
+    /// Whether `stat` is a file this source may be read from.
+    fn accepts(source: ImageFile, stat: std.Io.File.Stat) bool {
+        return stat.kind == .file and (source.blob or stat.nlink == 1);
+    }
+
+    /// A blob is in fx's own private store, so the folders on its path are
+    /// opened as the path names them, symlinks and all. A snapshot in the
+    /// shared temporary folder has no symlink anywhere on its path. Neither
+    /// file may itself be a symlink.
+    fn open(source: ImageFile) !std.Io.File {
+        if (!source.blob) return openSnapshotFileNoFollow(source.path);
+        if (!std.Io.Dir.path.isAbsolute(source.path)) return error.ImageSnapshotPathUnsafe;
+        return io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), source.path, .no_follow) catch |err| switch (err) {
+            error.DurablePathUnsafe => error.ImageSnapshotPathUnsafe,
+            else => unsafeSnapshotPathError(err),
+        };
+    }
+};
+
+fn imageFile(attachment: types.ImageAttachment) ?ImageFile {
+    if (attachment.blob_path) |path| return .{ .path = path, .blob = true };
+    if (attachment.snapshot_path) |path| return .{ .path = path, .blob = false };
+    return null;
+}
+
 fn openSnapshotFileNoFollow(path: []const u8) !std.Io.File {
     if (!std.Io.Dir.path.isAbsolute(path)) return error.ImageSnapshotPathUnsafe;
     const parent_path = std.Io.Dir.path.dirname(path) orelse return error.ImageSnapshotPathUnsafe;
@@ -1071,11 +1439,39 @@ fn openSnapshotFileNoFollow(path: []const u8) !std.Io.File {
 
     var parent = try openDirectoryNoFollow(parent_path);
     defer parent.close(io_mod.getIo());
-    return parent.openFile(io_mod.getIo(), name, .{
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch |err| return unsafeSnapshotPathError(err);
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
+        return parent.openFile(io_mod.getIo(), name, .{
+            .allow_directory = false,
+            .follow_symlinks = false,
+            .resolve_beneath = true,
+        }) catch |err| return unsafeSnapshotPathError(err);
+    }
+
+    if (name.len > std.Io.Dir.max_name_bytes) return error.NameTooLong;
+
+    // Nonblocking open prevents a FIFO at the snapshot path from hanging until a writer opens it.
+    var flags: std.posix.O = .{
+        .ACCMODE = .RDONLY,
+        .NOFOLLOW = true,
+        .NONBLOCK = true,
+    };
+    if (@hasField(std.posix.O, "CLOEXEC")) flags.CLOEXEC = true;
+    if (@hasField(std.posix.O, "LARGEFILE")) flags.LARGEFILE = true;
+    if (@hasField(std.posix.O, "NOCTTY")) flags.NOCTTY = true;
+
+    const fd = io_mod.openat(parent.handle, name, flags, 0) catch |err| switch (err) {
+        error.NoDevice => return error.NotRegularFile,
+        else => return unsafeSnapshotPathError(err),
+    };
+    var file = std.Io.File{
+        .handle = fd,
+        .flags = .{ .nonblocking = true },
+    };
+    errdefer file.close(io_mod.getIo());
+    const stat = file.stat(io_mod.getIo()) catch |err| return unsafeSnapshotPathError(err);
+    if (stat.kind != .file) return error.NotRegularFile;
+    try makeVisionRegularFileBlocking(&file);
+    return file;
 }
 
 pub fn loadVerifiedSnapshot(
@@ -1100,15 +1496,15 @@ pub fn loadVerifiedSnapshot(
             .media_type = detected,
         };
     }
-    const path = attachment.snapshot_path orelse return error.MissingImageSnapshot;
+    const source = imageFile(attachment) orelse return error.MissingImageSnapshot;
     const expected = attachment.snapshot_sha256 orelse return error.MissingImageSnapshot;
     if (expected.len != snapshot_digest_hex_len) return error.InvalidImageSnapshotDigest;
     try budget.check();
 
-    var file = try openSnapshotFileNoFollow(path);
+    var file = try source.open();
     defer file.close(io_mod.getIo());
     const stat = try file.stat(io_mod.getIo());
-    if (stat.kind != .file or stat.nlink != 1) return error.NotRegularFile;
+    if (!source.accepts(stat)) return error.NotRegularFile;
     const size = std.math.cast(usize, stat.size) orelse return error.ImageTooLarge;
     if (size > max_image_bytes) return error.ImageTooLarge;
 
@@ -1126,6 +1522,11 @@ pub fn loadVerifiedSnapshot(
         if (n > max_image_bytes - bytes.items.len) return error.ImageTooLarge;
         try bytes.appendSlice(alloc, transfer_buf[0..n]);
         hasher.update(transfer_buf[0..n]);
+        if (n < transfer_buf.len) {
+            // The loop top's budget check would run before the read that shows the end; this check takes its place.
+            try budget.check();
+            break;
+        }
     }
     var actual: [Sha256.digest_length]u8 = undefined;
     hasher.final(&actual);
@@ -1141,11 +1542,66 @@ pub fn loadVerifiedSnapshot(
     };
 }
 
+/// Streams a captured snapshot file to check existence, regular-file safety,
+/// media type header, and SHA-256 without retaining file bytes in memory.
+pub fn verifySnapshotFile(
+    snapshot_path: []const u8,
+    expected_sha256: []const u8,
+    expected_media_type: []const u8,
+) bool {
+    verifySnapshotFileErr(snapshot_path, expected_sha256, expected_media_type) catch return false;
+    return true;
+}
+
+fn verifySnapshotFileErr(
+    snapshot_path: []const u8,
+    expected_sha256: []const u8,
+    expected_media_type: []const u8,
+) !void {
+    if (expected_sha256.len != snapshot_digest_hex_len) return error.InvalidImageSnapshotDigest;
+    var file = try openSnapshotFileNoFollow(snapshot_path);
+    defer file.close(io_mod.getIo());
+    const stat = try file.stat(io_mod.getIo());
+    if (stat.kind != .file or stat.nlink != 1) return error.NotRegularFile;
+    const size = std.math.cast(usize, stat.size) orelse return error.ImageTooLarge;
+    if (size == 0 or size > max_image_bytes) return error.ImageTooLarge;
+
+    var hasher = Sha256.init(.{});
+    var read_buf: [8192]u8 = undefined;
+    var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
+    var transfer_buf: [transfer_buffer_bytes]u8 = undefined;
+    var header_buf: [64]u8 = undefined;
+    var header_len: usize = 0;
+    var total_read: usize = 0;
+    while (true) {
+        const n = try reader.interface.readSliceShort(&transfer_buf);
+        if (n == 0) break;
+        if (n > max_image_bytes - total_read) return error.ImageTooLarge;
+        if (header_len < header_buf.len) {
+            const take = @min(n, header_buf.len - header_len);
+            @memcpy(header_buf[header_len .. header_len + take], transfer_buf[0..take]);
+            header_len += take;
+        }
+        total_read += n;
+        hasher.update(transfer_buf[0..n]);
+        if (n < transfer_buf.len) break;
+    }
+    var actual: [Sha256.digest_length]u8 = undefined;
+    hasher.final(&actual);
+    const actual_hex = std.fmt.bytesToHex(actual, .lower);
+    if (!std.mem.eql(u8, actual_hex[0..], expected_sha256)) return error.ImageSnapshotCorrupt;
+    const detected = detectMediaTypeFromBytes(header_buf[0..header_len]) orelse
+        return error.UnsupportedImageType;
+    if (!std.mem.eql(u8, detected, expected_media_type)) return error.ImageSnapshotMediaTypeMismatch;
+}
+
 /// Keeps a captured snapshot's verified bytes on the attachment itself, as
 /// an in-memory capture does, so durable serializers save them with the
-/// turn: a v2 session keeps its prompt images inside the user's item (D44).
-/// The capture still went through the platform resizer; its temporary
-/// snapshot file stays until the process's snapshot folder is removed.
+/// turn: a v2 session, which is not on disk at capture (D44), saves them as
+/// its own blob when the turn starts, or inside the user's item when it
+/// cannot (D89). The capture still went through the platform resizer; its
+/// temporary snapshot file stays until the process's snapshot folder is
+/// removed.
 pub fn inlineCapturedSnapshot(alloc: std.mem.Allocator, attachment: *types.ImageAttachment) !void {
     if (attachment.inline_data != null) return;
     const verified = try loadVerifiedSnapshot(alloc, attachment.*, .{});
@@ -1158,13 +1614,33 @@ pub fn inlineCapturedSnapshots(alloc: std.mem.Allocator, attachments: []types.Im
 }
 
 /// Returns a new attachment with independently owned snapshot bytes for `new_id`.
-/// The source snapshot remains owned by the caller.
+/// The source snapshot remains owned by the caller. An image whose bytes are
+/// inline or in its session's blob is those bytes (D84), so its clone
+/// carries them inline and writes no file: a saved session then saves it as
+/// a blob as it does any prompt image, where a copy in the process's
+/// temporary folder would be gone once fx exits (D89).
 pub fn cloneVerifiedImageAttachment(
     alloc: std.mem.Allocator,
     attachment: types.ImageAttachment,
     new_id: usize,
 ) !types.ImageAttachment {
     if (new_id == 0) return error.InvalidImageId;
+    if (attachment.inline_data != null or attachment.blob_path != null) {
+        const digest = attachment.snapshot_sha256 orelse return error.MissingImageSnapshot;
+        var verified = try loadVerifiedSnapshot(alloc, attachment, .{});
+        errdefer verified.deinit(alloc);
+        const path = try alloc.dupe(u8, attachment.path);
+        errdefer alloc.free(path);
+        const media_type = try alloc.dupe(u8, verified.media_type);
+        errdefer alloc.free(media_type);
+        return .{
+            .id = new_id,
+            .path = path,
+            .media_type = media_type,
+            .snapshot_sha256 = try alloc.dupe(u8, digest),
+            .inline_data = verified.bytes,
+        };
+    }
     const source_snapshot_path = attachment.snapshot_path orelse
         return error.MissingImageSnapshot;
     const snapshot_dir = std.Io.Dir.path.dirname(source_snapshot_path) orelse
@@ -1177,7 +1653,7 @@ pub fn cloneVerifiedImageAttachment(
     );
 }
 
-pub fn copyVerifiedImageAttachmentToDir(
+fn copyVerifiedImageAttachmentToDir(
     alloc: std.mem.Allocator,
     attachment: types.ImageAttachment,
     new_id: usize,
@@ -1704,7 +2180,7 @@ pub fn writeVerifiedImageFilePartJsonWithBudget(
     while (offset < snapshot.bytes.len) {
         try budget.check();
         const end = @min(offset + 3 * 1024, snapshot.bytes.len);
-        try std.base64.standard.Encoder.encodeWriter(writer, snapshot.bytes[offset..end]);
+        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, snapshot.bytes[offset..end]);
         offset = end;
     }
 
@@ -1783,8 +2259,48 @@ pub const ClipboardImageAttachment = struct {
     }
 };
 
-pub fn loadClipboardImageAttachment(alloc: std.mem.Allocator) !ClipboardImageAttachment {
-    if (builtin.target.os.tag != .macos) return error.Unsupported;
+/// Whether fx can read the clipboard image itself, which only a local macOS
+/// session can. Over SSH, `osascript` would read the clipboard of the machine
+/// fx runs on, not the user's; the terminal must send the image instead.
+pub fn nativeClipboardImageReadable() bool {
+    return builtin.target.os.tag == .macos and !terminal_env.sshSession();
+}
+
+/// Stores clipboard image bytes, such as the PNG a terminal sent, the same way
+/// `loadClipboardImageAttachment` stores what it reads: as a temporary source
+/// that insertion snapshots and then removes. The caller owns the result.
+pub fn clipboardImageAttachmentFromBytes(alloc: std.mem.Allocator, bytes: []const u8) !ClipboardImageAttachment {
+    if (bytes.len > max_image_bytes) return error.ImageTooLarge;
+    const source_dir = try createTempSnapshotDir(alloc);
+    errdefer {
+        cleanupSnapshotDir(source_dir);
+        alloc.free(source_dir);
+    }
+    const temp_path = try std.Io.Dir.path.join(alloc, &.{ source_dir, "clipboard.png" });
+    defer alloc.free(temp_path);
+    {
+        var file = try std.Io.Dir.createFileAbsolute(io_mod.getIo(), temp_path, .{
+            .exclusive = true,
+            .permissions = std.Io.File.Permissions.fromMode(0o600),
+        });
+        defer file.close(io_mod.getIo());
+        try file.writeStreamingAll(io_mod.getIo(), bytes);
+    }
+    return .{
+        .attachment = try loadImageAttachment(alloc, temp_path),
+        .source_dir = source_dir,
+    };
+}
+
+/// Exports the clipboard image with osascript into a temp folder and loads
+/// it. osascript can take seconds on a large image, so this runs off the
+/// input loop (`clipboard_read.zig`), and `budget` stops it: a set cancel
+/// flag or a passed deadline kills osascript within one poll and returns
+/// `error.Cancelled` or `error.TimedOut`. Over SSH the callers ask the
+/// terminal instead (`nativeClipboardImageReadable`), so this never runs there.
+pub fn loadClipboardImageAttachment(alloc: std.mem.Allocator, budget: CaptureBudget) !ClipboardImageAttachment {
+    if (comptime builtin.target.os.tag != .macos) return error.Unsupported;
+    try budget.check();
 
     const source_dir = try createTempSnapshotDir(alloc);
     errdefer {
@@ -1806,35 +2322,67 @@ pub fn loadClipboardImageAttachment(alloc: std.mem.Allocator) !ClipboardImageAtt
     defer alloc.free(write_script);
 
     const argv = [_][]const u8{ "osascript", "-e", write_script };
-    const result = try std.process.run(alloc, io_mod.getIo(), .{
-        .argv = &argv,
-        .stdout_limit = .limited(1024),
-        .stderr_limit = .limited(4096),
-    });
-    defer alloc.free(result.stdout);
-    defer alloc.free(result.stderr);
-
-    switch (result.term) {
-        .exited => |code| if (code == 0) {
-            const attachment = try loadImageAttachment(alloc, temp_path);
-            return .{
-                .attachment = attachment,
-                .source_dir = source_dir,
-            };
-        },
-        else => {},
+    if (try runBoundedChild(&argv, budget)) {
+        const attachment = try loadImageAttachment(alloc, temp_path);
+        return .{
+            .attachment = attachment,
+            .source_dir = source_dir,
+        };
     }
 
     return error.NoClipboardImage;
 }
 
+const bounded_child_poll_ns: u64 = 10 * std.time.ns_per_ms;
+
+/// Runs `argv` with no standard streams and returns whether it exited 0.
+/// It polls the child rather than blocking in wait, so `budget` is checked
+/// every `bounded_child_poll_ns`: a set cancel flag or a passed deadline kills
+/// the child with SIGKILL, reaps it, then returns `error.Cancelled` or
+/// `error.TimedOut`.
+fn runBoundedChild(argv: []const []const u8, budget: CaptureBudget) !bool {
+    const zio = io_mod.getIo();
+    var child = try std.process.spawn(zio, .{
+        .argv = argv,
+        .stdin = .ignore,
+        .stdout = .ignore,
+        .stderr = .ignore,
+    });
+    // SIGKILLs and reaps the child on every exit that has not reaped it yet.
+    defer child_wait.killAndReap(&child, "clipboard image read");
+    const pid = child.id orelse return error.ProcessNotFound;
+    while (true) {
+        var status: c_int = 0;
+        const reaped = std.c.waitpid(pid, &status, std.c.W.NOHANG);
+        if (reaped == pid) {
+            // Reaped here, so the pid may be reused: kill must not touch it.
+            child.id = null;
+            const code: u32 = @bitCast(status);
+            return std.c.W.IFEXITED(code) and std.c.W.EXITSTATUS(code) == 0;
+        }
+        if (reaped == -1 and std.posix.errno(-1) != .INTR) {
+            child.id = null;
+            return error.ProcessNotFound;
+        }
+        budget.check() catch |err| {
+            debug_trace.logf("images", "event=clipboard_export_stopped reason={s}", .{@errorName(err)});
+            return err;
+        };
+        io_mod.sleep(bounded_child_poll_ns);
+    }
+}
+
 fn readImageHeaderBytes(path: []const u8, out: []u8) ![]const u8 {
     const zio = io_mod.getIo();
-    var file = try std.Io.Dir.openFileAbsolute(zio, path, .{});
+    // A FIFO, or a link to one, is refused before it opens, so loading an
+    // image path cannot wait for a writer.
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), path, .follow) catch |err| return switch (err) {
+        error.DurablePathUnsafe => error.NotRegularFile,
+        else => err,
+    };
     defer file.close(zio);
 
     const stat = try file.stat(zio);
-    if (stat.kind != .file) return error.NotRegularFile;
     if (stat.size > max_image_bytes) return error.ImageTooLarge;
     return readImageHeaderFromFile(&file, @intCast(stat.size), out);
 }
@@ -2375,6 +2923,51 @@ test "expandPlaceholdersWithBadges maps cursor through badge expansion" {
         defer out.deinit();
         const r = try expandPlaceholdersWithBadges(alloc, &out.writer, "[Image #1]X", &images, 11);
         try std.testing.expectEqual(@as(?usize, out.written().len), r.cursor_out);
+    }
+}
+
+test "FXC-2597: streamSourceToFile and verifySnapshotFileErr read each transfer chunk edge" {
+    const alloc = std.testing.allocator;
+    const png_magic = "\x89PNG\r\n\x1a\n";
+    const media_type = detectMediaTypeFromBytes(png_magic) orelse return error.TestUnexpectedResult;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "empty.png", .data = "" });
+    var empty = try tmp.dir.openFile(io_mod.getIo(), "empty.png", .{});
+    defer empty.close(io_mod.getIo());
+    try std.testing.expectError(
+        error.UnsupportedImageType,
+        streamSourceToFile(&empty, tmp.dir, "empty-snapshot.tmp", transfer_buffer_bytes * 3, .{}),
+    );
+
+    const bytes = try alloc.alloc(u8, transfer_buffer_bytes + 1);
+    defer alloc.free(bytes);
+    @memset(bytes, 'p');
+    @memcpy(bytes[0..png_magic.len], png_magic);
+    const sizes = [_]usize{ transfer_buffer_bytes - 1, transfer_buffer_bytes, transfer_buffer_bytes + 1 };
+    for (sizes) |size| {
+        try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "source.png", .data = bytes[0..size] });
+        var source = try tmp.dir.openFile(io_mod.getIo(), "source.png", .{});
+        defer source.close(io_mod.getIo());
+        const dest_name = try alloc.print("snapshot-{d}.tmp", .{size});
+        defer alloc.free(dest_name);
+        const metadata = try streamSourceToFile(&source, tmp.dir, dest_name, transfer_buffer_bytes * 3, .{});
+        try std.testing.expectEqual(size, metadata.size_bytes);
+        try std.testing.expectEqualStrings(media_type, metadata.media_type);
+
+        var hasher = Sha256.init(.{});
+        hasher.update(bytes[0..size]);
+        var digest: [Sha256.digest_length]u8 = undefined;
+        hasher.final(&digest);
+        const expected_hex = std.fmt.bytesToHex(digest, .lower);
+        try std.testing.expectEqualStrings(&expected_hex, metadata.digest_hex[0..]);
+
+        const dest_path = try std.Io.Dir.path.join(alloc, &.{ root, dest_name });
+        defer alloc.free(dest_path);
+        try verifySnapshotFileErr(dest_path, &expected_hex, media_type);
     }
 }
 
@@ -3058,6 +3651,284 @@ test "capture keeps a byte-oversized original for request recovery" {
     try std.testing.expectEqual(@as(usize, 1), try countSnapshotFiles(snapshot_dir));
 }
 
+test "requests leave out images the session dropped, each with a note" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const digest = text_utils.repeat("a", 64);
+    const images = [_]types.ImageAttachment{
+        .{ .id = 1, .path = @constCast("inline://image-1"), .media_type = @constCast("image/png"), .snapshot_sha256 = @constCast(digest) },
+        .{ .id = 2, .path = @constCast("inline://image-2"), .media_type = @constCast("image/png"), .snapshot_sha256 = @constCast(digest), .inline_data = @constCast("png") },
+    };
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "[Image #1] [Image #2]", .images = &images },
+        .{ .role = .assistant, .content = "ok" },
+    };
+    const projected = try withholdDroppedImages(arena, &messages);
+    try std.testing.expectEqual(@as(usize, 1), projected[0].images.len);
+    try std.testing.expectEqual(@as(usize, 2), projected[0].images[0].id);
+    try std.testing.expectEqualStrings("[Image #1 is no longer in this session, which keeps only its newest images.]\n[Image #1] [Image #2]", projected[0].content.?);
+    // A request without dropped images passes through untouched.
+    const kept = [_]types.ChatMessage{.{ .role = .user, .content = "[Image #2]", .images = images[1..] }};
+    try std.testing.expect((try withholdDroppedImages(arena, &kept)).ptr == (&kept).ptr);
+}
+
+test "requests leave out earlier images the route cannot carry, each with a note" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const digest = text_utils.repeat("a", 64);
+    const images = [_]types.ImageAttachment{
+        .{ .id = 1, .path = @constCast("inline://image-1"), .media_type = @constCast("image/png"), .snapshot_sha256 = @constCast(digest), .inline_data = @constCast("png") },
+        .{ .id = 2, .path = @constCast("inline://image-2"), .media_type = @constCast("image/png"), .snapshot_sha256 = @constCast(digest) },
+    };
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "Look at [Image #1] [Image #2]", .images = &images },
+        .{ .role = .assistant, .content = "It shows a logo." },
+        .{ .role = .user, .content = "Testing" },
+    };
+    const unknown = try withholdEarlierImages(arena, &messages, .withheld_unknown);
+    // Image 1 leaves as a note; image 2, which the session dropped, stays for
+    // withholdDroppedImages.
+    try std.testing.expectEqual(@as(usize, 1), unknown[0].images.len);
+    try std.testing.expectEqual(@as(usize, 2), unknown[0].images[0].id);
+    try std.testing.expect(std.mem.startsWith(u8, unknown[0].content.?, "[Image #1 was not sent with this request: fx could not confirm image input support for this model"));
+    try std.testing.expect(std.mem.endsWith(u8, unknown[0].content.?, "]\nLook at [Image #1] [Image #2]"));
+    try std.testing.expect(unknown[2].content.?.ptr == messages[2].content.?.ptr);
+    try std.testing.expectEqual(@as(usize, 2), messages[0].images.len);
+
+    const dead_end = try withholdEarlierImages(arena, &messages, .withheld_dead_end);
+    try std.testing.expect(std.mem.find(u8, dead_end[0].content.?, "no vision fallback is available") != null);
+
+    for ([_]image_route.ToolImages{ .none, .attached, .withheld_fallback }) |held| {
+        try std.testing.expect((try withholdEarlierImages(arena, &messages, held)).ptr == (&messages).ptr);
+    }
+}
+
+/// Draws for `driveWithholdEarlierImages` from a fuzzer, with one hash per
+/// draw site so the fuzzer tells the draws apart.
+const EarlierImageFuzzDraws = struct {
+    smith: *std.testing.Smith,
+
+    fn below(self: EarlierImageFuzzDraws, n: usize, site: u32) usize {
+        return self.smith.indexWithHash(n, site);
+    }
+
+    fn flag(self: EarlierImageFuzzDraws, site: u32) bool {
+        return self.smith.valueWithHash(bool, site);
+    }
+};
+
+/// Draws for `driveWithholdEarlierImages` from a seeded generator.
+const EarlierImageSeededDraws = struct {
+    random: std.Random,
+
+    fn below(self: EarlierImageSeededDraws, n: usize, _: u32) usize {
+        return self.random.uintLessThan(usize, n);
+    }
+
+    fn flag(self: EarlierImageSeededDraws, _: u32) bool {
+        return self.random.boolean();
+    }
+};
+
+/// Builds a history that `draws` chooses, with images the session holds and
+/// images it dropped, projects it under one held-images value, and checks
+/// what every projection must keep.
+fn driveWithholdEarlierImages(draws: anytype) !void {
+    const max_messages = 6;
+    const max_images = 3;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const digest = text_utils.repeat("a", 64);
+    const roles = [_]types.ChatRole{ .user, .assistant, .tool };
+    var images: [max_messages][max_images]types.ImageAttachment = undefined;
+    var image_counts: [max_messages]usize = undefined;
+    var messages: [max_messages]types.ChatMessage = undefined;
+    const count = draws.below(max_messages + 1, 1);
+    for (messages[0..count], 0..) |*message, index| {
+        image_counts[index] = draws.below(max_images + 1, 2);
+        for (images[index][0..image_counts[index]]) |*image| {
+            image.* = .{
+                .id = 1 + draws.below(9, 3),
+                .path = @constCast("inline://image"),
+                .media_type = @constCast("image/png"),
+                .snapshot_sha256 = @constCast(digest),
+                // Without bytes and with a digest, the session dropped it.
+                .inline_data = if (draws.flag(4)) null else @constCast("png"),
+            };
+        }
+        message.* = .{
+            .role = roles[draws.below(roles.len, 5)],
+            .content = if (draws.flag(6)) null else "text",
+            .images = images[index][0..image_counts[index]],
+        };
+    }
+    const kinds = [_]image_route.ToolImages{ .none, .attached, .withheld_fallback, .withheld_dead_end, .withheld_unknown };
+    const held = kinds[draws.below(kinds.len, 7)];
+    const source = messages[0..count];
+    const projected = try withholdEarlierImages(arena, source, held);
+
+    try std.testing.expectEqual(count, projected.len);
+    const withholds = held == .withheld_unknown or held == .withheld_dead_end;
+    var withheld_any = false;
+    for (source, projected, 0..) |before, after, index| {
+        // History is not modified.
+        try std.testing.expectEqual(image_counts[index], before.images.len);
+        var held_here: usize = 0;
+        for (before.images) |image| {
+            if (!image.droppedFromSession()) held_here += 1;
+        }
+        if (!withholds or held_here == 0) {
+            try std.testing.expect(after.images.ptr == before.images.ptr and after.images.len == before.images.len);
+            try std.testing.expectEqual(before.content, after.content);
+            continue;
+        }
+        withheld_any = true;
+        // No image the session holds reaches the request; dropped ones stay.
+        try std.testing.expectEqual(before.images.len - held_here, after.images.len);
+        for (after.images) |image| try std.testing.expect(image.droppedFromSession());
+        // One note per withheld image, ahead of the unchanged text.
+        const content = after.content orelse return error.TestUnexpectedResult;
+        try std.testing.expect(std.mem.endsWith(u8, content, before.content orelse ""));
+        try std.testing.expectEqual(held_here, std.mem.count(u8, content, " was not sent with this request: "));
+        for (before.images) |image| {
+            if (image.droppedFromSession()) continue;
+            var buffer: [64]u8 = undefined;
+            const note = try std.mem.print(&buffer, "[Image #{d} was not sent with this request: ", .{image.id});
+            try std.testing.expect(std.mem.find(u8, content, note) != null);
+        }
+    }
+    if (!withheld_any) try std.testing.expect(projected.ptr == source.ptr);
+}
+
+fn fuzzWithholdEarlierImages(_: void, smith: *std.testing.Smith) !void {
+    try driveWithholdEarlierImages(EarlierImageFuzzDraws{ .smith = smith });
+}
+
+test "earlier images withheld from a request always leave a note" {
+    try std.testing.fuzz({}, fuzzWithholdEarlierImages, .{
+        // Empty input draws the smallest values: a request with no messages.
+        .corpus = &(.{""} ++ @import("fuzz_corpus").earlier_image_notes.*),
+    });
+}
+
+test "earlier images withheld from seeded random histories always leave a note" {
+    var prng: std.Random.DefaultPrng = .init(20261022);
+    for (0..2000) |_| try driveWithholdEarlierImages(EarlierImageSeededDraws{ .random = prng.random() });
+}
+
+test "requests name the saved file of each attached image, never its source" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "Clean Shot.png", .data = &image_data.testPngHeader(10, 10) });
+    const source_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "Clean Shot.png");
+    defer alloc.free(source_path);
+    const attached = try testCapturedAttachment(alloc, &tmp, source_path, 1, "image/png");
+    defer types.freeImageAttachment(alloc, attached);
+    // A pasted image shows its own snapshot.
+    var pasted = attached;
+    pasted.id = 2;
+    pasted.path = attached.snapshot_path.?;
+    // Recalling a prompt saves another snapshot of the same bytes.
+    const recalled_file = try cloneVerifiedImageAttachment(alloc, attached, 3);
+    defer discardImageAttachment(alloc, recalled_file);
+    const recalled_paste = try cloneVerifiedImageAttachment(alloc, pasted, 4);
+    defer discardImageAttachment(alloc, recalled_paste);
+    // Inline bytes own the image, and any snapshot beside them is temporary.
+    var inline_bytes = attached;
+    inline_bytes.id = 5;
+    inline_bytes.inline_data = @constCast("png");
+    const in_memory: types.ImageAttachment = .{ .id = 6, .path = @constCast("inline://image-6"), .media_type = @constCast("image/png"), .snapshot_sha256 = attached.snapshot_sha256, .inline_data = @constCast("png") };
+    // A v2 session's image keeps its bytes inline and is saved as its blob
+    // (D89); the note names the blob, never the temporary snapshot.
+    var in_blob = inline_bytes;
+    in_blob.id = 7;
+    in_blob.blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/0123abcd");
+
+    const images = [_]types.ImageAttachment{ attached, pasted, recalled_file, recalled_paste, inline_bytes, in_memory, in_blob };
+    const prompt = "[Image #1] [Image #2] [Image #3] [Image #4] [Image #5] [Image #6] [Image #7]";
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = prompt, .images = &images },
+        .{ .role = .assistant, .content = "ok" },
+    };
+    const projected = try noteAttachmentLocations(arena, &messages);
+
+    const expected = try arena.print(
+        "[Image #1 (image/png) is saved at \"{s}\".]\n" ++
+            "[Image #2 (image/png) is saved at \"{s}\".]\n" ++
+            "[Image #3 (image/png) is saved at \"{s}\".]\n" ++
+            "[Image #4 (image/png) is saved at \"{s}\".]\n" ++
+            "[Image #7 (image/png) is saved at \"{s}\".]\n" ++
+            prompt,
+        .{ attached.snapshot_path.?, attached.snapshot_path.?, recalled_file.snapshot_path.?, recalled_paste.snapshot_path.?, in_blob.blob_path.? },
+    );
+    try std.testing.expectEqualStrings(expected, projected[0].content.?);
+    try std.testing.expect(std.mem.find(u8, projected[0].content.?, source_path) == null);
+    try std.testing.expectEqual(@as(usize, 7), projected[0].images.len);
+    try std.testing.expectEqualStrings("ok", projected[1].content.?);
+    try std.testing.expectEqualStrings(prompt, messages[0].content.?);
+    // A request whose images have no saved file passes through untouched.
+    const unsaved = [_]types.ChatMessage{.{ .role = .user, .content = "[Image #5] [Image #6]", .images = images[4..6] }};
+    try std.testing.expect((try noteAttachmentLocations(arena, &unsaved)).ptr == (&unsaved).ptr);
+}
+
+test "temporary snapshot folders have names of one length" {
+    const alloc = std.testing.allocator;
+    for (0..8) |_| {
+        const path = try createTempSnapshotDir(alloc);
+        defer alloc.free(path);
+        defer cleanupSnapshotDir(path);
+        try std.testing.expectEqual(@as(usize, "fx-image-snapshots-".len + 16), std.Io.Dir.path.basename(path).len);
+    }
+}
+
+test "image location notes quote the saved path" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const images = [_]types.ImageAttachment{.{
+        .id = 7,
+        .path = @constCast("/Users/example/Shots/shot.png"),
+        .media_type = @constCast("image/jpeg"),
+        .snapshot_path = @constCast("/Users/example/fx \"home\"]\n/sessions/s/images/image-7-0123456789abcdef.bin"),
+    }};
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "[Image #7]", .images = &images }};
+    const projected = try noteAttachmentLocations(arena, &messages);
+    try std.testing.expectEqualStrings(
+        "[Image #7 (image/jpeg) is saved at \"/Users/example/fx \\\"home\\\"]\\n/sessions/s/images/image-7-0123456789abcdef.bin\".]\n[Image #7]",
+        projected[0].content.?,
+    );
+}
+
+test "requests leave out tool images the session dropped, with one note per result" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const name = text_utils.repeat("b", 64)[0..64].*;
+    const tool_images = [_]types.ToolImage{
+        .{ .data = @constCast(&[_]u8{}), .mime_type = @constCast("image/png"), .name = name },
+        .{ .data = @constCast("aGVsbG8="), .mime_type = @constCast("image/png"), .name = name },
+        .{ .data = @constCast(&[_]u8{}), .mime_type = @constCast("image/png"), .name = name },
+    };
+    const messages = [_]types.ChatMessage{
+        .{ .role = .tool, .content = "took it", .tool_call_id = "call-1", .tool_name = "screenshot", .tool_result_memory = .{ .tool_images = &tool_images } },
+    };
+    const projected = try withholdDroppedImages(arena, &messages);
+    const memory = projected[0].tool_result_memory.?;
+    try std.testing.expectEqual(@as(usize, 1), memory.tool_images.len);
+    try std.testing.expectEqualStrings("aGVsbG8=", memory.tool_images[0].data);
+    try std.testing.expectEqualStrings("[2 images from this result are no longer in this session, which keeps only its newest images.]\ntook it", projected[0].content.?);
+    // The session's own messages keep their images.
+    try std.testing.expectEqual(@as(usize, 3), messages[0].tool_result_memory.?.tool_images.len);
+}
+
 test "requests leave out attachments over the model pixel limit and name their saved file" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3164,6 +4035,29 @@ test "requests keep verified attachments within the pixel limit unchanged" {
     try std.testing.expectEqual(@as([*]const types.ChatMessage, &messages), projection.messages.ptr);
 }
 
+test "a withheld prompt image's notice names the blob the note names (D89)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const wide = image_data.testPngHeader(9000, 10);
+    var saved = try captureInlineImageBytesInMemory(arena, 1, "image/png", &wide);
+    saved.snapshot_path = @constCast("/tmp/fx-image-snapshots-0123456789abcdef/image-1.bin");
+    saved.blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/0123abcd");
+    var cache: AttachmentDimensionCache = .empty;
+    const in_blob = [_]types.ChatMessage{.{ .role = .user, .content = "look", .images = &.{saved} }};
+    const named = try withholdOversizedAttachments(arena, arena, &cache, &in_blob, 8000);
+    try std.testing.expectEqual(@as(usize, 0), named.messages[0].images.len);
+    try std.testing.expect(std.mem.find(u8, named.messages[0].content.?, "The original is saved at /Users/example/.fx/sessions/v2/s/blobs/0123abcd. ") != null);
+    // Inline bytes without a blob have no saved file, and the temporary
+    // snapshot beside them is never named.
+    var unsaved = saved;
+    unsaved.blob_path = null;
+    const inline_only = [_]types.ChatMessage{.{ .role = .user, .content = "look", .images = &.{unsaved} }};
+    const unnamed = try withholdOversizedAttachments(arena, arena, &cache, &inline_only, 8000);
+    try std.testing.expect(std.mem.find(u8, unnamed.messages[0].content.?, "No local image file is available") != null);
+    try std.testing.expect(std.mem.find(u8, unnamed.messages[0].content.?, "fx-image-snapshots") == null);
+}
+
 test "reference-only attachments get host recovery guidance without attempting file access" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -3209,6 +4103,115 @@ fn testCaptureFile(alloc: std.mem.Allocator, tmp: *std.testing.TmpDir, name: []c
     const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, name);
     errdefer alloc.free(path);
     return .{ .id = 1, .path = path, .media_type = try alloc.dupe(u8, media_type) };
+}
+
+test "FXC-2591: capture refuses an image path that is a FIFO, or a link to one, without waiting for a writer" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |through_link| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "image.fifo" });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+        const image_name = if (through_link) "link.png" else "image.fifo";
+        if (through_link) try tmp.dir.symLink(io_mod.getIo(), "image.fifo", "link.png", .{ .is_directory = false });
+        const image_path = try std.Io.Dir.path.join(alloc, &.{ root, image_name });
+        var attachment: types.ImageAttachment = .{
+            .id = 1,
+            .path = image_path,
+            .media_type = try alloc.dupe(u8, "image/png"),
+        };
+        defer types.freeImageAttachment(alloc, attachment);
+        const snapshot_dir = try testSnapshotDir(alloc, &tmp);
+        defer alloc.free(snapshot_dir);
+
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const captured = captureImageSnapshot(alloc, &attachment, snapshot_dir);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        try std.testing.expectError(error.NotRegularFile, captured);
+    }
+}
+
+test "FXC-2612: a FIFO blob path is an unsafe snapshot path, refused without blocking" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "blob.fifo" });
+    defer alloc.free(fifo);
+    try testing_fifo.makeFifo(fifo.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(fifo.ptr);
+    defer guard.finish();
+
+    const blob: ImageFile = .{ .path = fifo, .blob = true };
+    const opened = blob.open();
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    if (opened) |file| {
+        var blob_file = file;
+        blob_file.close(io_mod.getIo());
+        return error.TestUnexpectedResult;
+    } else |err| try std.testing.expectEqual(error.ImageSnapshotPathUnsafe, err);
+}
+
+test "FXC-2591: loading an image path that is a FIFO, or a link to one, refuses at once instead of waiting for a writer" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    for ([_]bool{ false, true }) |through_link| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const fifo = try std.Io.Dir.path.joinZ(alloc, &.{ root, "image.fifo" });
+        defer alloc.free(fifo);
+        try testing_fifo.makeFifo(fifo.ptr);
+        if (through_link) try tmp.dir.symLink(io_mod.getIo(), "image.fifo", "link.png", .{ .is_directory = false });
+        const image_path = try std.Io.Dir.path.join(alloc, &.{ root, if (through_link) "link.png" else "image.fifo" });
+        defer alloc.free(image_path);
+
+        var guard: testing_fifo.WriterGuard = .{};
+        try guard.start(fifo.ptr);
+        defer guard.finish();
+
+        const loaded = loadUserImageAttachment(alloc, root, image_path);
+        if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+        if (loaded) |attachment| {
+            types.freeImageAttachment(alloc, attachment);
+            return error.TestUnexpectedResult;
+        } else |err| try std.testing.expectEqual(error.NotRegularFile, err);
+    }
+}
+
+test "a Unix socket at an image path is NotRegularFile for the Vision and snapshot opens" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const sys = std.posix.system;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const rc = sys.socket(sys.AF.UNIX, sys.SOCK.STREAM, 0);
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(rc));
+    const sock: std.posix.fd_t = @intCast(rc);
+    defer _ = sys.close(sock);
+    // Bound by a path relative to the working folder, which fits macOS's 104-byte socket name. The
+    // absolute path opened below names the same file.
+    var addr: sys.sockaddr.un = .{ .path = @splat(0) };
+    _ = try std.mem.print(addr.path[0 .. addr.path.len - 1], ".zig-cache/tmp/{s}/image.sock", .{&tmp.sub_path});
+    try std.testing.expectEqual(std.posix.E.SUCCESS, std.posix.errno(sys.bind(sock, @ptrCast(&addr), @sizeOf(sys.sockaddr.un))));
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const socket_path = try std.Io.Dir.path.join(alloc, &.{ root, "image.sock" });
+    defer alloc.free(socket_path);
+    try std.testing.expectError(error.NotRegularFile, openVisionRegularFile(socket_path));
+    try std.testing.expectError(error.NotRegularFile, openSnapshotFileNoFollow(socket_path));
 }
 
 test "capture keeps the original PNG even above the absolute pixel limit" {
@@ -3767,9 +4770,9 @@ test "native serialization keeps verified bytes after same-inode mutation" {
     try writer.interface.flush();
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, original);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, original);
     var unexpected_buf: [128]u8 = undefined;
-    const unexpected = std.base64.standard.Encoder.encode(&unexpected_buf, replacement);
+    const unexpected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&unexpected_buf, replacement);
     try std.testing.expect(writer.mutated);
     try std.testing.expect(!writer.mutation_failed);
     try std.testing.expect(std.mem.find(u8, writer.written(), expected) != null);
@@ -3883,7 +4886,7 @@ test "writeImageFilePartJson preserves attached bytes after source replacement" 
     try writeImageFilePartJson(alloc, &out.writer, attachment);
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, png_a);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, png_a);
     try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
     try std.testing.expect(std.mem.find(u8, out.written(), "aW1hZ2UtYg==") == null);
 }
@@ -3960,7 +4963,7 @@ test "writeImageFilePartJson preserves attached bytes after source deletion" {
     try writeImageFilePartJson(alloc, &out.writer, attachment);
 
     var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, png);
+    const expected = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&expected_buf, png);
     try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
 }
 
@@ -4190,4 +5193,263 @@ test "inline snapshot verification rejects corrupted retained bytes" {
     var missing_digest = attachment;
     missing_digest.snapshot_sha256 = null;
     try std.testing.expectError(error.MissingImageSnapshot, loadVerifiedSnapshot(alloc, missing_digest, .{}));
+}
+
+test "a recalled image whose bytes are inline keeps them inline and writes no file (D84, D89)" {
+    const alloc = std.testing.allocator;
+    const png = image_data.testPngHeader(10, 10);
+    const attachment = try captureInlineImageBytesInMemory(alloc, 1, "image/png", &png);
+    defer types.freeImageAttachment(alloc, attachment);
+
+    const recalled = try cloneVerifiedImageAttachment(alloc, attachment, 2);
+    defer discardImageAttachment(alloc, recalled);
+    try std.testing.expectEqual(@as(usize, 2), recalled.id);
+    try std.testing.expectEqualSlices(u8, &png, recalled.inline_data.?);
+    try std.testing.expect(recalled.inline_data.?.ptr != attachment.inline_data.?.ptr);
+    try std.testing.expectEqualStrings(attachment.snapshot_sha256.?, recalled.snapshot_sha256.?);
+    try std.testing.expectEqual(@as(?[]u8, null), recalled.snapshot_path);
+
+    // Bytes that no longer match their digest are refused, as a file is.
+    var corrupted = attachment;
+    corrupted.inline_data = try alloc.dupe(u8, attachment.inline_data.?);
+    defer alloc.free(corrupted.inline_data.?);
+    corrupted.inline_data.?[9] ^= 1;
+    try std.testing.expectError(error.ImageSnapshotCorrupt, cloneVerifiedImageAttachment(alloc, corrupted, 3));
+}
+
+test "an image saved as a blob is only its handle, and readers load the blob, even one a fork hard-linked (D89)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const png = image_data.testPngHeader(4, 3);
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(&png, &digest, .{});
+    var hex = std.fmt.bytesToHex(digest, .lower);
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = &hex, .data = &png });
+    // A fork hard-links its source's blobs, so this one has two links.
+    try std.Io.Dir.hardLink(tmp.dir, &hex, tmp.dir, "forked", io_mod.getIo(), .{ .follow_symlinks = false });
+    const blob = try io_mod.dirRealpathAlloc(alloc, tmp.dir, &hex);
+    defer alloc.free(blob);
+    const handle: types.ImageAttachment = .{
+        .id = 1,
+        .path = @constCast("/Users/example/shot.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_sha256 = &hex,
+        .blob_path = blob,
+    };
+    try std.testing.expect(!handle.droppedFromSession());
+    var read = try loadVerifiedSnapshot(alloc, handle, .{});
+    defer read.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &png, read.bytes);
+    try std.testing.expectEqual(@as(?usize, png.len), attachmentRawBytes(handle));
+    var cache_arena = std.heap.ArenaAllocator.init(alloc);
+    defer cache_arena.deinit();
+    var cache: AttachmentDimensionCache = .empty;
+    const dimensions = (try attachmentDimensions(cache_arena.allocator(), &cache, handle)).?;
+    try std.testing.expectEqual(@as(u32, 4), dimensions.width);
+
+    // A blob's folders may be reached through a symlink, as a home under
+    // macOS's /var is; a snapshot's may not.
+    try tmp.dir.symLink(io_mod.getIo(), ".", "linked", .{ .is_directory = true });
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const through_link = try std.Io.Dir.path.join(alloc, &.{ root, "linked", &hex });
+    defer alloc.free(through_link);
+    var linked = handle;
+    linked.blob_path = through_link;
+    var linked_read = try loadVerifiedSnapshot(alloc, linked, .{});
+    defer linked_read.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, &png, linked_read.bytes);
+    var linked_snapshot = handle;
+    linked_snapshot.blob_path = null;
+    linked_snapshot.snapshot_path = through_link;
+    try std.testing.expectError(error.ImageSnapshotPathUnsafe, loadVerifiedSnapshot(alloc, linked_snapshot, .{}));
+
+    // A recall carries the bytes inline and writes no file.
+    const recalled = try cloneVerifiedImageAttachment(alloc, handle, 2);
+    defer discardImageAttachment(alloc, recalled);
+    try std.testing.expectEqualSlices(u8, &png, recalled.inline_data.?);
+    try std.testing.expectEqual(@as(?[]u8, null), recalled.blob_path);
+
+    // Only a blob may have another link; a snapshot in the shared
+    // temporary folder may not.
+    var snapshot = handle;
+    snapshot.blob_path = null;
+    snapshot.snapshot_path = blob;
+    try std.testing.expectError(error.NotRegularFile, loadVerifiedSnapshot(alloc, snapshot, .{}));
+
+    // A damaged blob fails its digest wherever it is read.
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = &hex, .data = "damaged" });
+    try std.testing.expectError(error.ImageSnapshotCorrupt, loadVerifiedSnapshot(alloc, handle, .{}));
+}
+
+test "eb03: verifySnapshotFile rejects a FIFO without blocking" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const fifo_path = try alloc.printSentinel("{s}/snap.fifo", .{root}, 0);
+    defer alloc.free(fifo_path);
+    try testing_fifo.makeFifo(fifo_path.ptr);
+    const fake_sha: [snapshot_digest_hex_len]u8 = @splat('0');
+    try std.testing.expect(!verifySnapshotFile(fifo_path, &fake_sha, "image/png"));
+}
+
+/// A clock for the bounded child tests: each budget check once the child has
+/// written its pid is one tick, so a slow machine cannot stop the child
+/// before it runs. The deadline passes at `deadline_tick`, or the cancel flag
+/// is set at `cancel_tick`, and the check one tick before records whether the
+/// child still ran.
+const ChildClock = struct {
+    ticks: u32 = 0,
+    deadline_tick: u32 = std.math.maxInt(u32),
+    cancel_tick: u32 = std.math.maxInt(u32),
+    cancel: ?*std.atomic.Value(bool) = null,
+    pid_path: []const u8,
+    alive_before_stop: ?bool = null,
+
+    fn check(ctx: *anyopaque) anyerror!void {
+        const self: *ChildClock = @ptrCast(@alignCast(ctx));
+        if (childPid(self.pid_path) == null) return;
+        self.ticks += 1;
+        if (self.ticks + 1 == @min(self.deadline_tick, self.cancel_tick)) {
+            self.alive_before_stop = if (childPid(self.pid_path)) |pid| processAlive(pid) else false;
+        }
+        if (self.ticks >= self.cancel_tick) self.cancel.?.store(true, .seq_cst);
+        if (self.ticks >= self.deadline_tick) return error.TimedOut;
+    }
+
+    fn budget(self: *ChildClock) CaptureBudget {
+        return .{ .cancel_flag = self.cancel, .test_hook = .{ .ctx = self, .check = check } };
+    }
+};
+
+fn childPid(pid_path: []const u8) ?std.posix.pid_t {
+    var buf: [32]u8 = undefined;
+    const text = std.Io.Dir.cwd().readFile(std.testing.io, pid_path, &buf) catch return null;
+    return testing_pid.parse(text) catch null;
+}
+
+fn processAlive(pid: std.posix.pid_t) bool {
+    // A zombie still answers, so this also checks the child was reaped.
+    std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch return false;
+    return true;
+}
+
+/// A child that records its pid, then sleeps far past any test's deadline.
+fn sleeperArgv(script: *[256]u8, pid_path: []const u8) ![3][]const u8 {
+    return .{ "/bin/sh", "-c", try std.mem.print(script, "echo $$ > '{s}'; exec sleep 30", .{pid_path}) };
+}
+
+test "a bounded child reports whether it exited 0" {
+    try std.testing.expect(try runBoundedChild(&.{ "/bin/sh", "-c", "exit 0" }, .{}));
+    try std.testing.expect(!try runBoundedChild(&.{ "/bin/sh", "-c", "exit 3" }, .{}));
+    try std.testing.expect(!try runBoundedChild(&.{ "/bin/sh", "-c", "kill -9 $$" }, .{}));
+}
+
+test "a bounded child runs until its deadline tick and is killed and reaped at it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const pid_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "pid" });
+    defer std.testing.allocator.free(pid_path);
+    var script: [256]u8 = undefined;
+    const argv = try sleeperArgv(&script, pid_path);
+
+    var clock: ChildClock = .{ .deadline_tick = 20, .pid_path = pid_path };
+    try std.testing.expectError(error.TimedOut, runBoundedChild(&argv, clock.budget()));
+    try std.testing.expectEqual(@as(u32, 20), clock.ticks);
+    try std.testing.expectEqual(@as(?bool, true), clock.alive_before_stop);
+    try std.testing.expect(!processAlive(childPid(pid_path).?));
+}
+
+test "a bounded child is killed and reaped when the cancel flag is set" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const pid_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "pid" });
+    defer std.testing.allocator.free(pid_path);
+    var script: [256]u8 = undefined;
+    const argv = try sleeperArgv(&script, pid_path);
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var clock: ChildClock = .{ .cancel_tick = 15, .cancel = &cancel, .pid_path = pid_path };
+    try std.testing.expectError(error.Cancelled, runBoundedChild(&argv, clock.budget()));
+    try std.testing.expectEqual(@as(u32, 15), clock.ticks);
+    try std.testing.expectEqual(@as(?bool, true), clock.alive_before_stop);
+    try std.testing.expect(!processAlive(childPid(pid_path).?));
+}
+
+test "a bounded child that ignores SIGTERM is still killed at its deadline" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    const pid_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, "pid" });
+    defer std.testing.allocator.free(pid_path);
+    var script: [256]u8 = undefined;
+    const argv = [_][]const u8{ "/bin/sh", "-c", try std.mem.print(&script, "trap '' TERM; echo $$ > '{s}'; exec sleep 30", .{pid_path}) };
+
+    var clock: ChildClock = .{ .deadline_tick = 20, .pid_path = pid_path };
+    const started = std.Io.Clock.Timestamp.now(std.testing.io, .awake);
+    try std.testing.expectError(error.TimedOut, runBoundedChild(&argv, clock.budget()));
+    const elapsed = started.durationTo(std.Io.Clock.Timestamp.now(std.testing.io, .awake));
+    // Twenty 10 ms polls, not the child's 30 s sleep.
+    try std.testing.expect(elapsed.raw.toMilliseconds() < 5_000);
+    try std.testing.expectEqual(@as(?bool, true), clock.alive_before_stop);
+    try std.testing.expect(!processAlive(childPid(pid_path).?));
+}
+
+test "200 bounded children stopped early leave no process behind" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, ".");
+    defer std.testing.allocator.free(root);
+    var stopped: usize = 0;
+    for (0..200) |index| {
+        var name_buf: [32]u8 = undefined;
+        const name = try std.mem.print(&name_buf, "pid-{d}", .{index});
+        const pid_path = try std.Io.Dir.path.join(std.testing.allocator, &.{ root, name });
+        defer std.testing.allocator.free(pid_path);
+        var script: [256]u8 = undefined;
+        const argv = try sleeperArgv(&script, pid_path);
+        var cancel = std.atomic.Value(bool).init(false);
+        var clock: ChildClock = .{ .cancel_tick = 1, .cancel = &cancel, .pid_path = pid_path };
+        try std.testing.expectError(error.Cancelled, runBoundedChild(&argv, clock.budget()));
+        try std.testing.expect(!processAlive(childPid(pid_path).?));
+        stopped += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 200), stopped);
+}
+
+test "clipboard image bytes become a temporary attachment that deinit removes" {
+    const alloc = std.testing.allocator;
+    const png = "\x89PNG\r\n\x1a\n" ++ "terminal clipboard";
+    var loaded = try clipboardImageAttachmentFromBytes(alloc, png);
+    const source_dir = try alloc.dupe(u8, loaded.source_dir);
+    defer alloc.free(source_dir);
+    {
+        const attachment = loaded.attachment.?;
+        try std.testing.expectEqualStrings("image/png", attachment.media_type);
+        try std.testing.expect(std.mem.startsWith(u8, attachment.path, source_dir));
+        var file = try std.Io.Dir.openFileAbsolute(std.testing.io, attachment.path, .{});
+        defer file.close(std.testing.io);
+        const stored = try io_mod.readFileToEnd(alloc, &file, 1024);
+        defer alloc.free(stored);
+        try std.testing.expectEqualStrings(png, stored);
+    }
+    loaded.deinit(alloc);
+    try std.testing.expectError(error.FileNotFound, std.Io.Dir.accessAbsolute(std.testing.io, source_dir, .{}));
+}
+
+test "clipboard image bytes reject oversized and unknown data" {
+    const alloc = std.testing.allocator;
+    const oversized = try alloc.alloc(u8, max_image_bytes + 1);
+    defer alloc.free(oversized);
+    try std.testing.expectError(error.ImageTooLarge, clipboardImageAttachmentFromBytes(alloc, oversized));
+    try std.testing.expectError(error.UnsupportedImageType, clipboardImageAttachmentFromBytes(alloc, "not an image"));
 }

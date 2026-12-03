@@ -10,11 +10,12 @@ import { expect, test } from "bun:test";
 import assert from "node:assert/strict";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { artifacts, binary, shellQuote, targetHelpers, testEnvironment } from "../lib/context";
+import { artifacts, binary, shellQuote, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { inspectRuntime, requireAccepted, type Model, type RuntimeEvidence } from "./bridge";
 
 const { TmuxSession, startDynamicFakeGateway, fakeGatewayFinalText, fakeGatewayToolCall, heldFakeGatewayFinalText, FAKE_GATEWAY_MODEL, tmuxAvailable } =
   await targetHelpers();
+const { firstCompleteJsonlLine, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 const TIMEOUT = 20_000;
 
 type Reply = (body: string) => Response | Promise<Response>;
@@ -31,21 +32,21 @@ function fixture(label: string) {
   const gateway = startDynamicFakeGateway(body => reply(body));
   const processes: Process[] = [];
   const apps: App[] = [];
-  const env = (v2: boolean) => testEnvironment({
-    HOME: home, AI_GATEWAY_API_KEY: "synthetic-fork-fixture", FX_SKIP_ONBOARDING: "1",
+  const env = () => testEnvironment({
+    HOME: home, AI_GATEWAY_API_KEY: "synthetic-fork-fixture", FX_TEST_SKIP_ONBOARDING: "1",
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl, FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     FX_MODEL: FAKE_GATEWAY_MODEL, FX_PERMISSION_MODE: "full-access", NO_COLOR: "1",
-    FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "wiring", ...(v2 ? { FX_SESSIONS_V2: "1" } : {}),
+    FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "wiring",
   });
   return {
     root, trace, sessionsRoot, processes,
     script(next: Reply) { reply = next; },
-    async app(args: string[] = [], v2 = true): Promise<App> {
+    async app(args: string[] = []): Promise<App> {
       const stderr = join(root, `app-${apps.length + 1}.stderr`);
       writeFileSync(stderr, "");
       const command = [binary, ...args].map(shellQuote).join(" ");
-      const session = await TmuxSession.create({ cmd: command, cwd: workspace, env: env(v2), stderrPath: stderr, width: 100, height: 40 });
+      const session = await TmuxSession.create({ cmd: command, cwd: workspace, env: env(), stderrPath: stderr, width: 100, height: 40 });
       await session.waitForStableComposer(TIMEOUT);
       const app = { session, pid: session.processPid(), stderr };
       apps.push(app);
@@ -67,8 +68,12 @@ function fixture(label: string) {
       if (!existsSync(sessionsRoot)) return [];
       return readdirSync(sessionsRoot).filter(id => !id.startsWith(".") && existsSync(join(sessionsRoot, id, "log.jsonl"))).sort();
     },
+    /// Session `id`'s records. Read only after `quit`: fx ended on its own, so a torn last line is a bug.
     log(id: string): any[] {
-      return readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8").trimEnd().split("\n").map(line => JSON.parse(line));
+      return parseEndedJsonlLines(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
+    },
+    firstLine(id: string): any {
+      return firstCompleteJsonlLine(readFileSync(join(sessionsRoot, id, "log.jsonl"), "utf8"));
     },
     /// TLC's verdict on the run: `ids` (default every saved session) under
     /// `models`, against this run's sessions and wiring trace.
@@ -126,12 +131,19 @@ async function settled(app: App): Promise<string> {
 }
 
 /// Opens /fork, moves `up` rows from the newest prompt, and forks there.
-async function fork(app: App, up: number) {
+/// When the session had subagents there, fx asks whether the fork takes
+/// copies of them (D97); `bring` answers.
+async function fork(app: App, up: number, bring = false) {
   await app.session.sendText("/fork");
   await app.session.waitForText("enter fork", TIMEOUT);
   for (let n = 0; n < up; n++) await app.session.sendKeys("Up");
   await app.session.sendKeys("Enter");
-  await app.session.waitForText("session forked", TIMEOUT);
+  const pane: string = await app.session.waitForPane(
+    (text: string) => text.includes("session forked") || /Bring \d+ subagents? into the fork\?/.test(text), TIMEOUT);
+  if (!pane.includes("session forked")) {
+    await app.session.sendKeys(bring ? "y" : "n");
+    await app.session.waitForText("session forked", TIMEOUT);
+  }
   await settled(app);
 }
 
@@ -212,37 +224,39 @@ scenario("/fork while a turn runs waits for it and forks nothing", async f => {
   requireAccepted(await f.judge(["turns", "wiring"]));
 });
 
-// The model forks only with no child running (ForkBetweenTurns). A subagent
-// the parent's reply to steering left working keeps that turn open, so /fork
-// must wait for it too.
-scenario("/fork while a subagent still works after steering waits for it", async f => {
+// A subagent's work runs past the turn that sent it, so /fork can start
+// while it works: the fork asks about the subagent, and the switch stops
+// its work before closing the source (D97, Wiring.tla SwitchEnds). The
+// source keeps the subagent, its work saved as cancelled.
+scenario("/fork while a subagent works asks about it, stops its work, and passes the models", async f => {
   const child = heldFakeGatewayFinalText();
   let childAsked = false;
   f.script(raw => {
     const body = JSON.parse(raw);
     const latest = JSON.stringify(body.prompt?.filter((item: any) => item.role === "user").at(-1)?.content ?? "");
     if (latest.includes("FORK_CHILD_TASK")) { childAsked = true; return child.response; }
-    if (raw.includes("FORK_CHILD_RESULT")) return fakeGatewayFinalText("PARENT_AFTER_CHILD");
+    if (raw.includes("fork-delegation") && body.prompt?.at(-1)?.role === "tool") return fakeGatewayFinalText("PARENT_SENT");
     if (latest.includes("Answer now.")) return fakeGatewayFinalText("STEERED");
     if (latest.includes("Delegate the slow work.")) {
-      return fakeGatewayToolCall("fork-delegation", "subagent", { request: { action: "run", task: "FORK_CHILD_TASK" } });
+      return fakeGatewayToolCall("fork-delegation", "subagent", { request: { action: "message", agent: "worker", message: "FORK_CHILD_TASK" } });
     }
     return fakeGatewayFinalText("UNSCRIPTED");
   });
   const app = await f.app();
   await app.session.sendText("Delegate the slow work.");
   await app.session.waitForPane(() => childAsked, TIMEOUT);
+  await app.session.waitForText("PARENT_SENT", TIMEOUT);
+  await app.session.waitForStableComposer(TIMEOUT);
   await app.session.sendText("Answer now.");
   await app.session.waitForText("STEERED", TIMEOUT);
-  await app.session.sendText("/fork");
-  const pane: string = await app.session.waitForPane(
-    (text: string) => text.includes("/fork is available once the current turn finishes") || text.includes("enter fork"), TIMEOUT);
-  expect(pane).not.toContain("enter fork");
-  child.release("FORK_CHILD_RESULT");
-  await app.session.waitForText("PARENT_AFTER_CHILD", TIMEOUT);
   await app.session.waitForStableComposer(TIMEOUT);
-  await fork(app, 0);
+  const [source] = f.sessions().filter(id => f.firstLine(id)?.role === "root");
+  await fork(app, 0, false);
+  await app.session.waitForText("stopped 1 running subagent task", TIMEOUT);
   await f.quit(app);
+  child.release("TOO_LATE");
+  const finished = f.log(source!).filter(line => line.kind === "child_finished");
+  expect(finished.map(line => line.outcome)).toEqual(["cancelled"]);
   requireAccepted(await f.judge(["turns", "children", "wiring", "fork"]));
 });
 
@@ -260,6 +274,90 @@ scenario("a crash right after a fork leaves the fork and its source whole", asyn
     await f.quit(again);
   }
   requireAccepted(await f.judge(["turns", "wiring", "fork"]));
+});
+
+/// Answers a subagent's request by its newest task, and the parent's by the
+/// call it answers, else by its newest prompt (D97 scenarios).
+function withHelper(child: (task: string) => Response | Promise<Response>, parent: Record<string, Response | (() => Response)>): Reply {
+  return raw => {
+    const body = JSON.parse(raw);
+    const users = (body.prompt ?? []).filter((item: any) => item.role === "user");
+    const latest = JSON.stringify(users.at(-1)?.content ?? "");
+    if (latest.includes("HELPER_TASK")) return child(latest);
+    if (latest.includes("Subagent report")) return fakeGatewayFinalText("REPORT_SEEN");
+    const last = (body.prompt ?? []).at(-1);
+    const call = last?.role === "tool" ? last.content?.find((part: any) => part.type === "tool-result")?.toolCallId : undefined;
+    const key = call ?? Object.keys(parent).find(prompt => latest.includes(prompt));
+    const answer = key ? parent[key] : undefined;
+    return answer ? (typeof answer === "function" ? answer() : answer) : fakeGatewayFinalText("UNSCRIPTED");
+  };
+}
+
+const sendToHelper = (call: string, task: string) => () =>
+  fakeGatewayToolCall(call, "subagent", { request: { action: "message", agent: "helper", message: task } });
+
+// D97: a fork can take copies of the subagents its source had at the fork
+// point. Each copy is the child's log up to that point, which ForkLog checks
+// against the child's own log, and the fork's registration of it is one
+// finished work item, which Subagents checks.
+scenario("a fork that takes a copy of a subagent passes the fork, children and wiring models", async f => {
+  f.script(withHelper(() => fakeGatewayFinalText("HELPER_DONE"), {
+    "Delegate to the helper.": sendToHelper("first-send", "HELPER_TASK one"),
+    "first-send": () => fakeGatewayFinalText("PARENT_SENT"),
+    "Use the helper in the fork.": sendToHelper("fork-send", "HELPER_TASK two"),
+    "fork-send": () => fakeGatewayFinalText("FORK_SENT"),
+    "A plain prompt.": () => fakeGatewayFinalText("PLAIN_DONE"),
+  }));
+  const app = await f.app();
+  await app.session.sendText("Delegate to the helper.");
+  await app.session.waitForText("REPORT_SEEN", TIMEOUT);
+  await app.session.waitForStableComposer(TIMEOUT);
+  await app.session.sendText("A plain prompt.");
+  await app.session.waitForText("PLAIN_DONE", TIMEOUT);
+  await app.session.waitForStableComposer(TIMEOUT);
+  // Before the plain prompt, which goes back into the composer.
+  await app.session.sendText("/fork");
+  await app.session.waitForText("enter fork", TIMEOUT);
+  await app.session.sendKeys("Enter");
+  await app.session.waitForText("Bring 1 subagent into the fork?", TIMEOUT);
+  await app.session.sendKeys("Enter");
+  await app.session.waitForText("session forked", TIMEOUT);
+  await settled(app);
+  await app.session.sendKeys("C-u");
+  await app.session.sendText("Use the helper in the fork.");
+  await app.session.waitForText("FORK_SENT", TIMEOUT);
+  await app.session.waitForStableComposer(TIMEOUT);
+  await f.quit(app);
+  const copies = f.sessions().filter(id => f.log(id)[0].role === "child" && f.log(id)[0].forked_from);
+  expect(copies).toHaveLength(1);
+  requireAccepted(await f.judge(["turns", "children", "wiring", "fork"]));
+});
+
+// D97: a switch stops the session's working subagents before its close
+// joins their threads (Wiring.tla SwitchEnds). The trace shows the child's
+// work done before the close, and the run ends.
+scenario("/new while a subagent works stops it first and passes the wiring model", async f => {
+  const child = heldFakeGatewayFinalText();
+  let childAsked = false;
+  f.script(withHelper(() => { childAsked = true; return child.response; }, {
+    "Delegate to the helper.": sendToHelper("busy-send", "HELPER_TASK slow"),
+    "busy-send": () => fakeGatewayFinalText("PARENT_SENT"),
+    "A prompt after the switch.": () => fakeGatewayFinalText("AFTER_SWITCH"),
+  }));
+  const app = await f.app();
+  await app.session.sendText("Delegate to the helper.");
+  await app.session.waitForText("PARENT_SENT", TIMEOUT);
+  await app.session.waitForPane(() => childAsked, TIMEOUT);
+  await app.session.waitForStableComposer(TIMEOUT);
+  await app.session.sendText("/new");
+  await app.session.waitForText("stopped 1 running subagent task", TIMEOUT);
+  await app.session.waitForStableComposer(TIMEOUT);
+  await app.session.sendText("A prompt after the switch.");
+  await app.session.waitForText("AFTER_SWITCH", TIMEOUT);
+  await app.session.waitForStableComposer(TIMEOUT);
+  await f.quit(app);
+  child.release("TOO_LATE");
+  requireAccepted(await f.judge(["turns", "children", "wiring"]));
 });
 
 scenario("Esc closes the fork menu without forking", async f => {
@@ -282,19 +380,6 @@ scenario("/fork with no prompt yet says so and saves nothing", async f => {
   await f.quit(app);
   expect(f.sessions()).toHaveLength(0);
   requireAccepted(await f.judge(["wiring"], []));
-});
-
-// Without --sessions-v2 fx never opens the session manager, so there is no
-// trace for TLC to judge: the check is that none was written.
-scenario("/fork without --sessions-v2 says it needs it and never opens the session manager", async f => {
-  f.script(byLatestPrompt(ANSWERS));
-  const app = await f.app([], false);
-  await prompts(app, ANSWERS, ["Fork prompt one."]);
-  await app.session.sendText("/fork");
-  await app.session.waitForText("forking needs --sessions-v2", TIMEOUT);
-  await f.quit(app);
-  expect(f.sessions()).toHaveLength(0);
-  expect(existsSync(f.trace) ? readFileSync(f.trace, "utf8") : "").toBe("");
 });
 
 // Planted faults, made from the first scenario's kept run: each copy changes

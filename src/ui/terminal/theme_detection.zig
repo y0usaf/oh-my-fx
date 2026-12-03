@@ -52,19 +52,25 @@ pub fn detectTheme(_: std.mem.Allocator, terminal_state: *const shell_runtime.Te
 fn queryTerminalBackground(terminal_state: *const shell_runtime.TerminalState) ?TerminalBackground {
     var stdout_file = std.Io.File.stdout();
     stdout_file.writeStreamingAll(io_mod.getIo(), terminal_sequences.theme_background_query_with_fence) catch return null;
+    return readBackgroundReplyUntilDeadline(terminal_state, io_mod.milliTimestamp() + 200);
+}
 
+fn readBackgroundReplyUntilDeadline(terminal_state: *const shell_runtime.TerminalState, deadline_ms: i64) ?TerminalBackground {
     // Room for the longest background reply plus a full device attributes list.
     var buf: [192]u8 = undefined;
     var len: usize = 0;
-    const deadline_ms = io_mod.milliTimestamp() + 200;
 
     while (len < buf.len) {
+        // Past the deadline, bytes that already wait are still read: a reply
+        // that came in time was only read late. The loop ends when none wait.
         const now_ms = io_mod.milliTimestamp();
-        if (now_ms >= deadline_ms) break;
-
-        const remaining_ms: i32 = @intCast(deadline_ms - now_ms);
+        const remaining_ms: i32 = if (now_ms >= deadline_ms) 0 else @intCast(deadline_ms - now_ms);
         const poll = terminal_state.pollInput(remaining_ms) catch return null;
-        if (poll.closed() or !poll.readable) break;
+        if (poll.closed()) break;
+        if (!poll.readable) {
+            if (remaining_ms == 0) break;
+            continue;
+        }
 
         const n = terminal_state.read(buf[len .. len + 1]) catch return null;
         if (n == 0) break;
@@ -105,4 +111,91 @@ test "the background probe keeps reading until the fence completes" {
     try std.testing.expect(fencedBackgroundReply("\x1b]11;rgb:cccc/cccc/cccc\x1b\\") == .pending);
     try std.testing.expect(fencedBackgroundReply("\x1b]11;rgb:cccc/cccc/cccc\x1b\\\x1b[?62;2") == .pending);
     try std.testing.expect(fencedBackgroundReply("") == .pending);
+}
+
+test "the startup background query reads a reply that waited past its deadline" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+    try std.testing.expectEqual(@as(isize, reply.len), std.c.write(stdin_pipe[1], reply, reply.len));
+    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+
+    const background = readBackgroundReplyUntilDeadline(&terminal, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(background.light);
+}
+
+test "the startup background query ends at its deadline when nothing waits" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+
+    const started = io_mod.milliTimestamp();
+    try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0));
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+}
+
+test "the startup background query reads at most its buffer past its deadline" {
+    if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true });
+    defer for (stdin_pipe) |fd| {
+        _ = std.c.close(fd);
+    };
+    const noise: [300]u8 = @splat('x');
+    try std.testing.expectEqual(@as(isize, noise.len), std.c.write(stdin_pipe[1], &noise, noise.len));
+    const terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+
+    try std.testing.expectEqual(@as(?TerminalBackground, null), readBackgroundReplyUntilDeadline(&terminal, 0));
+    var left: usize = 0;
+    var buf: [256]u8 = undefined;
+    while (true) {
+        const n = std.c.read(stdin_pipe[0], &buf, buf.len);
+        if (n <= 0) break;
+        left += @intCast(n);
+    }
+    try std.testing.expectEqual(@as(usize, noise.len - 192), left);
+}
+
+test "queryTerminalBackground keeps waiting across SIGWINCH until reply arrives" {
+    if (comptime !shell_runtime.supports_resize_signal) return error.SkipZigTest;
+
+    const stdin_pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    defer _ = std.c.close(stdin_pipe[0]);
+    defer _ = std.c.close(stdin_pipe[1]);
+
+    var terminal = shell_runtime.TerminalState{ .stdin_fd = stdin_pipe[0] };
+    terminal.installResizeSignal(shell_runtime.test_winch.handler);
+    defer {
+        terminal.uninstallResizeSignal();
+        for (&terminal.resize_wake_pipe) |*fd| {
+            if (fd.* >= 0) {
+                _ = std.c.close(fd.*);
+                fd.* = -1;
+            }
+        }
+    }
+
+    const Peer = struct {
+        fn run(pid: std.c.pid_t, write_fd: std.posix.fd_t, wake_fd: std.posix.fd_t, seen: u32) void {
+            const winch = shell_runtime.test_winch;
+            _ = std.c.kill(pid, std.posix.SIG.WINCH);
+            // The reply goes only after the probe took the wake, so the wake comes first; with no wake the probe reaches its deadline and the test fails.
+            if (!winch.awaitHandled(seen, winch.peer_wait_ms)) return;
+            if (!winch.awaitWakeDrained(wake_fd, winch.peer_wait_ms)) return;
+            const reply = "\x1b]11;rgb:ffff/ffff/ffff\x1b\\\x1b[?62;22c";
+            _ = std.c.write(write_fd, reply.ptr, reply.len);
+        }
+    };
+    const pid = std.c.getpid();
+    var thread = try std.Thread.spawn(.{}, Peer.run, .{ pid, stdin_pipe[1], terminal.resize_wake_pipe[0], shell_runtime.test_winch.count() });
+    defer thread.join();
+
+    // The old code fails, because it stopped at the wake.
+    const bg = readBackgroundReplyUntilDeadline(&terminal, io_mod.milliTimestamp() + shell_runtime.test_winch.poll_timeout_ms) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(bg.light);
 }

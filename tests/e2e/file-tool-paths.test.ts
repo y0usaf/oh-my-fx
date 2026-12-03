@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -13,7 +14,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { EVAL_MODEL, HAS_API_KEY, runFx } from "../evals/eval-helpers";
 import { pngPixelSize, solidPng } from "./fixtures/image-encoding";
-import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
+import { sessionDir } from "./saved-sessions";
+import { confirmationReplay, fakeGatewayHeldDecision, fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 
 const TIMEOUT = 20_000;
 const MODEL = "openai/gpt-5";
@@ -172,6 +174,8 @@ function startFakeGateway(
 ) {
   const requests: GatewayRequest[] = [];
   const classifierRequests: GatewayRequest[] = [];
+  const confirmationRequests: GatewayRequest[] = [];
+  const confirmations = confirmationReplay();
   const server = Bun.serve({
     port: 0,
     async fetch(req) {
@@ -184,8 +188,15 @@ function startFakeGateway(
       if (req.method !== "POST") return new Response("not found", { status: 404 });
       const body = await req.text();
       if (body.includes("\"permission_decision\"")) {
+        const confirmation = confirmations.replay(body);
+        if (confirmation) {
+          confirmationRequests.push({ body });
+          return confirmation;
+        }
         classifierRequests.push({ body });
-        return permissionDecision(options.classifierDecision);
+        return confirmations.record(body, options.classifierDecision === "caution"
+          ? fakeGatewayHeldDecision()(body)
+          : permissionDecision(options.classifierDecision));
       }
       if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
       requests.push({ body });
@@ -202,6 +213,7 @@ function startFakeGateway(
     chatUrl: `http://127.0.0.1:${server.port}/v4/ai/language-model`,
     requests,
     classifierRequests,
+    confirmationRequests,
     remainingResponseCount() {
       return responses.length;
     },
@@ -240,8 +252,8 @@ function gatewayEnv(
     VERCEL_OIDC_TOKEN: undefined,
     FX_GATEWAY_BASE_URL: gateway.baseUrl,
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     FX_MODEL: MODEL,
     FX_AUTO_UPGRADE: "0",
     ...extra,
@@ -303,6 +315,37 @@ async function runFirstCallToolScenario(args: {
   }
 }
 
+/// Runs one `fx ask` turn whose model calls each tool in `calls` in order,
+/// one per step, and returns each tool result's text.
+async function runToolSequence(
+  root: ReturnType<typeof createIsolatedRoot>,
+  calls: Array<{ name: string; input: object }>,
+): Promise<string[]> {
+  const outputs: string[] = [];
+  const responses: GatewayResponse[] = calls.map((call, index) => (body: string) => {
+    if (index > 0) outputs.push(toolResultOutput(body, `sequence_${index - 1}`));
+    return toolCall(`sequence_${index}`, call.name, call.input);
+  });
+  responses.push((body) => {
+    outputs.push(toolResultOutput(body, `sequence_${calls.length - 1}`));
+    return finalText("sequence handled");
+  });
+  const gateway = startFakeGateway(responses);
+  try {
+    const result = await runFx(
+      ["ask", "--auto", "--json", "--no-save", "Run the requested searches."],
+      { cwd: root.workspace, env: gatewayEnv(root, gateway, root.home), timeoutMs: TIMEOUT },
+    );
+    const json = parseFxJson(result);
+    expect(gateway.requests).toHaveLength(calls.length + 1);
+    expect(gateway.remainingResponseCount()).toBe(0);
+    expect(json.tool_calls).toEqual(calls.map((call) => ({ name: call.name, status: "success" })));
+    return outputs;
+  } finally {
+    gateway.stop();
+  }
+}
+
 async function runTerminalToolScenario(args: {
   root: ReturnType<typeof createIsolatedRoot>;
   id: string;
@@ -347,11 +390,28 @@ async function runTerminalToolScenario(args: {
 }
 
 describe("filesystem path handling", () => {
-  for (const supportsImages of [true, false]) {
+  const readImageCases = [
+    {
+      name: "read_file attaches a workspace image inline for a vision model",
+      modelTags: ["tool-use", "vision", "file-input"],
+      inline: true,
+    },
+    {
+      // The catalog lists some models, such as spacexai/grok-4.7, with vision
+      // and without file-input, which covers documents rather than images.
+      name: "read_file attaches a workspace image inline for a vision model without file input",
+      modelTags: ["reasoning", "tool-use", "implicit-caching", "vision", "structured-output"],
+      inline: true,
+    },
+    {
+      name: "read_file image is withheld with guidance for a text-only model",
+      modelTags: ["tool-use"],
+      inline: false,
+    },
+  ];
+  for (const imageCase of readImageCases) {
     test(
-      supportsImages
-        ? "read_file attaches a workspace image inline for a vision model"
-        : "read_file image is withheld with guidance for a text-only model",
+      imageCase.name,
       async () => {
         const root = createIsolatedRoot();
         const pngBase64 =
@@ -361,11 +421,7 @@ describe("filesystem path handling", () => {
             toolCall("read_image_1", "read_file", { path: "pixel.png" }),
             finalText("image inspected"),
           ],
-          {
-            modelTags: supportsImages
-              ? ["tool-use", "vision", "file-input"]
-              : ["tool-use"],
-          },
+          { modelTags: imageCase.modelTags },
         );
         try {
           writeFileSync(
@@ -396,7 +452,7 @@ describe("filesystem path handling", () => {
             ) as Record<string, unknown> | undefined;
           expect(part).toBeDefined();
           const output = part!.output as Record<string, unknown>;
-          if (supportsImages) {
+          if (imageCase.inline) {
             expect(output.type).toBe("content");
             expect(contentText(output)).toContain("image attached");
             expect(contentText(output)).not.toContain("binary or non-utf8");
@@ -700,8 +756,12 @@ describe("filesystem path handling", () => {
       } finally {
         firstGateway.stop();
       }
-      const artifact = join(root.home, ".fx", "sessions", sessionId, "tool-results", handle);
-      expect(existsSync(artifact)).toBe(true);
+      // The stored image is one of the session's blobs; damage it on disk.
+      const blobs = join(sessionDir(root.home, sessionId), "blobs");
+      const stored = readdirSync(blobs).filter((name) => readFileSync(join(blobs, name), "utf8").includes(pngBase64));
+      expect(stored).toHaveLength(1);
+      const artifact = join(blobs, stored[0]!);
+      chmodSync(artifact, 0o600);
       writeFileSync(artifact, "this is not valid stored image json");
 
       const secondGateway = startFakeGateway(
@@ -761,14 +821,6 @@ describe("filesystem path handling", () => {
       } finally {
         firstGateway.stop();
       }
-      // The edit snapshots are large, so they live behind a handle and stay
-      // out of the log that resume reads.
-      const events = readFileSync(
-        join(root.home, ".fx", "sessions", sessionId, "events.jsonl"),
-        "utf8",
-      );
-      expect(events).toMatch(/"content_handle":"diff-[0-9a-f]{16}-[0-9a-f]{16}\.json"/);
-      expect(events).not.toContain("PARITY_LINE_001_");
 
       const secondGateway = startFakeGateway([finalText("parity follow-up done")]);
       try {
@@ -1622,6 +1674,62 @@ describe("filesystem path handling", () => {
   );
 
   test(
+    "glob_files and grep_files outside a git repository name the entries they skip",
+    async () => {
+      const root = createIsolatedRoot();
+      try {
+        for (const path of ["src/app.py", "build/config.py", "dist/old.py", "coverage/c.py"]) {
+          mkdirSync(join(root.workspace, path, ".."), { recursive: true });
+          writeFileSync(join(root.workspace, path), "MAX_RETRIES = 3\n");
+        }
+        const note = "... skipped 3 entries named build, coverage, dist outside a git repository; pass path to search one\n";
+        const grep = { pattern: "MAX_RETRIES", mode: "files_with_matches" };
+        const outputs = await runToolSequence(root, [
+          { name: "grep_files", input: grep },
+          { name: "glob_files", input: { pattern: "**/*.py" } },
+          { name: "grep_files", input: { pattern: "MAX_RETRIES", mode: "count" } },
+          { name: "glob_files", input: { pattern: "**/*.py", mode: "count" } },
+          { name: "grep_files", input: { ...grep, path: "build" } },
+          { name: "grep_files", input: { ...grep, path: "src" } },
+        ]);
+        expect(outputs).toEqual([
+          `[grep] 1 files with matches for MAX_RETRIES\n - src/app.py\n${note}`,
+          `[glob] 1 matches for **/*.py\n - src/app.py\n${note}`,
+          `[grep] count 1 matching lines in 1 files for MAX_RETRIES\n${note}`,
+          `[glob] count 1 matches for **/*.py\n${note}`,
+          "[grep] 1 files with matches for MAX_RETRIES\n - build/config.py\n",
+          "[grep] 1 files with matches for MAX_RETRIES\n - src/app.py\n",
+        ]);
+
+        // A skipped folder is never opened, so one fx can't read is still named.
+        chmodSync(join(root.workspace, "build"), 0o000);
+        try {
+          const unreadable = await runToolSequence(root, [{ name: "grep_files", input: grep }]);
+          expect(unreadable).toEqual([`[grep] 1 files with matches for MAX_RETRIES\n - src/app.py\n${note}`]);
+        } finally {
+          chmodSync(join(root.workspace, "build"), 0o755);
+        }
+
+        // Inside a git repository git's rules decide, so nothing is skipped
+        // by name and there is no note.
+        const init = Bun.spawnSync(["git", "init", "-q"], { cwd: root.workspace });
+        expect(init.exitCode).toBe(0);
+        const inRepository = await runToolSequence(root, [
+          { name: "grep_files", input: grep },
+          { name: "glob_files", input: { pattern: "**/*.py" } },
+        ]);
+        expect(inRepository).toEqual([
+          "[grep] 4 files with matches for MAX_RETRIES\n - build/config.py\n - coverage/c.py\n - dist/old.py\n - src/app.py\n",
+          "[glob] 4 matches for **/*.py\n - build/config.py\n - coverage/c.py\n - dist/old.py\n - src/app.py\n",
+        ]);
+      } finally {
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "glob pattern cannot escape the separately approved search root",
     async () => {
       const root = createIsolatedRoot();
@@ -1847,6 +1955,62 @@ describe("filesystem path handling", () => {
         expect(gateway.remainingResponseCount()).toBe(0);
         expect(json.tool_calls).toEqual([
           expect.objectContaining({ name: "shell", status: "success" }),
+        ]);
+      } finally {
+        gateway.stop();
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "read_file of a file that a shell call created in the same step runs",
+    async () => {
+      const root = createIsolatedRoot();
+      const gateway = startFakeGateway([
+        sse([
+          {
+            type: "tool-call",
+            toolCallId: "make_file_1",
+            toolName: "shell",
+            input: { action: "run", command: "printf made-content > made.txt" },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "read_made_1",
+            toolName: "read_file",
+            input: { path: "made.txt" },
+          },
+          {
+            type: "finish",
+            finishReason: { unified: "tool-calls", raw: "tool-calls" },
+          },
+        ]),
+        finalText("read after write handled"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Create made.txt, then read it."],
+          {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const json = parseFxJson(result);
+
+        expect(gateway.requests).toHaveLength(2);
+        expect(gateway.remainingResponseCount()).toBe(0);
+        expect(readFileSync(join(root.workspace, "made.txt"), "utf8")).toBe(
+          "made-content",
+        );
+        const readOutput = toolResultOutput(gateway.requests[1].body, "read_made_1");
+        expect(readOutput).toContain("made-content");
+        expect(readOutput).not.toContain("Not executed");
+        expect(json.tool_calls.map(({ name, status }) => ({ name, status }))).toEqual([
+          { name: "shell", status: "success" },
+          { name: "read_file", status: "success" },
         ]);
       } finally {
         gateway.stop();

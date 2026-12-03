@@ -5,7 +5,8 @@
 //   node --experimental-wasm-jspi sdk/tests/test-durable.mjs [memory|local] [native|wasm]
 import { strict as assert } from "node:assert";
 import { spawn } from "node:child_process";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -14,6 +15,7 @@ import { createFxAgent, createFxEngine, memory } from "../node.js";
 import { createFxEngine as createWasmEngine } from "../fx-sdk.js";
 import { foldSessionLog } from "../durable.js";
 import { holdWrites } from "./hold-writes.mjs";
+import { slowChunkWrites } from "./ui-order-fixtures.mjs";
 import { testHooks } from "./hooks-fixture.mjs";
 
 const durabilityKind = process.argv[2] || "memory";
@@ -27,6 +29,9 @@ const { local } = durabilityKind === "memory" ? {} : await import("../durable/lo
 const { vercelStorage } = durabilityKind === "vercel" ? await import("./vercel-storage.mjs") : {};
 // "world": the app's own World through world(); see app-world.mjs.
 const { appWorldAt, closeAppWorlds } = durabilityKind === "world" ? await import("./app-world.mjs") : {};
+// "world" also restarts an app whose World recovers its runs at startup; see
+// restarted-world.mjs.
+const { restartedWorldAt } = durabilityKind === "world" ? await import("./restarted-world.mjs") : {};
 // Vercel's World is a round trip away, so its tests wait longer for a
 // stream's next chunk, give a function more time, and run longer.
 const remote = durabilityKind === "vercel";
@@ -61,6 +66,8 @@ const crashSteer = (kind) => (kind === "image"
   ? [{ type: "text", text: "use lookup with this" }, { type: "image", data: onePixelPng, mimeType: "image/png" }]
   : "use lookup");
 const resumeNotice = "Resuming from unexpected session interruption.";
+// The user message the gateway adds after a tool result's images.
+const toolImageFollowUp = "Attached image(s) from the tool result.";
 
 const textOf = (message) => typeof message.content === "string"
   ? message.content
@@ -81,7 +88,7 @@ const answer = (text) => [{ type: "text-delta", id: "answer", delta: text }, fin
 // lookup call's input a little at a time for a few seconds; anything else is
 // echoed.
 function framesFor(prompt) {
-  const users = userTexts(prompt).filter((text) => text !== resumeNotice);
+  const users = userTexts(prompt).filter((text) => text !== resumeNotice && text !== toolImageFollowUp);
   const text = users.at(-1) ?? "";
   const results = toolResults(prompt);
   const turnResults = results.filter((part) => String(part.toolCallId).startsWith(`call-${users.length}-`));
@@ -91,6 +98,7 @@ function framesFor(prompt) {
     return answer(`done: ${JSON.stringify(turnResults.at(-1).output)}`);
   }
   if (text === "stall") return null;
+  if (text === "burst reply") return burstReply;
   if (text === "slow reply") return slowReply;
   if (text === "stalled reply") return stalledReply;
   if (text === "slow tool call") return slowToolCall;
@@ -100,6 +108,12 @@ function framesFor(prompt) {
   }
   return answer(`echo: ${text}`);
 }
+
+// A reply that arrives all at once: `burstWords` words, each its own text
+// delta, so the engine's events and the session's lines come in a burst.
+const burstWords = 40;
+const burstWord = (index) => `b${String(index).padStart(2, "0")} `;
+const burstReply = [...Array.from({ length: burstWords }, (_, index) => ({ type: "text-delta", id: "answer", delta: burstWord(index) })), finish("stop")];
 
 // A long reply: `slowFrames` words, one every 40 ms. Each request for one
 // records how many words it sent.
@@ -121,8 +135,11 @@ const server = createServer((request, response) => {
   request.on("end", () => {
     if (request.method === "GET") {
       response.writeHead(200, { "content-type": "application/json" });
-      // It takes images, for the steers that carry one.
-      response.end(JSON.stringify({ object: "list", data: [{ id: "durable/model", type: "language", tags: ["vision", "file-input"] }] }));
+      response.end(JSON.stringify({ object: "list", data: [
+        // It takes images, for the steers that carry one.
+        { id: "durable/model", type: "language", tags: ["vision", "file-input"] },
+        { id: "durable/vision-model", type: "language", tags: ["tool-use", "vision", "file-input"] },
+      ] }));
       return;
     }
     const prompt = JSON.parse(body).prompt;
@@ -507,6 +524,36 @@ test("a prompt streams its turn, and the session replays from any cursor", async
   assert.equal(later[0].type, "turn_end");
   await agent.close();
 });
+
+if (durabilityKind === "local") {
+  // world-local 5.1.1 lands the chunks of a batch in parallel, and its live
+  // reader shows any chunk file it finds, so a chunk that lands late showed
+  // after the ones behind it. local() writes its lines one chunk at a time.
+  test("a reply that arrives in a burst shows its words in order on local() when chunk writes are slow", async () => {
+    // Every fifth word's chunk lands 250 ms late.
+    const slow = slowChunkWrites((text) => {
+      const word = /"delta":"b(\d+) "/.exec(text);
+      return word && Number(word[1]) % 5 === 1 ? 250 : 0;
+    });
+    try {
+      const agent = createFxAgent(agentOptions(await durabilityFor()));
+      const turn = agent.prompt("burst reply");
+      const { sessionId } = await turn.accepted;
+      const live = readLines(agent.session(sessionId).stream(0), burstWords + 2, 3000);
+      const { text, result } = await collect(turn);
+      assert.equal(result.stopReason, "end_turn");
+      const reply = Array.from({ length: burstWords }, (_, index) => burstWord(index)).join("");
+      assert.equal(text, reply, "the turn's own events show the reply in order");
+      const lines = await live;
+      assert.equal(lines.filter((line) => line.type === "text_delta").map((line) => line.delta).join(""), reply, "a reader open from the start shows the reply in order");
+      assert.ok(slow.delayed.length > 0, "chunk writes were slow");
+      assert.equal(lines.at(-1).type, "turn_end");
+      await agent.close();
+    } finally {
+      slow.restore();
+    }
+  });
+}
 
 test("each session's stream holds only its own turns", async () => {
   const agent = createFxAgent(agentOptions(await durabilityFor()));
@@ -1349,6 +1396,41 @@ for (const tool of ["lookup", "send"]) {
   });
 }
 
+for (const tool of ["lookup", "send"]) {
+  test(`a hand-off during a ${tool} call yields the turn after the call, and another agent continues it, each step once`, async () => {
+    const durability = await durabilityFor();
+    const cutoffs = [];
+    const onEvent = (event) => { if (event.type === "session.handoff" || event.type === "session.deadline") cutoffs.push(event.type); };
+    const first = createFxAgent(agentOptions(durability, { onEvent }));
+    const second = createFxAgent(agentOptions(durability, { onEvent }));
+    const held = gate(tool);
+    const before = requests.length;
+    const runsBefore = runs.filter(([name]) => name === tool).length;
+    const session = first.session();
+    const turn = session.prompt(`use ${tool}`);
+    await held.started;
+    const handedOff = first.handOff();
+    gates.delete(tool);
+    held.open();
+    await handedOff;
+    // Another process continues the turn. On local() the queue went with the
+    // first agent's World, so a resume asks for it; elsewhere it finds the
+    // turn already going on, or ended.
+    void second.session(session.id).resume().result.catch(() => {});
+    const { result } = await collect(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(runs.filter(([name]) => name === tool).length - runsBefore, 1, "the call ran once");
+    const sent = requests.slice(before);
+    assert.equal(sent.length, 2, "each model step ran once");
+    assert.ok(sent.every((prompt) => !JSON.stringify(prompt).includes(resumeNotice)), "a yield is not an interruption");
+    const lines = await readLines(first.session(session.id).stream(0), 32);
+    assert.equal(lines.filter((line) => line.type === "turn_yield").length, 1);
+    assert.deepEqual(cutoffs, [], "nothing was cut off");
+    await first.close();
+    await second.close();
+  });
+}
+
 // A call the resume answers as possibly run ends on the session stream, once,
 // with what the model heard, so a viewer never shows it running for good.
 function assertEndedAsPossiblyRun(lines, id) {
@@ -1656,6 +1738,49 @@ if (durabilityKind !== "memory") {
   });
 }
 
+if (durabilityKind === "world") {
+  // The app shares its World with the Workflow SDK, and the World recovers
+  // its runs as the restarted app starts it: the session goes back to
+  // libfx's queue, not to the Workflow SDK's, which would fail it
+  // (`tests/tla/sdk/QueueRecovery.tla` LibfxRunsNotFailed).
+  test("a crash mid-turn, then a World that recovers its runs at startup: the session is not failed, and its turn ends", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-durable-recovery-"));
+    dirs.push(dir);
+    const child = spawn(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), durabilityKind, engineBackend, "--child", dir, "lookup"], {
+      stdio: ["ignore", "pipe", "inherit"], env: { ...process.env },
+    });
+    const exited = new Promise((resolveExit) => child.once("exit", resolveExit));
+    let output = "";
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    try {
+      await until(() => output.includes("\n"), "the child to start its tool", testTimeoutMs / 2);
+    } finally {
+      child.kill("SIGKILL");
+      await exited;
+    }
+    const { sessionId } = JSON.parse(output.trim().split("\n")[0]);
+    const restarted = await restartedWorldAt(dir);
+    try {
+      const agent = createFxAgent(agentOptions(restarted.durability));
+      // It takes the World's deliveries before the World starts.
+      await agent.newSessionId();
+      await restarted.start();
+      const ofSession = () => restarted.deliveries.filter((delivery) => delivery.runId === sessionId);
+      await until(() => ofSession().length > 0, "recovery to deliver the session's run");
+      assert.deepEqual(await restarted.run(sessionId), { status: "running", namespace: "libfx" }, "the session's run is not failed");
+      assert.deepEqual(ofSession().map(({ consumer, attempt, status }) => ({ consumer, attempt, status })), [{ consumer: "libfx", attempt: 1, status: 200 }], "libfx's route took the session's run and acked it");
+      const requestsBefore = requests.length;
+      const { result } = await collect(agent.session(sessionId).resume());
+      assert.equal(result.stopReason, "end_turn", "the turn the crash left open ends");
+      assert.ok(requests.length > requestsBefore, "the resumed turn's model requests reached the fake gateway");
+      assert.equal((await restarted.run(sessionId)).status, "running");
+      await agent.close();
+    } finally {
+      await restarted.close();
+    }
+  });
+}
+
 test("an option the backend rejects fails the first turn once", async () => {
   const events = [];
   const agent = createFxAgent(agentOptions(await durabilityFor(), {
@@ -1671,17 +1796,330 @@ test("an option the backend rejects fails the first turn once", async () => {
   await agent.close();
 });
 
-test("a prompt the engine refuses ends its own turn once, and the session goes on", async () => {
-  const agent = createFxAgent(agentOptions(await durabilityFor()));
+// A 1x1 PNG, as bytes, for the image tests below.
+const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=";
+const pngBytes = () => Uint8Array.from(atob(pngBase64), (char) => char.charCodeAt(0));
+
+test("a prompt the engine would refuse throws, stores nothing, and the session goes on", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor(), { model: "durable/vision-model" }));
   const session = agent.session();
-  const empty = await session.prompt("").result;
-  assert.equal(empty.stopReason, "error");
-  const malformed = await session.prompt([{ type: "text" }]).result;
-  assert.equal(malformed.stopReason, "error");
-  const { text, result } = await collect(session.prompt("hello again"));
+  const image = (data, mimeType = "image/png") => ({ type: "image", data, mimeType });
+  for (const [input, refusal] of [
+    ["", /prompt is empty/],
+    [[{ type: "text" }], /text prompt block 0 requires text/],
+    [[{ type: "text", text: "look" }, image("not base64!")], /image prompt block 1 requires canonical base64 data/],
+    [[{ type: "text", text: "look" }, image(pngBytes())], /a durable prompt carries image data as a base64 string/],
+    [[{ type: "text", text: "look" }, image(pngBase64, "image/jpeg")], /image prompt block 1 holds image\/png data, not image\/jpeg/],
+    [[{ type: "text", text: "look" }, image(pngBase64, "image/gif")], /image prompt block 1 holds image\/png data, not image\/gif/],
+    [[{ type: "text", text: "look" }, image(Buffer.from([1, 2, 3, 4]).toString("base64"))], /image prompt block 1 is not a PNG, JPEG, GIF or WebP image/],
+    [[{ type: "text", text: "look" }, image(pngBase64, "image/bmp")], /image prompt block 1 mimeType must be image\/png, image\/jpeg, image\/gif or image\/webp/],
+    [[{ type: "text", text: "look" }, ...Array.from({ length: 9 }, () => image(pngBase64))], /prompt cannot contain more than 8 images/],
+  ]) {
+    assert.throws(() => session.prompt(input, { messageId: "refused" }), refusal);
+  }
+  // Nothing was stored under that id, so a prompt with it runs.
+  const { text, result } = await collect(session.prompt("hello again", { messageId: "refused" }));
   assert.equal(result.stopReason, "end_turn");
   assert.equal(text, "echo: hello again");
   await agent.close();
+});
+
+test("a durable prompt's images reach the model as the base64 it was given", async () => {
+  const png = pngBase64;
+  const agent = createFxAgent(agentOptions(await durabilityFor(), { model: "durable/vision-model" }));
+  const { text, result } = await collect(agent.session().prompt([
+    { type: "text", text: "look" },
+    { type: "image", data: png, mimeType: "image/png" },
+    { type: "image", data: png, mimeType: "image/png", sourceRef: "uploads:shot" },
+  ]));
+  assert.equal(result.stopReason, "end_turn");
+  // The model hears each image's placeholder alongside its text.
+  assert.equal(text, "echo: look\n[Image #1]\n[Image #2]");
+  const files = chats.at(-1).prompt
+    .filter((message) => message.role === "user" && Array.isArray(message.content))
+    .flatMap((message) => message.content)
+    .filter((part) => part.type === "file");
+  const file = { type: "file", mediaType: "image/png", data: { type: "data", data: png } };
+  assert.deepEqual(files, [file, file]);
+  await agent.close();
+});
+
+test("an image read that fails while the engine opens runs the turn again instead of failing it", async () => {
+  const base = await durabilityFor();
+  // memory() hands out its sessions directly, so one image read can fail.
+  if (typeof base.create !== "function") return;
+  const fault = { failReads: 0 };
+  const durability = {
+    ...base,
+    create() {
+      const backend = base.create();
+      return {
+        ...backend,
+        async session(id) {
+          const log = await backend.session(id);
+          return {
+            ...log,
+            images: {
+              put: (name, bytes) => log.images.put(name, bytes),
+              get: async (name) => {
+                if (fault.failReads > 0) {
+                  fault.failReads -= 1;
+                  throw new Error("the image store did not answer");
+                }
+                return log.images.get(name);
+              },
+            },
+          };
+        },
+      };
+    },
+  };
+  const png = pngBase64;
+  const first = createFxAgent(agentOptions(durability, { model: "durable/vision-model" }));
+  const session = first.session();
+  assert.equal((await session.prompt([{ type: "text", text: "look" }, { type: "image", data: png, mimeType: "image/png" }]).result).stopReason, "end_turn");
+  await first.close();
+  // A new agent's engine reads the session's image as it opens; that read
+  // fails once.
+  fault.failReads = 1;
+  const second = createFxAgent(agentOptions(durability, { model: "durable/vision-model" }));
+  const { result } = await collect(second.session(session.id).prompt("and now"));
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(fault.failReads, 0, "the failed read happened");
+  const files = chats.at(-1).prompt
+    .filter((message) => message.role === "user" && Array.isArray(message.content))
+    .flatMap((message) => message.content)
+    .filter((part) => part.type === "file");
+  assert.deepEqual(files.map((part) => part.data?.data), [png]);
+  await second.close();
+});
+
+test("an engine given an image the log names refuses it, so a worker that can't read names fails the turn", async () => {
+  // The log holds a stored image as `data: { sha256 }`, which an engine that
+  // predates names can't read, with or without a sourceRef: such a worker
+  // fails the turn instead of running it without the image.
+  const { durability: _durability, tools: _tools, ...engineOptions } = agentOptions(null, { model: "durable/vision-model" });
+  const engine = await createFxEngine(engineOptions);
+  const named = { type: "image", mimeType: "image/png", data: { sha256: "a".repeat(64) } };
+  for (const block of [named, { ...named, sourceRef: "uploads:shot" }]) {
+    assert.throws(() => engine.prompt([{ type: "text", text: "look" }, block]), /requires base64 data, bytes, or a Blob/);
+  }
+  await engine.close();
+});
+
+test("a durable prompt checks the copy its log holds, so a getter can't pass one image and store another", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor(), { model: "durable/vision-model" }));
+  let reads = 0;
+  const block = { type: "image", mimeType: "image/png" };
+  Object.defineProperty(block, "data", { enumerable: true, get: () => (reads++ === 0 ? pngBase64 : Buffer.from([1, 2, 3, 4]).toString("base64")) });
+  const { result } = await collect(agent.session().prompt([{ type: "text", text: "look" }, block]));
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(reads, 1, "the block was read once");
+  const files = chats.at(-1).prompt.flatMap((message) => Array.isArray(message.content) ? message.content : []).filter((part) => part.type === "file");
+  assert.deepEqual(files.map((part) => part.data?.data), [pngBase64]);
+  await agent.close();
+});
+
+test("a durable prompt cancelled while its image is stored is never stored, and sends no cancel", async () => {
+  const base = await durabilityFor();
+  // memory() hands out its sessions directly, so its image writes can be held.
+  if (typeof base.create !== "function") return;
+  let release;
+  const held = new Promise((resolveHeld) => { release = resolveHeld; });
+  const durability = {
+    ...base,
+    create() {
+      const backend = base.create();
+      return {
+        ...backend,
+        async session(id) {
+          const log = await backend.session(id);
+          return { ...log, images: { put: async (name, bytes) => { await held; return log.images.put(name, bytes); }, get: (name) => log.images.get(name) } };
+        },
+      };
+    },
+  };
+  const agent = createFxAgent(agentOptions(durability, { model: "durable/vision-model" }));
+  const session = agent.session();
+  const controller = new AbortController();
+  const turn = session.prompt([{ type: "text", text: "look" }, { type: "image", data: pngBase64, mimeType: "image/png" }], { messageId: "withdrawn", signal: controller.signal });
+  await new Promise((resolveWait) => setTimeout(resolveWait, 20));
+  controller.abort();
+  // The prompt stops waiting for its image write at once.
+  await turn.accepted;
+  assert.equal((await turn.result).stopReason, "cancelled");
+  release();
+  // Neither the prompt nor a cancel naming it was stored: one stored would
+  // answer a prompt with its id from the log, and a cancel would end it.
+  const { text, result } = await collect(session.prompt("hello again", { messageId: "withdrawn" }));
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(text, "echo: hello again");
+  await agent.close();
+});
+
+test("an engine refuses the same prompts in prompt(), before its core sees them", async () => {
+  const { durability: _durability, tools: _tools, ...engineOptions } = agentOptions(null, { model: "durable/vision-model" });
+  const engine = await createFxEngine(engineOptions);
+  assert.throws(() => engine.prompt(""), /prompt is empty/);
+  assert.throws(() => engine.prompt([{ type: "text", text: "look" }, { type: "image", data: pngBytes(), mimeType: "image/jpeg" }]), /holds image\/png data, not image\/jpeg/);
+  await assert.rejects(engine.prompt([{ type: "text", text: "look" }, { type: "image", data: new File([pngBytes()], "shot.jpg", { type: "image/jpeg" }) }]).result, /holds image\/png data, not image\/jpeg/);
+  const { result } = await collect(engine.prompt("hello"));
+  assert.equal(result.stopReason, "end_turn");
+  await engine.close();
+});
+
+test("a durable session saves each image once, and a new agent sends it again", async () => {
+  // A PNG header, then filler, so its bytes are easy to look for.
+  const header = Uint8Array.from(atob("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII="), (char) => char.charCodeAt(0));
+  const bytes = new Uint8Array(300_000);
+  bytes.set(header);
+  for (let index = header.length; index < bytes.length; index += 1) bytes[index] = (index * 31 + 7) & 255;
+  const base64 = Buffer.from(bytes).toString("base64");
+  const durability = await durabilityFor();
+  const holdsImage = (data) => data.includes(Buffer.from(base64.slice(1000, 1100))) || data.includes(Buffer.from(bytes.subarray(1000, 1064)));
+  const savedData = (entry) => (entry.k === "record" || entry.k === "checkpoint" ? Buffer.from(entry.data, "base64") : Buffer.from(JSON.stringify(entry)));
+  // A remote World keeps nothing on this machine, so what reaches it is
+  // watched instead: each entry the log appends, and each stream write.
+  const sent = { entries: [], imageWrites: 0 };
+  if (remote) {
+    const open = durability.world.bind(durability);
+    durability.world = async () => {
+      const world = await open();
+      const create = world.events.create.bind(world.events);
+      world.events.create = async (runId, event, ...rest) => {
+        const input = event?.eventData?.input;
+        if (input instanceof Uint8Array) {
+          try {
+            const entry = JSON.parse(Buffer.from(input).toString("utf8"));
+            if (typeof entry?.k === "string") sent.entries.push(entry);
+          } catch {}
+        }
+        return create(runId, event, ...rest);
+      };
+      const write = world.streams.write.bind(world.streams);
+      world.streams.write = async (runId, stream, data, ...rest) => {
+        if (data instanceof Uint8Array && Buffer.from(data).equals(Buffer.from(bytes))) sent.imageWrites += 1;
+        return write(runId, stream, data, ...rest);
+      };
+      return world;
+    };
+  }
+  const first = createFxAgent(agentOptions(durability, { model: "durable/vision-model" }));
+  const session = first.session();
+  // Records that only name the image stay small, so the second prompt is
+  // `bulky`: its turn's end saves a checkpoint, which must name the images too.
+  for (const text of ["look", bulky]) {
+    const { result } = await collect(session.prompt([{ type: "text", text }, { type: "image", data: base64, mimeType: "image/png" }]));
+    assert.equal(result.stopReason, "end_turn");
+  }
+  // A turn's checkpoint is saved after its end, and close() waits for it.
+  await first.close();
+  if (durabilityKind === "memory" || remote) {
+    // Every entry, records and checkpoints decoded: names only.
+    const entries = remote ? sent.entries : (await (await durability.create().session(session.id)).readSince("0")).map(({ entry }) => entry);
+    assert.ok(entries.some((entry) => entry.k === "checkpoint"));
+    assert.ok(!entries.map(savedData).some(holdsImage), "no entry holds the image");
+  }
+  if (remote) {
+    assert.equal(sent.imageWrites, 1, "the World got the image's bytes once");
+  } else if (durabilityKind !== "memory") {
+    const files = [];
+    for (const entry of await readdir(dirs.at(-1), { withFileTypes: true, recursive: true })) {
+      if (!entry.isFile()) continue;
+      try {
+        files.push(await readFile(join(entry.parentPath ?? entry.path, entry.name)));
+      } catch (error) {
+        if (error?.code !== "ENOENT") throw error;
+      }
+    }
+    assert.ok(!files.some((data) => data.includes(Buffer.from(base64.slice(1000, 1100)))), "no file holds the image as base64");
+    assert.equal(files.filter((data) => data.includes(Buffer.from(bytes.subarray(1000, 1064)))).length, 1, "one file holds the image's bytes");
+  }
+
+  const second = createFxAgent(agentOptions(durabilityKind === "memory" ? durability : await durabilityFor({ dir: dirs.at(-1) }), { model: "durable/vision-model" }));
+  const { result } = await collect(second.session(session.id).prompt("and now"));
+  assert.equal(result.stopReason, "end_turn");
+  const files = chats.at(-1).prompt
+    .filter((message) => message.role === "user" && Array.isArray(message.content))
+    .flatMap((message) => message.content)
+    .filter((part) => part.type === "file");
+  assert.deepEqual(files.map((part) => part.data?.data), [base64, base64]);
+  await second.close();
+});
+
+// A PNG of 300 KB with filler after its header, so its bytes are easy to
+// look for, as base64.
+const shotBytes = (() => {
+  const header = Uint8Array.from(atob(onePixelPng), (char) => char.charCodeAt(0));
+  const bytes = new Uint8Array(300_000);
+  bytes.set(header);
+  for (let index = header.length; index < bytes.length; index += 1) bytes[index] = (index * 17 + 3) & 255;
+  return bytes;
+})();
+const shotBase64 = Buffer.from(shotBytes).toString("base64");
+const shotName = createHash("sha256").update(shotBytes).digest("hex");
+const holdsShot = (data) => data.includes(Buffer.from(shotBase64.slice(1000, 1100))) || data.includes(Buffer.from(shotBytes.subarray(1000, 1064)));
+const entryData = (entry) => (entry.k === "record" || entry.k === "checkpoint" ? Buffer.from(entry.data, "base64") : Buffer.from(JSON.stringify(entry)));
+// Returns the screenshot as a typed result.
+const screenshot = {
+  name: "screenshot",
+  description: "Takes a screenshot",
+  idempotent: true,
+  inputSchema: { type: "object", properties: { key: { type: "string" } } },
+  execute: async () => ({ type: "libfx.tool-result", text: "the screen", images: [{ type: "image", data: shotBase64, mimeType: "image/png" }] }),
+};
+const requestFiles = (prompt) => prompt
+  .filter((message) => message.role === "user" && Array.isArray(message.content))
+  .flatMap((message) => message.content)
+  .filter((part) => part.type === "file")
+  .map((part) => part.data?.data ?? part.data);
+
+test("a durable session saves a tool's image once, its log only names it, and a new agent sends it again", async () => {
+  const durability = await durabilityFor();
+  const withShots = { model: "durable/vision-model", tools: [lookup, send, save, screenshot] };
+  const first = createFxAgent(agentOptions(durability, withShots));
+  const session = first.session();
+  const { result } = await collect(session.prompt("use screenshot"));
+  assert.equal(result.stopReason, "end_turn");
+  assert.deepEqual(requestFiles(chats.at(-1).prompt), [shotBase64], "the model saw the screenshot");
+  await first.close();
+  if (durabilityKind === "memory") {
+    const log = await durability.create().session(session.id);
+    const entries = (await log.readSince("0")).map(({ entry }) => entry);
+    assert.ok(!entries.map(entryData).some(holdsShot), "no entry holds the screenshot");
+    assert.ok(Buffer.from(await log.images.get(shotName)).equals(Buffer.from(shotBytes)), "the image store holds it by name");
+  }
+
+  const second = createFxAgent(agentOptions(durabilityKind === "memory" ? durability : await durabilityFor({ dir: dirs.at(-1) }), withShots));
+  const { result: after } = await collect(second.session(session.id).prompt("and now"));
+  assert.equal(after.stopReason, "end_turn");
+  assert.deepEqual(requestFiles(chats.at(-1).prompt), [shotBase64], "a new agent sends the screenshot again");
+  await second.close();
+});
+
+test("a durable steer saves its image once, and its log entry only names it", async () => {
+  const durability = await durabilityFor();
+  const agent = createFxAgent(agentOptions(durability, { model: "durable/vision-model" }));
+  const session = agent.session();
+  const before = slow.length;
+  const turn = session.prompt("slow reply");
+  await turn.accepted;
+  await until(() => slow.length > before && slow.at(-1).sent > 0, "the reply to stream");
+  await session.steer([{ type: "text", text: "match the shot" }, { type: "image", data: shotBase64, mimeType: "image/png" }], { messageId: "m-shot" });
+  await turn.result;
+  await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "m-shot", "the steer's turn");
+  const steered = chats.findLast(({ prompt }) => userTexts(prompt).some((text) => text.includes("match the shot")));
+  assert.deepEqual(requestFiles(steered.prompt), [shotBase64], "the steer's image reached the model");
+  await agent.close();
+  if (durabilityKind === "memory") {
+    const log = await durability.create().session(session.id);
+    const entries = (await log.readSince("0")).map(({ entry }) => entry);
+    const entry = entries.find((item) => item.k === "input" && item.messageId === "m-shot");
+    assert.ok(entry, "the steer is in the log");
+    assert.deepEqual(entry.input.find((block) => block.type === "image").data, { sha256: shotName });
+    assert.ok(!entries.map(entryData).some(holdsShot), "no entry holds the image");
+    assert.ok(Buffer.from(await log.images.get(shotName)).equals(Buffer.from(shotBytes)), "the image store holds it by name");
+  }
 });
 
 test("the fx harness tells a refused turn from one whose core exited under it", async () => {
@@ -1837,6 +2275,24 @@ test("a checkpoint restores the conversation in a new agent", async () => {
   const restored = createFxAgent(agentOptions(await durabilityFor(), { checkpoint }));
   assert.equal((await restored.prompt("what was the word").result).stopReason, "end_turn");
   assert.deepEqual(userTexts(requests.at(-1)), ["remember the word kiwi", "what was the word"]);
+  await restored.close();
+});
+
+test("a checkpoint after an image prompt holds the image, and a new agent sends it", async () => {
+  const png = pngBase64;
+  const agent = createFxAgent(agentOptions(await durabilityFor(), { model: "durable/vision-model" }));
+  const look = [{ type: "text", text: "look" }, { type: "image", data: png, mimeType: "image/png" }];
+  assert.equal((await agent.prompt(look).result).stopReason, "end_turn");
+  // The session's records name the image; the checkpoint carries its bytes.
+  const checkpoint = await agent.checkpoint();
+  await agent.close();
+  const restored = createFxAgent(agentOptions(await durabilityFor(), { checkpoint, model: "durable/vision-model" }));
+  assert.equal((await restored.prompt("what was in it").result).stopReason, "end_turn");
+  const files = chats.at(-1).prompt
+    .filter((message) => message.role === "user" && Array.isArray(message.content))
+    .flatMap((message) => message.content)
+    .filter((part) => part.type === "file");
+  assert.deepEqual(files.map((part) => part.data?.data), [png]);
   await restored.close();
 });
 

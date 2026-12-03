@@ -4,19 +4,25 @@ const acp_server = @import("acp/server.zig");
 const jsonrpc = @import("acp/jsonrpc.zig");
 const gateway_provider = @import("core/gateway/gateway_provider.zig");
 const provider_set = @import("core/gateway/provider_set.zig");
+const stream_provider = @import("core/agent/stream_provider.zig");
 const agent_steps = @import("core/config/agent_steps.zig");
 const context_contract = @import("core/workspace/context_contract.zig");
 const host = @import("core/hosts/host.zig");
+const secret = @import("core/auth/secret.zig");
 const host_attachments = @import("core/hosts/host_attachments.zig");
 const agent_checkpoint = @import("core/agent/runtime/checkpoint.zig");
 const io_mod = @import("core/shared/io.zig");
 const fetch_state = @import("napi_fetch_state.zig");
-const streamable_http = @import("core/mcp/streamable_http.zig");
+const http_config = @import("core/mcp/http_config.zig");
 const host_stream_provider = @import("gateway/host_stream_provider.zig");
 const host_openai_codex = @import("gateway/host_openai_codex.zig");
+const openai_codex = @import("gateway/openai_codex.zig");
 const host_xai_grok = @import("gateway/host_xai_grok.zig");
+const host_google_gemini = @import("gateway/host_google_gemini.zig");
+const google_gemini = @import("gateway/google_gemini.zig");
 const host_chat_completions = @import("gateway/host_chat_completions.zig");
 const configured_provider = @import("core/config/configured_provider.zig");
+const durable_model = @import("core/shared/durable_model.zig");
 const provider_catalog = @import("core/auth/provider_catalog.zig");
 const model_provider = @import("core/config/model_provider.zig");
 const oauth_transport = @import("core/auth/oauth_transport.zig");
@@ -31,6 +37,24 @@ const max_input_bytes = 8 * 1024 * 1024;
 const max_output_bytes = 8 * 1024 * 1024;
 const max_output_message_bytes = 64 * 1024 * 1024;
 const max_fetch_request_bytes = 8 * 1024 * 1024;
+/// The largest request body a provider sends over the fetch bridge: its
+/// budget less room for the request's method, URL, and headers, which hold
+/// at most the URL and API key this addon accepts and the other headers.
+const max_bridge_request_body_bytes = max_fetch_request_bytes - (max_url_bytes + max_api_key_bytes + 64 * 1024);
+
+/// `provider` with its requests fit to the fetch bridge, so they leave out
+/// their oldest images instead of failing.
+fn bridgeBound(provider: stream_provider.Provider) stream_provider.Provider {
+    var bound = provider;
+    bound.max_request_bytes = max_bridge_request_body_bytes;
+    return bound;
+}
+
+fn configuredBridgeBundle(raw: ?*anyopaque, definition: *const configured_provider.Definition) provider_set.Bundle {
+    var bundle = host_chat_completions.bundle(raw, definition);
+    if (bundle.agent_stream) |stream| bundle.agent_stream = bridgeBound(stream);
+    return bundle;
+}
 const max_fetch_response_bytes = 8 * 1024 * 1024;
 // One attachment holds one prompt image or one kernel checkpoint, the larger.
 const max_attachment_bytes = agent_checkpoint.max_checkpoint_bytes;
@@ -39,7 +63,7 @@ const max_inbound_attachment_bytes = 8 * 1024 * 1024;
 const max_outbound_attachments = 4;
 const max_outbound_attachment_bytes = 8 * 1024 * 1024;
 const max_api_key_bytes = 64 * 1024;
-const max_model_bytes = 1024;
+const max_model_bytes = durable_model.max_bytes;
 // Matches types.ReasoningEffort.max_name_bytes.
 const max_effort_bytes = 64;
 const max_path_bytes = 16 * 1024;
@@ -98,6 +122,9 @@ const ReadyNotifier = struct {
 comptime {
     if (build_options.napi_surface != .core) {
         @compileError("libfx N-API core requires -Dnapi-surface=core");
+    }
+    if (!build_options.libfx_kernel) {
+        @compileError("the Node addon runs libfx's kernel; build it with libfx_kernel true");
     }
 }
 
@@ -376,6 +403,8 @@ const FetchBridge = struct {
     last_consumed_handle: ?fetch_state.Handle = null,
     next_handle: fetch_state.Handle = 1,
     status: u16 = 0,
+    /// The response's Retry-After in whole seconds, or -1 when it has none.
+    retry_after_seconds: i32 = -1,
     ready: ?*ReadyNotifier = null,
 
     fn clearPendingRequest(self: *FetchBridge) void {
@@ -465,6 +494,20 @@ const FetchBridge = struct {
         };
     }
 
+    /// Read only after `statusFn` reports the response, so the value the host
+    /// published with the status is already in place.
+    fn retryAfterFn(raw: ?*anyopaque, handle: i32) i32 {
+        const self: *FetchBridge = @ptrCast(@alignCast(raw.?));
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return switch (self.phase) {
+            .streaming => |active| if (active == handle) self.retry_after_seconds else -1,
+            .terminal => |terminal| if (terminal.handle == handle and terminal.kind == .success) self.retry_after_seconds else -1,
+            else => -1,
+        };
+    }
+
     fn next(raw: ?*anyopaque, handle: i32, out: []u8) i32 {
         const self: *FetchBridge = @ptrCast(@alignCast(raw.?));
         const io = io_mod.getIo();
@@ -513,6 +556,7 @@ const FetchBridge = struct {
         self.clearPendingRequest();
         self.phase = decision.phase;
         self.status = 0;
+        self.retry_after_seconds = -1;
         self.response.clearRetainingCapacity();
         self.response_offset = 0;
         self.wake.broadcast(io);
@@ -537,13 +581,14 @@ const FetchBridge = struct {
         return fetch_state.disposition(self.phase, self.last_consumed_handle, handle);
     }
 
-    fn startResponse(self: *FetchBridge, handle: fetch_state.Handle, status: u16) FetchOperationResult {
+    fn startResponse(self: *FetchBridge, handle: fetch_state.Handle, status: u16, retry_after_seconds: i32) FetchOperationResult {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         const decision = fetch_state.decide(self.phase, .{ .start = handle });
         if (decision.action == .stale) return .stale;
         self.status = status;
+        self.retry_after_seconds = retry_after_seconds;
         self.phase = decision.phase;
         self.wake.broadcast(io);
         return .applied;
@@ -638,6 +683,7 @@ const Runtime = struct {
     stream_context: host_stream_provider.ProviderContext = undefined,
     codex_context: host_openai_codex.Context = undefined,
     grok_context: host_xai_grok.Context = undefined,
+    google_context: host_google_gemini.Context = undefined,
     /// The app's configured provider, when `provider` names one.
     custom_context: ?host_chat_completions.Context = null,
     input: InputQueue = .{},
@@ -683,26 +729,34 @@ const Runtime = struct {
             .chat_url = builtin_gateway.provider.chat_url,
         };
         var providers = provider_set.gateway_only(.{
+            .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true, .declares_effort_levels = true },
             .presentation = builtin_gateway.provider_bundle.presentation,
             .auth_strategy = .vercel,
             .fallback_model_capabilities_fn = builtin_gateway.provider_bundle.fallback_model_capabilities_fn,
-            .agent_stream = host_stream_provider.provider(&self.stream_context),
+            .agent_stream = bridgeBound(host_stream_provider.provider(&self.stream_context)),
             .model_catalog = @import("gateway/host_model_catalog.zig").provider(&self.stream_context.transport),
         });
         providers.codex = .{
+            .capabilities = openai_codex.bundle_capabilities,
             .presentation = provider_catalog.find(.codex),
             .auth_strategy = .chatgpt,
-            .agent_stream = host_openai_codex.provider(&self.codex_context),
+            .agent_stream = bridgeBound(host_openai_codex.provider(&self.codex_context)),
             .model_catalog = host_openai_codex.modelCatalogProvider(&self.codex_context),
         };
         providers.grok = .{
             .presentation = provider_catalog.find(.grok),
             .auth_strategy = .grok,
-            .agent_stream = host_xai_grok.provider(&self.grok_context),
+            .agent_stream = bridgeBound(host_xai_grok.provider(&self.grok_context)),
             .model_catalog = host_xai_grok.modelCatalogProvider(&self.grok_context),
         };
+        providers.google = .{
+            .capabilities = google_gemini.bundle_capabilities,
+            .presentation = provider_catalog.find(.google),
+            .agent_stream = bridgeBound(host_google_gemini.provider(&self.google_context)),
+            .model_catalog = host_google_gemini.model_catalog_provider,
+        };
         if (self.custom_context) |*context| {
-            providers.configured_fn = host_chat_completions.bundle;
+            providers.configured_fn = configuredBridgeBundle;
             providers.configured_context = context;
         }
         acp_server.runWithTransport(
@@ -738,9 +792,6 @@ const Runtime = struct {
                 .ultrafast_override = self.ultrafast,
                 .home_override = self.home,
                 .workspace_root_override = self.workspace_root,
-                .allow_acp_mcp = false,
-                .allow_native_tools = false,
-                .minimal_kernel = true,
                 .host_attachments = self.attachments.store(),
             },
             jsonrpc.Reader.initCallback(self, Runtime.readInput),
@@ -771,7 +822,7 @@ const Runtime = struct {
         self.attachments.deinit();
         self.input.deinit(self.alloc);
         self.output.deinit(self.alloc);
-        if (self.credential) |value| self.alloc.free(value);
+        if (self.credential) |value| secret.zeroAndFree(self.alloc, value);
         if (self.custom_context) |*context| context.deinit(self.alloc);
         if (self.configured_providers) |json| self.alloc.free(json);
         if (self.model) |model| self.alloc.free(model);
@@ -950,7 +1001,7 @@ const CreateError = error{
 const max_provider_bytes = configured_provider.max_id_bytes;
 const max_configured_providers_bytes = 1024 * 1024;
 
-/// Reads the optional `provider` option: "gateway", "codex", "grok", or the name
+/// Reads the optional `provider` option: a built-in provider's name, or the name
 /// of the provider that the `configuredProviders` option defines.
 fn getProvider(env: c.napi_env, options: c.napi_value) CreateError!?model_provider.ProviderId {
     const alloc = std.heap.c_allocator;
@@ -963,6 +1014,7 @@ fn getProvider(env: c.napi_env, options: c.napi_value) CreateError!?model_provid
     if (std.mem.eql(u8, raw, "gateway")) return .gateway;
     if (std.mem.eql(u8, raw, "codex")) return .codex;
     if (std.mem.eql(u8, raw, "grok")) return .grok;
+    if (std.mem.eql(u8, raw, "google")) return .google;
     const configured = model_provider.parse(raw) orelse return error.InvalidProvider;
     if (configured != .configured) return error.InvalidProvider;
     return configured;
@@ -986,7 +1038,7 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidApiKey,
     };
-    errdefer if (api_key) |value| alloc.free(value);
+    errdefer if (api_key) |value| secret.zeroAndFree(alloc, value);
     // The host authorizes every provider but Gateway, which needs its API key.
     const host_authorized = if (provider) |value| value != .gateway else false;
     if (api_key == null and !host_authorized) return error.InvalidApiKey;
@@ -1028,10 +1080,12 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         else => return error.InvalidGatewayUrl,
     }) orelse (alloc.dupe(u8, builtin_gateway.default_chat_url) catch return error.OutOfMemory);
     errdefer alloc.free(gateway_chat_url);
-    streamable_http.validateEndpoint(gateway_chat_url) catch return error.InvalidGatewayUrl;
+    http_config.validateEndpoint(gateway_chat_url) catch return error.InvalidGatewayUrl;
     if (!std.mem.eql(u8, gateway_chat_url, builtin_gateway.default_chat_url)) {
         const uri = std.Uri.parse(gateway_chat_url) catch return error.InvalidGatewayUrl;
         if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return error.InvalidGatewayUrl;
+        // A local gateway names its port, as `sdk/engine.js` and `sdk/NAPI.md` require.
+        if (uri.port == null) return error.InvalidGatewayUrl;
     }
 
     const runtime = alloc.create(Runtime) catch return error.OutOfMemory;
@@ -1062,9 +1116,11 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         .next_fn = FetchBridge.next,
         .close_fn = FetchBridge.close,
         .consumed_fn = FetchBridge.markConsumed,
+        .retry_after_fn = FetchBridge.retryAfterFn,
     });
     runtime.codex_context = .{ .transport = runtime.stream_context.transport };
     runtime.grok_context = .{ .transport = runtime.stream_context.transport };
+    runtime.google_context = .{ .transport = runtime.stream_context.transport };
     if (configured_providers) |json| {
         var context = host_chat_completions.Context.init(alloc, runtime.stream_context.transport, json) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -1080,12 +1136,23 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     return runtime;
 }
 
+/// The `provider` option's error, naming the built-in providers in catalog order.
+const invalid_provider_message: [:0]const u8 = blk: {
+    var text: []const u8 = "provider must be ";
+    for (provider_catalog.provider_names, 0..) |name, index| {
+        text = text ++ (if (index == 0) "" else ", ") ++ "\"" ++ name ++ "\"";
+    }
+    text = text ++ " or a configured provider's name";
+    const terminated = text ++ "\x00";
+    break :blk terminated[0..text.len :0];
+};
+
 fn throwCreateError(env: c.napi_env, err: CreateError) c.napi_value {
     return switch (err) {
         error.JavaScriptException => null,
         error.TooManyRuntimes => throw(env, "LIBFX_NATIVE_LIMIT", "too many active native runtimes"),
         error.InvalidApiKey => throw(env, "LIBFX_INVALID_ARGUMENT", "apiKey is required and must be a bounded string"),
-        error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "provider must be \"gateway\", \"codex\", \"grok\" or a configured provider's name"),
+        error.InvalidProvider => throw(env, "LIBFX_INVALID_ARGUMENT", invalid_provider_message.ptr),
         error.InvalidConfiguredProvider => throw(env, "LIBFX_INVALID_ARGUMENT", "configuredProviders must validly define the selected provider, without credentials"),
         error.InvalidModel => throw(env, "LIBFX_INVALID_ARGUMENT", "model must be a bounded string"),
         error.InvalidEffort => throw(env, "LIBFX_INVALID_ARGUMENT", "effort must be a bounded string"),
@@ -1382,10 +1449,40 @@ fn startCoreFetchResponse(env: c.napi_env, info: c.napi_callback_info) callconv(
     const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
     const runtime = lockRuntime(env, runtime_handle) orelse return null;
     defer unlockRuntime(runtime_handle);
+    const status = fetch_status_arg(env, argv[2]) orelse return null;
+    return fetch_operation_value(env, runtime.fetch.startResponse(fetch_handle, status, -1));
+}
+
+/// Like `startCoreFetchResponse`, and also publishes the response's
+/// Retry-After in whole seconds, or -1 when it has none. A separate export so
+/// a loader can tell whether the addon takes it.
+fn startCoreFetchResponseWithRetryAfter(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    var argv: [4]c.napi_value = undefined;
+    const runtime_handle = runtimeHandleArg(env, info, &argv) orelse return null;
+    const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
+    const runtime = lockRuntime(env, runtime_handle) orelse return null;
+    defer unlockRuntime(runtime_handle);
+    const status = fetch_status_arg(env, argv[2]) orelse return null;
+    var seconds: f64 = 0;
+    if (c.napi_get_value_double(env, argv[3], &seconds) != c.napi_ok or
+        !std.math.isFinite(seconds) or
+        seconds < -1 or
+        seconds > @as(f64, @floatFromInt(std.math.maxInt(i32))) or
+        @floor(seconds) != seconds)
+    {
+        _ = c.napi_throw_type_error(env, "LIBFX_INVALID_ARGUMENT", "fetch Retry-After must be -1 or a non-negative int32");
+        return null;
+    }
+    return fetch_operation_value(env, runtime.fetch.startResponse(fetch_handle, status, @intFromFloat(seconds)));
+}
+
+fn fetch_status_arg(env: c.napi_env, value: c.napi_value) ?u16 {
     var status: u32 = 0;
-    if (c.napi_get_value_uint32(env, argv[2], &status) != c.napi_ok or status > std.math.maxInt(u16))
-        return throw(env, "LIBFX_INVALID_ARGUMENT", "fetch response status must be a uint16");
-    return fetch_operation_value(env, runtime.fetch.startResponse(fetch_handle, @intCast(status)));
+    if (c.napi_get_value_uint32(env, value, &status) != c.napi_ok or status > std.math.maxInt(u16)) {
+        _ = throw(env, "LIBFX_INVALID_ARGUMENT", "fetch response status must be a uint16");
+        return null;
+    }
+    return @intCast(status);
 }
 
 fn pushCoreFetchResponse(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -1482,6 +1579,9 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) callco
     var supports_grok: c.napi_value = undefined;
     if (!statusOk(env, c.napi_get_boolean(env, true, &supports_grok), "could not create Grok capability")) return null;
     if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsGrok", supports_grok), "could not export Grok capability")) return null;
+    var supports_google: c.napi_value = undefined;
+    if (!statusOk(env, c.napi_get_boolean(env, true, &supports_google), "could not create Google capability")) return null;
+    if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsGoogle", supports_google), "could not export Google capability")) return null;
     var supports_configured: c.napi_value = undefined;
     if (!statusOk(env, c.napi_get_boolean(env, true, &supports_configured), "could not create configured provider capability")) return null;
     if (!statusOk(env, c.napi_set_named_property(env, exports, "supportsConfiguredProvider", supports_configured), "could not export configured provider capability")) return null;
@@ -1497,6 +1597,7 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) callco
     if (!exportFunction(env, exports, "coreFetchActive", coreFetchActive)) return null;
     if (!exportFunction(env, exports, "coreFetchDisposition", coreFetchDisposition)) return null;
     if (!exportFunction(env, exports, "startCoreFetchResponse", startCoreFetchResponse)) return null;
+    if (!exportFunction(env, exports, "startCoreFetchResponseWithRetryAfter", startCoreFetchResponseWithRetryAfter)) return null;
     if (!exportFunction(env, exports, "pushCoreFetchResponse", pushCoreFetchResponse)) return null;
     if (!exportFunction(env, exports, "finishCoreFetch", finishCoreFetch)) return null;
     if (!exportFunction(env, exports, "failCoreFetch", failCoreFetch)) return null;

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const model_capabilities = @import("model_capabilities.zig");
 const types = @import("../shared/types.zig");
 
@@ -28,6 +29,7 @@ pub const SettingId = enum {
     statusline_workspace,
     slash_menu_categories,
     collapse_tool_calls,
+    message_background,
     session_titles,
     model,
     effort,
@@ -35,9 +37,12 @@ pub const SettingId = enum {
     ultrafast_mode,
     permission_mode,
     sound_level,
-    startup_scrollback,
     prompt_history,
+    rex_session_rename,
 };
+
+/// The ConfigChange source of an effort change, which the TUI and ACP both send.
+pub const effort_change_source = "effort";
 
 pub const Spec = struct {
     id: SettingId,
@@ -60,9 +65,10 @@ pub const Snapshot = struct {
     statusline_workspace: bool = false,
     slash_menu_categories: bool = true,
     collapse_tool_calls: bool = false,
+    message_background: bool = false,
     session_titles: bool = true,
-    startup_scrollback: bool = true,
     prompt_history: bool = true,
+    rex_session_rename: bool = true,
     sound_level: []const u8 = "on",
 
     pub fn value(self: Snapshot, id: SettingId) []const u8 {
@@ -77,9 +83,10 @@ pub const Snapshot = struct {
             .statusline_workspace => onOff(self.statusline_workspace),
             .slash_menu_categories => onOff(self.slash_menu_categories),
             .collapse_tool_calls => onOff(self.collapse_tool_calls),
+            .message_background => onOff(self.message_background),
             .session_titles => onOff(self.session_titles),
-            .startup_scrollback => onOff(self.startup_scrollback),
             .prompt_history => onOff(self.prompt_history),
+            .rex_session_rename => onOff(self.rex_session_rename),
             .sound_level => self.sound_level,
         };
     }
@@ -191,14 +198,9 @@ pub const Menu = struct {
     category: Category = .all,
     selected_index: usize = 0,
     window_start: usize = 0,
-    startup_scrollback: bool = true,
 
     pub fn open(self: *Menu) void {
         self.* = .{ .active = true };
-    }
-
-    pub fn openWithStartupScrollback(self: *Menu, enabled: bool) void {
-        self.* = .{ .active = true, .startup_scrollback = enabled };
     }
 
     pub fn close(self: *Menu) void {
@@ -264,15 +266,16 @@ const specs = [_]Spec{
     .{ .id = .statusline_workspace, .category = .interface, .label = "Status line workspace", .description = "Show the workspace path and Git branch in the status line" },
     .{ .id = .slash_menu_categories, .category = .interface, .label = "Slash menu categories", .description = "Show categories and skill sources in slash-command results" },
     .{ .id = .collapse_tool_calls, .category = .interface, .label = "Collapse tool calls", .description = "Show only a summary for each group of tool calls" },
+    .{ .id = .message_background, .category = .interface, .label = "Message background", .description = "Fill the background behind your sent messages" },
     .{ .id = .model, .category = .agent, .label = "Model", .description = "Choose the model used for new turns" },
     .{ .id = .effort, .category = .agent, .label = "Reasoning effort", .description = "Control how much reasoning the model applies" },
     .{ .id = .fast_mode, .category = .agent, .label = "Fast mode", .description = "Use faster inference when the model supports it" },
-    .{ .id = .ultrafast_mode, .category = .agent, .label = "Ultra mode", .description = "Request the highest-speed mode when the model supports it" },
+    .{ .id = .ultrafast_mode, .category = .agent, .label = "Ultrafast mode", .description = "Request the highest-speed mode when the model supports it" },
     .{ .id = .permission_mode, .category = .agent, .label = "Permission mode", .description = "Choose when fx asks before taking actions" },
     .{ .id = .session_titles, .category = .agent, .label = "Session titles", .description = "Generate a short session title from the first prompt" },
     .{ .id = .sound_level, .category = .notifications, .label = "Sound level", .description = "Choose off, on, or max sounds and terminal bells" },
-    .{ .id = .startup_scrollback, .category = .advanced, .label = "Startup scrollback", .description = "Restore terminal output when fx starts" },
     .{ .id = .prompt_history, .category = .advanced, .label = "Prompt history", .description = "Save accepted prompts and slash commands for composer history" },
+    .{ .id = .rex_session_rename, .category = .advanced, .label = "Rex session names", .description = "In a Rex tab, name the Rex session after the chat title when Rex lets agents rename sessions" },
 };
 
 const on_off_options = [_][]const u8{ "off", "on" };
@@ -280,29 +283,18 @@ const permission_options = [_][]const u8{ "ask", "auto", "full access" };
 const sound_level_options = [_][]const u8{ "off", "on", "max" };
 
 pub fn filteredCount(snapshot: Snapshot, category: Category, query: []const u8) usize {
-    var count: usize = 0;
-    for (specs) |spec| {
-        if (matches(snapshot, spec, category, query)) count += 1;
-    }
-    return count;
+    return settingsFilter(snapshot, category, query).count();
 }
 
 pub fn itemAt(snapshot: Snapshot, category: Category, query: []const u8, display_index: usize) ?Item {
-    var match_index: usize = 0;
-    for (specs) |spec| {
-        if (!matches(snapshot, spec, category, query)) continue;
-        if (match_index == display_index) {
-            return .{
-                .id = spec.id,
-                .category = spec.category,
-                .label = spec.label,
-                .description = spec.description,
-                .value = snapshot.value(spec.id),
-            };
-        }
-        match_index += 1;
-    }
-    return null;
+    const spec = specs[settingsFilter(snapshot, category, query).at(display_index) orelse return null];
+    return .{
+        .id = spec.id,
+        .category = spec.category,
+        .label = spec.label,
+        .description = spec.description,
+        .value = snapshot.value(spec.id),
+    };
 }
 
 pub fn optionCount(snapshot: *const Snapshot, id: SettingId) usize {
@@ -367,32 +359,38 @@ fn staticOptionsFor(id: SettingId) []const []const u8 {
         .statusline_workspace,
         .slash_menu_categories,
         .collapse_tool_calls,
+        .message_background,
         .session_titles,
-        .startup_scrollback,
         .prompt_history,
+        .rex_session_rename,
         => &on_off_options,
         .sound_level => &sound_level_options,
         .permission_mode => &permission_options,
     };
 }
 
-fn matches(snapshot: Snapshot, spec: Spec, category: Category, query: []const u8) bool {
-    return (category == .all or spec.category == category) and matchesQuery(snapshot, spec, query);
-}
+/// The settings in the shown category, in catalog order, kept by
+/// `fuzzy_match.Filter`. A setting matches by its label or id, or by the
+/// words of its description and current value.
+const SettingMatches = struct {
+    snapshot: Snapshot,
+    category: Category,
+    query: []const u8,
 
-fn matchesQuery(snapshot: Snapshot, spec: Spec, query: []const u8) bool {
-    var tokens = std.mem.tokenizeAny(u8, query, " \t\r\n");
-    while (tokens.next()) |token| {
-        if (!tokenMatches(snapshot, spec, token)) return false;
+    pub fn matchAt(self: SettingMatches, position: usize) ?fuzzy_match.Match {
+        const spec = specs[position];
+        if (self.category != .all and spec.category != self.category) return null;
+        return fuzzy_match.match(self.query, &.{
+            .{ .text = spec.label },
+            .{ .text = @tagName(spec.id) },
+            .{ .text = spec.description, .kind = .text },
+            .{ .text = self.snapshot.value(spec.id), .kind = .text },
+        });
     }
-    return true;
-}
+};
 
-fn tokenMatches(snapshot: Snapshot, spec: Spec, token: []const u8) bool {
-    return std.ascii.findIgnoreCase(spec.label, token) != null or
-        std.ascii.findIgnoreCase(spec.description, token) != null or
-        std.ascii.findIgnoreCase(snapshot.value(spec.id), token) != null or
-        std.ascii.findIgnoreCase(@tagName(spec.id), token) != null;
+fn settingsFilter(snapshot: Snapshot, category: Category, query: []const u8) fuzzy_match.Filter(SettingMatches) {
+    return .init(.{ .snapshot = snapshot, .category = category, .query = query }, specs.len);
 }
 
 fn onOff(value: bool) []const u8 {
@@ -421,13 +419,12 @@ test "settings catalog projects grouped searchable preferences" {
         .permission_mode = "ask",
         .statusline_context = true,
         .statusline_workspace = false,
-        .startup_scrollback = true,
         .prompt_history = true,
         .sound_level = "on",
     };
 
-    try std.testing.expectEqual(@as(usize, 14), filteredCount(snapshot, .all, ""));
-    try std.testing.expectEqual(@as(usize, 5), filteredCount(snapshot, .interface, ""));
+    try std.testing.expectEqual(@as(usize, 15), filteredCount(snapshot, .all, ""));
+    try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .interface, ""));
     try std.testing.expectEqual(@as(usize, 6), filteredCount(snapshot, .agent, ""));
     try std.testing.expectEqual(@as(usize, 1), filteredCount(snapshot, .notifications, ""));
     try std.testing.expectEqual(@as(usize, 2), filteredCount(snapshot, .advanced, ""));
@@ -436,9 +433,12 @@ test "settings catalog projects grouped searchable preferences" {
     try std.testing.expectEqual(SettingId.model, current_model.id);
     try std.testing.expectEqualStrings("zai/glm-5.2", current_model.value);
 
-    const startup = itemAt(snapshot, .all, "restore startup", 0).?;
-    try std.testing.expectEqual(SettingId.startup_scrollback, startup.id);
-    try std.testing.expectEqualStrings("on", startup.value);
+    const history = itemAt(snapshot, .advanced, "", 0).?;
+    try std.testing.expectEqual(SettingId.prompt_history, history.id);
+    try std.testing.expectEqualStrings("on", history.value);
+    const rex = itemAt(snapshot, .advanced, "", 1).?;
+    try std.testing.expectEqual(SettingId.rex_session_rename, rex.id);
+    try std.testing.expectEqualStrings("on", rex.value);
     try std.testing.expect(itemAt(snapshot, .all, "missing preference", 0) == null);
 }
 
@@ -463,7 +463,6 @@ test "settings catalog returns typed edit choices without effects" {
         .supports_fast_mode = true,
         .permission_mode = "ask",
         .statusline_context = true,
-        .startup_scrollback = true,
         .prompt_history = true,
         .sound_level = "on",
     };
@@ -490,6 +489,19 @@ test "settings catalog exposes collapse tool calls as an interface toggle" {
     try std.testing.expectEqualStrings("on", collapse.value);
 }
 
+test "settings catalog exposes message background as an interface toggle that starts off" {
+    const defaults: Snapshot = .{};
+    const item = itemAt(defaults, .interface, "message background", 0).?;
+
+    try std.testing.expectEqual(SettingId.message_background, item.id);
+    try std.testing.expectEqualStrings("Message background", item.label);
+    try std.testing.expectEqualStrings("Fill the background behind your sent messages", item.description);
+    try std.testing.expectEqualStrings("off", item.value);
+    const turn_on = changeAt(&defaults, .message_background, 1).?;
+    try std.testing.expectEqual(SettingId.message_background, turn_on.setting);
+    try std.testing.expectEqualStrings("on", turn_on.value);
+}
+
 test "settings catalog exposes slash menu categories as an interface toggle" {
     const shown: Snapshot = .{ .slash_menu_categories = true };
     const item = itemAt(shown, .interface, "slash menu categories", 0).?;
@@ -513,7 +525,6 @@ test "settings menu navigates rows and changes selected values inline" {
         .fast_mode = true,
         .permission_mode = "ask",
         .statusline_context = true,
-        .startup_scrollback = true,
         .prompt_history = true,
         .sound_level = "on",
     };
@@ -538,9 +549,6 @@ test "settings menu navigates rows and changes selected values inline" {
     menu.category = .agent;
     menu.selected_index = 0;
     try std.testing.expect(menu.changeSelectedOption(&snapshot, "", 1) == null);
-
-    menu.openWithStartupScrollback(false);
-    try std.testing.expect(!menu.startup_scrollback);
 }
 
 test "notification level keeps the existing off on and max policy" {

@@ -7,7 +7,7 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const sidecar_file = "display.json";
+const sidecar_file = "display.json";
 pub const max_sidecar_bytes: usize = 16 * 1024;
 const max_title_words: usize = 8;
 pub const max_title_bytes: usize = 240;
@@ -187,16 +187,16 @@ pub fn encodeSidecar(alloc: Allocator, metadata: DisplayMetadata) ![]u8 {
     defer out.deinit();
 
     try out.writer.writeAll("{\"schema_version\":1,\"title\":");
-    try std.json.Stringify.value(metadata.title, .{}, &out.writer);
+    try text_utils.writeJsonCompact(metadata.title, &out.writer);
     try out.writer.writeAll(",\"preview\":");
     if (metadata.preview) |preview| {
-        try std.json.Stringify.value(preview, .{}, &out.writer);
+        try text_utils.writeJsonCompact(preview, &out.writer);
     } else {
         try out.writer.writeAll("null");
     }
     try out.writer.writeAll(",\"origin_workspace_root\":");
     if (metadata.origin_workspace_root) |root| {
-        try std.json.Stringify.value(root, .{}, &out.writer);
+        try text_utils.writeJsonCompact(root, &out.writer);
     } else {
         try out.writer.writeAll("null");
     }

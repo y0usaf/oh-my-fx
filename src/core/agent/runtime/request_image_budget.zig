@@ -6,6 +6,7 @@
 const std = @import("std");
 const types = @import("../../shared/types.zig");
 const image_attachments = @import("../../images/image_attachments.zig");
+const image_data = @import("../../images/image_data.zig");
 const utf8PrefixLength = @import("../../config/context_limits.zig").utf8PrefixLength;
 
 const Allocator = std.mem.Allocator;
@@ -23,6 +24,13 @@ pub const Limits = struct {
     max_request_bytes: usize = default_max_request_bytes,
     max_images: usize = default_max_request_images,
 };
+
+/// The size a request must fit: the limit learned from the provider, else
+/// the default, and never more than the transport can carry.
+pub fn maxRequestBytes(learned: ?usize, transport: ?usize) usize {
+    const limit = learned orelse default_max_request_bytes;
+    return if (transport) |cap| @min(limit, cap) else limit;
+}
 
 /// Returns how many of the oldest images must leave a request of
 /// `request_bytes` for it to fit `limits`. `image_bytes` holds each image's
@@ -54,6 +62,66 @@ pub fn withholdOldestImages(
     limits: Limits,
     tool_text_limit: usize,
 ) Allocator.Error!Projection {
+    const sizes = try imageSizes(arena, messages);
+    return withhold(arena, messages, oldestImagesToWithhold(sizes, request_bytes, limits), tool_text_limit);
+}
+
+/// The number of oldest images to leave out when the fewest that fit is
+/// `minimal`, rounded up to the end of a block. Leaving out one more image
+/// for each new one would change the cached prompt at its oldest image on
+/// every request. Blocks count from the oldest image: each holds a quarter of
+/// `limits.max_images` images, or ends sooner at the image that brings it to
+/// a quarter of `limits.max_request_bytes`. A new image never moves an
+/// earlier block, so as a session grows the cut moves only forward, about
+/// once per block. The newest block is never left out to round, and a
+/// request that needs nothing left out leaves nothing out. `sizes` holds
+/// every image's serialized size, oldest first.
+pub fn blockCut(sizes: []const usize, minimal: usize, limits: Limits) usize {
+    if (minimal == 0 or minimal >= sizes.len) return minimal;
+    const block_images = @max(1, limits.max_images / 4);
+    const block_bytes = @max(1, limits.max_request_bytes / 4);
+    var count: usize = 0;
+    var bytes: usize = 0;
+    for (sizes, 0..) |size, index| {
+        count += 1;
+        bytes +|= size;
+        if (count < block_images and bytes < block_bytes) continue;
+        const end = index + 1;
+        if (end >= sizes.len) return minimal;
+        if (end >= minimal) return end;
+        count = 0;
+        bytes = 0;
+    }
+    return minimal;
+}
+
+/// A size no request is fit below: the default, or a larger limit learned
+/// from a provider's rejection. A transport may lower either, never raise it.
+pub fn largestRequestBytes(learned: ?usize) usize {
+    return @max(default_max_request_bytes, learned orelse 0);
+}
+
+/// Leaves out the oldest images a request of at most `max_request_bytes`
+/// can't carry by their serialized size alone, before the request is built.
+/// A request re-sends every image the session keeps, so building it whole
+/// would hold all of them, encoded, at once. A body is never smaller than
+/// its images, so this withholds no image `withholdOldestImages` would keep
+/// for a limit of at most `max_request_bytes`.
+pub fn withholdImagesPastLimit(
+    arena: Allocator,
+    messages: []const ChatMessage,
+    max_request_bytes: usize,
+    tool_text_limit: usize,
+) Allocator.Error!Projection {
+    const sizes = try imageSizes(arena, messages);
+    var images_bytes: usize = 0;
+    for (sizes) |size| images_bytes +|= size;
+    const withheld = oldestImagesToWithhold(sizes, images_bytes, .{ .max_request_bytes = max_request_bytes });
+    return withhold(arena, messages, withheld, tool_text_limit);
+}
+
+/// Each image's serialized size, oldest first, allocated in `arena`.
+pub fn imageSizes(arena: Allocator, messages: []const ChatMessage) Allocator.Error![]const usize {
     var sizes: std.ArrayList(usize) = .empty;
     for (messages) |message| {
         for (message.images) |image| {
@@ -65,7 +133,11 @@ pub fn withholdOldestImages(
             for (memory.tool_images) |image| try sizes.append(arena, image.data.len);
         }
     }
-    const withheld = oldestImagesToWithhold(sizes.items, request_bytes, limits);
+    return sizes.items;
+}
+
+/// `messages` with its `withheld` oldest images replaced by notes.
+pub fn withhold(arena: Allocator, messages: []const ChatMessage, withheld: usize, tool_text_limit: usize) Allocator.Error!Projection {
     if (withheld == 0) return .{ .messages = messages };
 
     const projected = try arena.dupe(ChatMessage, messages);
@@ -95,9 +167,7 @@ pub fn withholdOldestImages(
 
 fn writeAttachmentNotice(writer: *std.Io.Writer, image: types.ImageAttachment) std.Io.Writer.Error!void {
     try writer.print("[Image #{d} not sent to keep the request under the provider's size limit.", .{image.id});
-    if (image.inline_data == null) {
-        if (image.snapshot_path) |path| try writer.print(" The original is saved at {s}; read_file it to see it again.", .{path});
-    }
+    if (image_attachments.savedImagePath(image)) |path| try writer.print(" The original is saved at {s}; read_file it to see it again.", .{path});
     try writer.writeAll("]\n");
 }
 
@@ -127,11 +197,112 @@ test "oldest images leave until the request fits" {
     try std.testing.expectEqual(@as(usize, 0), oldestImagesToWithhold(&.{}, 50_000, limits));
 }
 
+test "a request fits the transport's limit as well as the provider's" {
+    try std.testing.expectEqual(default_max_request_bytes, maxRequestBytes(null, null));
+    try std.testing.expectEqual(@as(usize, 4000), maxRequestBytes(4000, null));
+    // A host transport that carries less lowers either limit.
+    try std.testing.expectEqual(@as(usize, 8000), maxRequestBytes(null, 8000));
+    try std.testing.expectEqual(@as(usize, 4000), maxRequestBytes(4000, 8000));
+    try std.testing.expectEqual(@as(usize, 3000), maxRequestBytes(4000, 3000));
+}
+
 test "oldest images leave when a request carries too many" {
     const limits = Limits{ .max_request_bytes = 1_000_000, .max_images = 2 };
     const sizes = [_]usize{ 10, 10, 10, 10 };
     try std.testing.expectEqual(@as(usize, 2), oldestImagesToWithhold(&sizes, 100, limits));
     try std.testing.expectEqual(@as(usize, 0), oldestImagesToWithhold(sizes[0..2], 100, limits));
+}
+
+test "a session past the image limit leaves images out a block at a time" {
+    const limits = Limits{ .max_request_bytes = 1_000_000, .max_images = 100 };
+    const sizes: [130]usize = @splat(10);
+    // The fewest that fit is one per image past 100; blocks hold 25.
+    try std.testing.expectEqual(@as(usize, 0), blockCut(sizes[0..100], 0, limits));
+    try std.testing.expectEqual(@as(usize, 25), blockCut(sizes[0..101], 1, limits));
+    try std.testing.expectEqual(@as(usize, 25), blockCut(sizes[0..125], 25, limits));
+    try std.testing.expectEqual(@as(usize, 50), blockCut(sizes[0..126], 26, limits));
+    // Rounding never leaves out the newest block.
+    try std.testing.expectEqual(@as(usize, 26), blockCut(sizes[0..30], 26, limits));
+    // Large images end a block sooner: a quarter of the byte limit each.
+    const large = [_]usize{ 300_000, 300_000, 300_000, 300_000 };
+    try std.testing.expectEqual(@as(usize, 1), blockCut(&large, 1, limits));
+    try std.testing.expectEqual(@as(usize, 3), blockCut(&large, 3, limits));
+}
+
+fn blockEnds(sizes: []const usize, limits: Limits, ends: *std.bit_set.Static(16)) void {
+    const block_images = @max(1, limits.max_images / 4);
+    const block_bytes = @max(1, limits.max_request_bytes / 4);
+    var count: usize = 0;
+    var bytes: usize = 0;
+    for (sizes, 0..) |size, index| {
+        count += 1;
+        bytes += size;
+        if (count < block_images and bytes < block_bytes) continue;
+        ends.set(index + 1);
+        count = 0;
+        bytes = 0;
+    }
+}
+
+test "a block cut covers the fewest that fit, keeps the newest block, and only grows" {
+    const limits = Limits{ .max_request_bytes = 40, .max_images = 8 };
+    const alphabet = [_]usize{ 1, 4, 9 };
+    var sizes: [8]usize = undefined;
+    var len: usize = 0;
+    while (len <= 7) : (len += 1) {
+        var combos: usize = 1;
+        for (0..len) |_| combos *= alphabet.len;
+        for (0..combos) |combo| {
+            var rest = combo;
+            for (sizes[0..len]) |*size| {
+                size.* = alphabet[rest % alphabet.len];
+                rest /= alphabet.len;
+            }
+            const seq = sizes[0..len];
+            var ends: std.bit_set.Static(16) = .empty;
+            blockEnds(seq, limits, &ends);
+            var previous: usize = 0;
+            for (0..len + 1) |minimal| {
+                const cut = blockCut(seq, minimal, limits);
+                try std.testing.expect(cut >= minimal and cut <= len);
+                if (minimal == 0) try std.testing.expectEqual(@as(usize, 0), cut);
+                if (minimal < len) try std.testing.expect(cut < len);
+                if (cut != minimal) try std.testing.expect(ends.isSet(cut));
+                try std.testing.expect(cut >= previous);
+                previous = cut;
+                // A new image never pulls the cut back.
+                for (alphabet) |next| {
+                    sizes[len] = next;
+                    try std.testing.expect(blockCut(sizes[0 .. len + 1], minimal, limits) >= cut);
+                }
+            }
+        }
+    }
+}
+
+test "a growing session moves its cut forward and rarely" {
+    const limits = Limits{ .max_request_bytes = 100_000, .max_images = 20 };
+    var sizes: [80]usize = undefined;
+    var previous: usize = 0;
+    var minimal_changes: usize = 0;
+    var cut_changes: usize = 0;
+    var previous_minimal: usize = 0;
+    for (0..sizes.len) |index| {
+        sizes[index] = 2_000 + (index * 7_919) % 3_000;
+        const seq = sizes[0 .. index + 1];
+        var image_bytes: usize = 0;
+        for (seq) |size| image_bytes += size;
+        const text_bytes = 10_000 + index * 400;
+        const minimal = oldestImagesToWithhold(seq, text_bytes + image_bytes, limits);
+        const cut = blockCut(seq, minimal, limits);
+        try std.testing.expect(cut >= previous);
+        if (minimal != previous_minimal) minimal_changes += 1;
+        if (cut != previous) cut_changes += 1;
+        previous = cut;
+        previous_minimal = minimal;
+    }
+    try std.testing.expect(minimal_changes > 40);
+    try std.testing.expect(cut_changes * 3 <= minimal_changes);
 }
 
 fn testToolImage(arena: Allocator, encoded_len: usize) !types.ToolImage {
@@ -186,6 +357,46 @@ test "withholding keeps history and names how to reload each image" {
     try std.testing.expectEqual(@as([*]const ChatMessage, &messages), unchanged.messages.ptr);
 }
 
+test "images no request can carry leave before it is built, and none it can" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tool_images: [6]types.ToolImage = undefined;
+    for (&tool_images) |*image| image.* = try testToolImage(arena, 4000);
+    const messages = [_]ChatMessage{
+        .{ .role = .tool, .content = "<path>a.png</path>", .tool_result_memory = .{ .tool_images = tool_images[0..3], .tool_image_handle = "image-result-a" } },
+        .{ .role = .tool, .content = "<path>b.png</path>", .tool_result_memory = .{ .tool_images = tool_images[3..], .tool_image_handle = "image-result-b" } },
+    };
+
+    // 24,000 bytes of images against 10,000: the oldest four leave, whatever
+    // the text adds, and the newest two stay for the exact fit.
+    const before = try withholdImagesPastLimit(arena, &messages, 10_000, 4096);
+    try std.testing.expectEqual(@as(usize, 4), before.withheld);
+    try std.testing.expectEqual(@as(usize, 0), before.messages[0].tool_result_memory.?.tool_images.len);
+    try std.testing.expectEqual(@as(usize, 2), before.messages[1].tool_result_memory.?.tool_images.len);
+    // Fitting the whole body withholds at least as many.
+    const sizes = [_]usize{ 4000, 4000, 4000, 4000, 4000, 4000 };
+    for ([_]usize{ 24_000, 24_100, 30_000 }) |body_bytes| {
+        try std.testing.expect(oldestImagesToWithhold(&sizes, body_bytes, .{ .max_request_bytes = 10_000 }) >= before.withheld);
+    }
+
+    // Images that fit by size stay for the exact fit to decide.
+    const fits = try withholdImagesPastLimit(arena, &messages, 30_000, 4096);
+    try std.testing.expectEqual(@as(usize, 0), fits.withheld);
+    try std.testing.expectEqual(@as([*]const ChatMessage, &messages), fits.messages.ptr);
+
+    // The image count limit applies too.
+    const many: [default_max_request_images + 5]usize = @splat(1);
+    try std.testing.expectEqual(@as(usize, 5), oldestImagesToWithhold(&many, many.len, .{ .max_request_bytes = largestRequestBytes(null) }));
+}
+
+test "no learned limit lowers the bound a request is fit below" {
+    try std.testing.expectEqual(default_max_request_bytes, largestRequestBytes(null));
+    try std.testing.expectEqual(default_max_request_bytes, largestRequestBytes(1000));
+    // A rejected request that was mostly text can teach a larger limit.
+    try std.testing.expectEqual(default_max_request_bytes + 1, largestRequestBytes(default_max_request_bytes + 1));
+}
+
 test "withheld snapshot attachments point at their saved file" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -201,6 +412,25 @@ test "withheld snapshot attachments point at their saved file" {
         "[Image #3 not sent to keep the request under the provider's size limit. The original is saved at /home/u/.fx/sessions/s/images/3.bin; read_file it to see it again.]\n",
         notice.written(),
     );
+}
+
+test "a prompt image left out for size names its session's blob (D89)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var image = try image_attachments.captureInlineImageBytesInMemory(arena, 1, "image/png", &image_data.testPngHeader(10, 10));
+    image.snapshot_path = try arena.dupe(u8, "/tmp/fx-image-snapshots-0123456789abcdef/image-1.bin");
+    image.blob_path = try arena.dupe(u8, "/Users/example/.fx/sessions/v2/s/blobs/0123abcd");
+    const in_blob = [_]ChatMessage{.{ .role = .user, .content = "look", .images = &.{image} }};
+    const named = try withholdImagesPastLimit(arena, &in_blob, 1, 4096);
+    try std.testing.expectEqual(@as(usize, 1), named.withheld);
+    try std.testing.expect(std.mem.find(u8, named.messages[0].content.?, "The original is saved at /Users/example/.fx/sessions/v2/s/blobs/0123abcd;") != null);
+    // Inline bytes without a blob have no saved file to name.
+    var unsaved = image;
+    unsaved.blob_path = null;
+    const inline_only = [_]ChatMessage{.{ .role = .user, .content = "look", .images = &.{unsaved} }};
+    const unnamed = try withholdImagesPastLimit(arena, &inline_only, 1, 4096);
+    try std.testing.expect(std.mem.find(u8, unnamed.messages[0].content.?, "saved at") == null);
 }
 
 test "a withheld tool image without a saved handle says so plainly" {

@@ -9,10 +9,14 @@
 //! TYPESAFE_API_KEY; TYPESAFE_BASE_URL overrides the endpoint for tests.
 
 const std = @import("std");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const types = @import("../../core/shared/types.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const testing_listener = @import("../../core/shared/testing_listener.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const net_proxy = @import("../../core/shared/net_proxy.zig");
+const gateway_client = @import("../../gateway/client.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -129,11 +133,14 @@ pub fn review(
         .gateway_team = input.tenant,
     };
     debug_trace.logf("permission", "event=auto_review_typesafe_selected endpoint={s} via_gateway={}", .{ config.endpoint, route.via_gateway });
-    return permission_auto_classifier.Reviewer.withTransportModel(.{
+    var reviewer = permission_auto_classifier.Reviewer.withTransportModel(.{
         .context = @ptrCast(&config),
         .build_fn = buildReviewBody,
         .send_fn = sendReview,
-    }, input.cancel_flag, permission_auto_classifier.Reviewer.default_timeout_ms, route.model).review(alloc, request);
+    }, input.cancel_flag, permission_auto_classifier.Reviewer.default_timeout_ms, route.model);
+    // Jev answers with a bare decision, so there is no quote to check.
+    reviewer.require_caution_proof = false;
+    return reviewer.review(alloc, request);
 }
 
 /// Composes the System One request body from the reviewer's already-composed
@@ -190,7 +197,7 @@ fn requestBodyJson(
     };
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    std.json.Stringify.value(body, .{}, &out.writer) catch |err| switch (err) {
+    text_utils.writeJsonCompact(body, &out.writer) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
@@ -203,10 +210,13 @@ fn buildReviewBody(
     _: []const u8,
     instructions: []const types.ChatMessage,
     messages: []const types.ChatMessage,
+    follow_up: []const types.ChatMessage,
     target_call_id: []const u8,
     _: std.Io.Clock.Timestamp,
     _: *std.atomic.Value(bool),
 ) anyerror![]u8 {
+    // This reviewer does not read stored answers, so it never gets read turns.
+    if (follow_up.len > 0) return error.ReadTurnsUnsupported;
     return requestBodyJson(alloc, model, instructions, messages, target_call_id);
 }
 
@@ -326,6 +336,14 @@ fn deinitOwnedDecision(raw: *anyopaque, alloc: Allocator) void {
     alloc.destroy(owned);
 }
 
+/// How a review whose request failed with `err` ends. A network failure is
+/// sent again (`TransportFailure.ofError`). A proxy that rejects its
+/// credentials (407) is no network failure and rejects them again, so that
+/// review is not.
+fn fetchErrorOutcome(err: anyerror, cancelled: bool) permission_auto_classifier.TransportOutcome {
+    return permission_auto_classifier.TransportOutcome.ofSendError(err, cancelled, gateway_client.networkFailureCause(err));
+}
+
 fn sendReview(
     raw_ctx: *anyopaque,
     alloc: Allocator,
@@ -337,7 +355,7 @@ fn sendReview(
     const config: *Config = @ptrCast(@alignCast(raw_ctx));
     _ = model;
     if (cancel_flag.load(.seq_cst)) return .cancelled;
-    if (config.api_key.len == 0 or config.endpoint.len == 0) return .permanent_failure;
+    if (config.api_key.len == 0 or config.endpoint.len == 0) return .{ .failed = .{ .kind = .sign_in, .error_name = "missing_reviewer_credential" } };
 
     const auth_header = alloc.print("Bearer {s}", .{config.api_key}) catch |err| return err;
     defer alloc.free(auth_header);
@@ -355,13 +373,13 @@ fn sendReview(
         }
     }
 
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    var client = net_proxy.newClient(alloc);
     defer client.deinit();
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
     debug_trace.logf("permission", "event=auto_review_typesafe_transport_start payload_bytes={d} via_gateway={}", .{ payload.len, config.via_gateway });
-    const result = client.fetch(.{
+    const result = gateway_client.fetchWithClient(&client, .{
         .location = .{ .url = config.endpoint },
         .method = .POST,
         .payload = payload,
@@ -375,30 +393,29 @@ fn sendReview(
         .redirect_behavior = .unhandled,
     }) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        const outcome: permission_auto_classifier.TransportOutcome =
-            if (err == error.Cancelled or cancel_flag.load(.seq_cst)) .cancelled else .transient_failure;
-        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} reason=fetch_error error={s}", .{ @tagName(outcome), @errorName(err) });
+        const outcome = fetchErrorOutcome(err, cancel_flag.load(.seq_cst));
+        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} kind={s} reason=fetch_error error={s}", .{
+            @tagName(outcome),
+            if (outcome == .failed) @tagName(outcome.failed.kind) else "none",
+            @errorName(err),
+        });
         return outcome;
     };
     if (cancel_flag.load(.seq_cst)) return .cancelled;
 
     const status_code: u16 = @backingInt(result.status);
     if (result.status != .ok) {
-        const outcome: permission_auto_classifier.TransportOutcome =
-            if (status_code == 408 or status_code == 425 or status_code == 429 or status_code >= 500)
-                .transient_failure
-            else
-                .permanent_failure;
-        debug_trace.logf("permission", "event=auto_review_typesafe_transport result={s} http_status={d}", .{ @tagName(outcome), status_code });
-        return outcome;
+        const failure = permission_auto_classifier.TransportFailure.ofHttpStatus(status_code, null);
+        debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind={s} http_status={d}", .{ @tagName(failure.kind), status_code });
+        return .{ .failed = failure };
     }
 
     const body = out.written();
     const jev = parseJevDecision(alloc, body) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.Malformed => {
-            debug_trace.logf("permission", "event=auto_review_typesafe_transport result=transient_failure reason=malformed_jev_body body_bytes={d}", .{body.len});
-            return .transient_failure;
+            debug_trace.logf("permission", "event=auto_review_typesafe_transport result=failed kind=dropped reason=malformed_jev_body body_bytes={d}", .{body.len});
+            return .{ .failed = .{ .kind = .dropped, .error_name = "malformed_jev_body" } };
         },
     };
     debug_trace.logf(
@@ -518,7 +535,7 @@ test "transport maps a loopback 200 to a permission_decision completion" {
     }
 }
 
-test "transport maps a loopback 500 to transient failure and cancel to cancelled" {
+test "transport maps a loopback 500 to a server failure and cancel to cancelled" {
     const alloc = std.testing.allocator;
     var server = try FakeJevServer.init(.internal_error);
     defer server.deinit();
@@ -526,15 +543,38 @@ test "transport maps a loopback 500 to transient failure and cancel to cancelled
     var cancel = std.atomic.Value(bool).init(false);
     var config = Config{ .api_key = "test-key", .endpoint = server.url };
     const deadline: std.Io.Clock.Timestamp = .fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(5000) });
-    try std.testing.expectEqual(
-        permission_auto_classifier.TransportOutcome.transient_failure,
-        try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel),
-    );
+    const failed = try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel);
+    try std.testing.expectEqual(permission_auto_classifier.TransportFailure.Kind.server, failed.failed.kind);
+    try std.testing.expectEqual(@as(u16, 500), failed.failed.http_status);
     cancel.store(true, .seq_cst);
     try std.testing.expectEqual(
         permission_auto_classifier.TransportOutcome.cancelled,
         try sendReview(@ptrCast(&config), alloc, "jev-latest", "{}", deadline, &cancel),
     );
+}
+
+test "a request that fails on a proxy's 407 is not sent again; network failures are" {
+    const Kind = permission_auto_classifier.TransportFailure.Kind;
+    const rejected = fetchErrorOutcome(error.ProxyAuthenticationRequired, false);
+    try std.testing.expectEqual(Kind.rejected, rejected.failed.kind);
+    try std.testing.expect(!rejected.failed.temporary());
+    try std.testing.expectEqual(Kind.dropped, fetchErrorOutcome(error.ProxyConnectFailed, false).failed.kind);
+    try std.testing.expectEqual(Kind.offline, fetchErrorOutcome(error.ConnectionRefused, false).failed.kind);
+    try std.testing.expect(fetchErrorOutcome(error.ProxyAuthenticationRequired, true) == .cancelled);
+    // The transport hands a cancel on from the proxy tunnel as `Canceled`,
+    // while its own paths spell it `Cancelled`. Both are a cancel.
+    try std.testing.expect(fetchErrorOutcome(error.Canceled, false) == .cancelled);
+    try std.testing.expect(fetchErrorOutcome(error.Cancelled, false) == .cancelled);
+}
+
+test "the fake jev server stops when no client connects" {
+    var server = try FakeJevServer.init(.ok);
+    defer server.deinit();
+    try server.start();
+    // Stop it once its thread is waiting for the client that never comes.
+    io_mod.sleep(50 * std.time.ns_per_ms);
+    try server.stop(5_000);
+    try std.testing.expectEqual(@as(usize, 0), server.captured_len);
 }
 
 const FakeJevServer = struct {
@@ -548,7 +588,7 @@ const FakeJevServer = struct {
     url: []u8,
     mode: Mode,
     path: []const u8 = "/v1/systemone",
-    thread: ?std.Thread = null,
+    serving: testing_listener.ServerThread = .{},
     failure: ?anyerror = null,
     captured_head: [4096]u8 = undefined,
     captured_len: usize = 0,
@@ -576,19 +616,26 @@ const FakeJevServer = struct {
     }
 
     fn start(self: *FakeJevServer) !void {
-        std.debug.assert(self.thread == null);
-        self.thread = try std.Thread.spawn(.{}, serveOne, .{self});
+        std.debug.assert(self.serving.thread == null);
+        self.serving.thread = try std.Thread.spawn(.{}, serveOne, .{self});
+    }
+
+    fn stop(self: *FakeJevServer, limit_ms: u32) !void {
+        try self.serving.stop(&self.server, limit_ms);
     }
 
     fn deinit(self: *FakeJevServer) void {
         const zio = self.io_backend.io();
-        if (self.thread) |thread| thread.join();
+        self.stop(5_000) catch |err| {
+            if (self.failure == null) self.failure = err;
+        };
         self.server.deinit(zio);
         std.testing.allocator.free(self.url);
         if (self.failure) |err| std.debug.panic("fake jev server failed: {s}", .{@errorName(err)});
     }
 
     fn serveOne(self: *FakeJevServer) void {
+        defer self.serving.done.store(true, .seq_cst);
         self.serveOneFallible() catch |err| {
             self.failure = err;
         };
@@ -596,8 +643,9 @@ const FakeJevServer = struct {
 
     fn serveOneFallible(self: *FakeJevServer) !void {
         const zio = self.io_backend.io();
-        var stream = try self.server.accept(zio);
-        defer stream.close(zio);
+        var stream = (try self.serving.accept(&self.server, zio)) orelse return;
+        defer self.serving.close(zio, stream);
+        if (self.serving.stopping.load(.seq_cst)) return;
         // Read the request head (captured for assertions) and discard the body.
         var socket_buffer: [4096]u8 = undefined;
         var reader = stream.reader(zio, &socket_buffer);

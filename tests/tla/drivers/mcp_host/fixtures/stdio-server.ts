@@ -1,19 +1,25 @@
 // A 2025-11-25 stdio MCP server for the mcp-v2-model case. It logs every
 // lifecycle event to FIXTURE_LOG as JSONL ({t, name, pid, ev, ...}):
-//   start, listed (answered tools/list), eof (stdin ended), sigterm, recv, sent.
+//   start, listed (answered tools/list), eof (stdin ended, as it exits),
+//   sigterm, recv, sent; stdin_end when FIXTURE_EXIT_DELAY_MS holds the exit.
 // Env:
 //   FIXTURE_NAME          the server's name in its log lines
 //   FIXTURE_LOG           the JSONL log (appended synchronously)
 //   FIXTURE_INIT_DELAY_MS hold initialize's answer this long (a slow server)
-//   FIXTURE_CONTROL       a folder; the elicit tool waits for "go" in it
-// Tools: echo (answers at once), elicit (2025 elicitations, see below).
+//   FIXTURE_EXIT_DELAY_MS once stdin ends, exit only this much later (a slow stop)
+//   FIXTURE_CONTROL       a folder; the elicit tool waits for "go" in it, and the hold tool for "release"
+//   FIXTURE_HOLD_TOOL     "1" adds the hold tool: it logs call_start, answers once "release" is in
+//                         FIXTURE_CONTROL, and logs call_end just before it answers
+// Tools: echo (answers at once), elicit (2025 elicitations, see below), hold (when asked for).
 import { appendFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
 
 const name = process.env.FIXTURE_NAME ?? "fixture";
 const logPath = process.env.FIXTURE_LOG;
 const initDelay = Number(process.env.FIXTURE_INIT_DELAY_MS ?? "0");
+const exitDelay = Number(process.env.FIXTURE_EXIT_DELAY_MS ?? "0");
 const control = process.env.FIXTURE_CONTROL;
+const holdTool = process.env.FIXTURE_HOLD_TOOL === "1";
 const log = (ev: string, extra: object = {}) => {
   if (logPath) appendFileSync(logPath, JSON.stringify({ t: Date.now(), name, pid: process.pid, ev, ...extra }) + "\n");
 };
@@ -30,6 +36,7 @@ process.on("SIGTERM", () => {
 const tools = [
   { name: "echo", description: "Echo text back", inputSchema: { type: "object", properties: { text: { type: "string" } } } },
   { name: "elicit", description: "Ask the user two questions, withdrawing the first", inputSchema: { type: "object" } },
+  ...(holdTool ? [{ name: "hold", description: "Answer once the harness releases the call", inputSchema: { type: "object" } }] : []),
 ];
 const form = (n: number) => ({
   mode: "form",
@@ -65,6 +72,17 @@ async function elicit(callId: unknown) {
   log("call_end", { answers });
 }
 
+// A call the harness holds: it ends when the harness writes "release", never on a timer. The limit is only a
+// bound for a harness that died.
+async function hold(callId: unknown) {
+  log("call_start");
+  const release = control ? join(control, "release") : null;
+  const deadline = Date.now() + 120_000;
+  while (release && !existsSync(release) && Date.now() < deadline) await Bun.sleep(25);
+  log("call_end");
+  send({ id: callId, result: { content: [{ type: "text", text: `HOLD_DONE ${name}` }] } });
+}
+
 let buffer = "";
 process.stdin.on("data", (chunk) => {
   buffer += chunk.toString();
@@ -75,8 +93,15 @@ process.stdin.on("data", (chunk) => {
   }
 });
 process.stdin.on("end", () => {
-  log("eof");
-  process.exit(0);
+  if (exitDelay === 0) {
+    log("eof");
+    process.exit(0);
+  }
+  log("stdin_end");
+  setTimeout(() => {
+    log("eof");
+    process.exit(0);
+  }, exitDelay);
 });
 
 async function handle(m: { id?: unknown; method?: string; params?: { name?: string }; result?: unknown; error?: unknown }) {
@@ -100,6 +125,7 @@ async function handle(m: { id?: unknown; method?: string; params?: { name?: stri
       return log("listed");
     case "tools/call":
       if (m.params?.name === "elicit") return elicit(m.id);
+      if (m.params?.name === "hold" && holdTool) return hold(m.id);
       return send({ id: m.id, result: { content: [{ type: "text", text: `ECHO ${name}` }] } });
     case "ping":
       return send({ id: m.id, result: {} });

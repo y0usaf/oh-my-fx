@@ -18,9 +18,9 @@ if (backend === "wasm" && !supportsJspi()) {
 
 const encoded = new TextEncoder();
 const supportedModel = "openai/gpt-6-astra";
-const unsupportedModel = "openai/gpt-6-plain";
+const unsupportedModel = "openai/test-model-without-ultrafast";
 const solModel = "openai/gpt-5.6-sol";
-const defaultModel = "spacexai/grok-4.7";
+const defaultModel = "google/gemini-4-neon";
 const catalog = {
   object: "list",
   data: [
@@ -59,7 +59,7 @@ const catalog = {
         },
       },
     },
-    { id: defaultModel, type: "language", owned_by: "spacexai" },
+    { id: defaultModel, type: "language", owned_by: "google" },
   ],
 };
 
@@ -252,7 +252,7 @@ try {
     });
   }
 
-  // Omitted model means the kernel default, not automatic Ultra model selection.
+  // Omitted model means the kernel default, not automatic Ultrafast model selection.
   // Neither an unsupported OpenAI model nor a priced non-OpenAI model can opt in.
   for (const [overrides, model] of [
     [{ ultrafast: true }, defaultModel],

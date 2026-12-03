@@ -6,7 +6,6 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   statSync,
@@ -26,13 +25,19 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
 import { stdoutFrames } from "./render-lab/tape";
+import { logLines, savedSessionIds, storeRoot } from "./saved-sessions";
 
 const TIMEOUT = 30_000;
 const INPUT_SANITY_BUDGET_MS = 5_000;
 const BURST_NAVIGATION_EVENTS = 2_048;
-const FULL_FOOTER = "full detail · ctrl+o close";
+// Chat blocks leave a row or two between them; a scroll that outruns what a
+// frame writes leaves hundreds.
+const MAX_HISTORY_BLANK_ROWS = 12;
+const FULL_FOOTER = "esc close · pgup/pgdn scroll";
 const HISTORY_DONE = "CTRL_O_BRUTAL_HISTORY_DONE";
 const LIVE_START = "CTRL_O_BRUTAL_LIVE_0001";
 const LIVE_DONE = "CTRL_O_BRUTAL_LIVE_DONE";
@@ -133,24 +138,23 @@ function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
 }
 
-function committedAssistantOccurrences(home: string, assistant: string): number {
-  const sessionsRoot = join(home, ".fx", "sessions");
-  let count = 0;
-  for (const entry of readdirSync(sessionsRoot, { withFileTypes: true })) {
-    if (!entry.isDirectory() || entry.name === "latest") continue;
-    const eventsPath = join(sessionsRoot, entry.name, "events.jsonl");
-    if (!existsSync(eventsPath)) continue;
-    for (const line of readFileSync(eventsPath, "utf8").split("\n")) {
-      if (line.length === 0) continue;
-      const event = JSON.parse(line) as {
-        event?: { assistant?: { text?: string } };
-      };
-      if (event.event?.assistant?.text === assistant) {
-        count += 1;
-      }
-    }
+/** The most consecutive empty rows in a pane capture. */
+function longestBlankRun(text: string): number {
+  let run = 0;
+  let longest = 0;
+  for (const line of text.split("\n")) {
+    run = line.trim() === "" ? run + 1 : 0;
+    longest = Math.max(longest, run);
   }
-  return count;
+  return longest;
+}
+
+function committedAssistantOccurrences(home: string, assistant: string): number {
+  if (!existsSync(storeRoot(home))) return 0;
+  return savedSessionIds(home).reduce((count, id) =>
+    count + logLines(home, id).filter((line: any) =>
+      line.kind === "item" && line.type === "assistant" && line.data?.text === assistant
+    ).length, 0);
 }
 
 function percentile(values: number[], fraction: number): number {
@@ -951,7 +955,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
   let passed = false;
   try {
     session = await TmuxSession.create({
-      cmd: FX_BIN,
+      cmd: shellQuote(FX_BIN),
       cwd: realpathSync(paths.workspace),
       env: {
         ...gatewayEnv(paths.home, gateway),
@@ -973,6 +977,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
       HISTORY_DONE,
       config.historyTimeoutMs ?? TIMEOUT * 4,
     );
+    await session.waitForPane(turnSettled, TIMEOUT);
     // Held transcript rows settle into native scrollback on the frames
     // right after the answer completes; wait for the settled markers
     // instead of asserting one racy snapshot.
@@ -982,6 +987,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
       compactToolMarker(totalTools - 1),
       TIMEOUT,
     );
+    expect(longestBlankRun(history)).toBeLessThanOrEqual(MAX_HISTORY_BLANK_ROWS);
     expect(countOccurrences(history, HISTORY_DONE)).toBe(1);
     expect(history).toContain(firstChatMarker(config));
     expect(history).toContain(lastChatMarker(config));
@@ -1134,6 +1140,8 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
     writeMetrics();
     const finalScrollback = await waitForScrollback(session, LIVE_DONE, TIMEOUT * 2);
     expect(finalScrollback).toContain(LIVE_DONE);
+    // The reply's words show before its turn is saved.
+    await session.waitForPane(() => committedAssistantOccurrences(paths.home, LIVE_DONE) > 0, TIMEOUT * 2);
     // Terminal reset may duplicate a visible line in tmux; durable state must not.
     expect(committedAssistantOccurrences(paths.home, LIVE_DONE)).toBe(1);
     if ((config.settledCycles ?? 0) > 0) {
@@ -1207,7 +1215,7 @@ async function runStress(config: StressConfig): Promise<StressRoot> {
     if (config.resumeCycles > 0) {
       resumedGateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume-last`,
+        cmd: `${shellQuote(FX_BIN)} --resume last`,
         cwd: realpathSync(paths.workspace),
         env: {
           ...gatewayEnv(paths.home, resumedGateway),
@@ -1309,7 +1317,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: paths.workspace,
         env: { ...gatewayEnv(paths.home, savedGateway), FX_RECORD: paths.tapePath },
         stderrPath: paths.stderrPath,
@@ -1318,7 +1326,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Read saved.txt completely.");
-      await active.waitForText("Saved read complete.", TIMEOUT);
+      await active.waitForReplyAndTurnEnd("Saved read complete.", TIMEOUT);
       for (const width of [100, 80]) {
         await active.resizeWindow(width, 32);
         await active.sendHexBytes(CTRL_O);
@@ -1374,7 +1382,7 @@ test.skipIf(!tmuxAvailable())(
     let active: TmuxSession | null = null;
     try {
       active = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: realpathSync(paths.workspace),
         env: gatewayEnv(paths.home, tallGateway),
         stderrPath: paths.stderrPath,
@@ -1384,7 +1392,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendText("Build a tall transcript.");
-      await active.waitForText(tallTail, TIMEOUT);
+      await active.waitForReplyAndTurnEnd(tallTail, TIMEOUT);
       await active.sendHexBytes(CTRL_O);
       const full = await active.waitForText(FULL_FOOTER, TIMEOUT);
       const rows = full.split("\n");
@@ -1421,7 +1429,7 @@ test.skipIf(!tmuxAvailable())(
     let passed = false;
     try {
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: paths.workspace,
         env: {
           ...gatewayEnv(paths.home, gateway),

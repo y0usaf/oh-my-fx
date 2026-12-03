@@ -1,6 +1,7 @@
 const std = @import("std");
 
-const whitespace = " \t\r\n";
+/// The shell's blanks and newline. A `\r` is part of a word, as the shell reads it.
+pub const whitespace = " \t\n";
 
 pub const LexError = error{
     EmbeddedNul,
@@ -74,6 +75,56 @@ const ShellScan = struct {
     }
 };
 
+/// The first index at or after `i` that is not in a line continuation: the
+/// shell removes each `\` and newline before it reads words, so `|\<newline>|`
+/// is `||` and `$\<newline>(` opens `$(`.
+pub fn skipLineContinuations(input: []const u8, i: usize) usize {
+    var at = i;
+    while (at + 1 < input.len and input[at] == '\\' and input[at + 1] == '\n') at += 2;
+    return at;
+}
+
+/// The byte at or after `i` once line continuations are skipped, or 0 at
+/// the end. `i` must not follow an escaping `\`.
+pub fn byteAfterContinuations(input: []const u8, i: usize) u8 {
+    const at = skipLineContinuations(input, i);
+    return if (at < input.len) input[at] else 0;
+}
+
+/// The byte before `i` once line continuations are skipped, or 0 at the
+/// start. A newline after an escaped `\`, as in `a\\` and a newline, is no
+/// continuation, so the backslashes before it are counted.
+pub fn byteBeforeContinuations(input: []const u8, i: usize) u8 {
+    const at = indexBeforeContinuations(input, i) orelse return 0;
+    return input[at];
+}
+
+/// Where the byte that `byteBeforeContinuations` reads is, or null at the start.
+fn indexBeforeContinuations(input: []const u8, i: usize) ?usize {
+    var at = i;
+    while (at >= 2 and input[at - 1] == '\n' and input[at - 2] == '\\') {
+        if (escapedAt(input, at - 2)) break;
+        at -= 2;
+    }
+    return if (at > 0) at - 1 else null;
+}
+
+/// Whether the byte at `i` follows an odd run of backslashes, so one of
+/// them quotes it.
+fn escapedAt(input: []const u8, i: usize) bool {
+    var backslashes: usize = 0;
+    while (backslashes < i and input[i - 1 - backslashes] == '\\') backslashes += 1;
+    return backslashes % 2 == 1;
+}
+
+/// Whether the `|` or `&` at `i` joins the `>` before it, past line
+/// continuations, into `>|` or `>&`. An escaped `\>` is a plain byte, so
+/// the `|` after it is a pipe and the `&` a background job.
+fn followsRedirect(input: []const u8, i: usize) bool {
+    const at = indexBeforeContinuations(input, i) orelse return false;
+    return input[at] == '>' and !escapedAt(input, at);
+}
+
 pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegment {
     try check_input(command);
 
@@ -87,9 +138,10 @@ pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegme
         const ch = try scan.unquoted(command, i) orelse continue;
 
         if (ch == '|') {
-            if (i > 0 and command[i - 1] == '>') continue;
-            if (i + 1 < command.len and command[i + 1] == '|') {
-                i += 1;
+            if (followsRedirect(command, i)) continue;
+            const next = skipLineContinuations(command, i + 1);
+            if (next < command.len and command[next] == '|') {
+                i = next;
                 continue;
             }
             try segments.append(alloc, trim_segment(command, segment_start, i));
@@ -102,11 +154,31 @@ pub fn pipe_segments(alloc: std.mem.Allocator, command: []const u8) ![]PipeSegme
     return segments.toOwnedSlice(alloc);
 }
 
+/// The segment without the blanks, newlines, and line continuations at its
+/// ends, which run no command. An escaped blank, as in `x\ `, is part of the
+/// last word, and a `\` and newline go together, so the segment never ends
+/// in a `\` that escapes nothing.
 fn trim_segment(command: []const u8, raw_start: usize, raw_end: usize) PipeSegment {
+    const segment = command[0..raw_end];
     var start = raw_start;
+    while (start < raw_end) {
+        const next = skipLineContinuations(segment, start);
+        if (next != start) {
+            start = next;
+        } else if (is_whitespace(command[start])) {
+            start += 1;
+        } else break;
+    }
     var end = raw_end;
-    while (start < end and is_whitespace(command[start])) : (start += 1) {}
-    while (end > start and is_whitespace(command[end - 1])) : (end -= 1) {}
+    while (end > start) {
+        const last = end - 1;
+        if (!escapedAt(command, last)) {
+            if (!is_whitespace(command[last])) break;
+            end = last;
+        } else if (command[last] == '\n' and last > start) {
+            end = last - 1;
+        } else break;
+    }
     return .{ .text = command[start..end], .start = start, .end = end };
 }
 
@@ -122,16 +194,16 @@ pub fn unsafe_compound_indicator(command: []const u8) bool {
         const maybe_ch = scan.unquoted(command, i) catch return true;
         const ch = maybe_ch orelse continue;
 
-        if (ch == '$' and i + 1 < command.len and command[i + 1] == '(') return true;
+        if (ch == '$' and byteAfterContinuations(command, i + 1) == '(') return true;
         if (ch == '`') return true;
         if (ch == '(' or ch == ')' or ch == '{' or ch == '}') return true;
         if (ch == ';' or ch == '\n') return true;
         if (ch == '&') {
-            if (i + 1 < command.len and command[i + 1] == '>') continue;
-            if (i > 0 and command[i - 1] == '>') continue;
+            if (byteAfterContinuations(command, i + 1) == '>') continue;
+            if (followsRedirect(command, i)) continue;
             return true;
         }
-        if (ch == '|' and i + 1 < command.len and command[i + 1] == '|') return true;
+        if (ch == '|' and byteAfterContinuations(command, i + 1) == '|') return true;
     }
     scan.finish() catch return true;
     return false;
@@ -167,23 +239,31 @@ pub fn tokenize_argv(alloc: std.mem.Allocator, command: []const u8) !Argv {
                 continue;
             }
 
-            if (redirection_operator_len(command, i)) |op_len| {
+            if (redirection_operator(command, i)) |op| {
                 if (token_active) try finish_token(alloc, &tokens, &value, command, token_start, i, token_quoted);
-                try append_operator_token(alloc, &tokens, command, i, i + op_len);
+                try append_operator_token(alloc, &tokens, command, i, i + op.len, op.value);
                 token_active = false;
                 token_quoted = false;
-                i += op_len;
+                i += op.len;
                 continue;
             }
 
             if (control_operator_len(command, i)) |op_len| {
                 if (token_active) try finish_token(alloc, &tokens, &value, command, token_start, i, token_quoted);
-                try append_operator_token(alloc, &tokens, command, i, i + op_len);
+                try append_operator_token(alloc, &tokens, command, i, i + op_len, control_operator_value(command, i, op_len));
                 token_active = false;
                 token_quoted = false;
                 i += op_len;
                 continue;
             }
+        }
+
+        // A backslash before a newline, outside single quotes, continues the
+        // line: the shell removes both before it splits words, so they start
+        // no word and add nothing to one.
+        if (ch == '\\' and !in_single and i + 1 < command.len and command[i + 1] == '\n') {
+            i += 2;
+            continue;
         }
 
         if (!token_active) {
@@ -205,7 +285,16 @@ pub fn tokenize_argv(alloc: std.mem.Allocator, command: []const u8) !Argv {
         }
         if (ch == '\\' and !in_single) {
             if (i + 1 >= command.len) return error.MalformedEscape;
-            try value.append(alloc, command[i + 1]);
+            const next = command[i + 1];
+            // Inside double quotes, a backslash quotes only `$`, `` ` ``, `"`,
+            // and `\`; before a newline it continues the line, handled above.
+            // Before any other character the shell keeps it.
+            const keeps_backslash = in_double and switch (next) {
+                '$', '`', '"', '\\' => false,
+                else => true,
+            };
+            if (keeps_backslash) try value.append(alloc, ch);
+            try value.append(alloc, next);
             i += 2;
             continue;
         }
@@ -246,8 +335,9 @@ fn append_operator_token(
     command: []const u8,
     start: usize,
     end: usize,
+    value: []const u8,
 ) !void {
-    const owned = try alloc.dupe(u8, command[start..end]);
+    const owned = try alloc.dupe(u8, value);
     errdefer alloc.free(owned);
     try tokens.append(alloc, .{
         .raw = command[start..end],
@@ -257,20 +347,22 @@ fn append_operator_token(
     });
 }
 
-fn redirection_operator_len(input: []const u8, start: usize) ?usize {
-    const ch = input[start];
-    if (ch == '&' and start + 1 < input.len and input[start + 1] == '>') {
-        if (start + 2 < input.len and input[start + 2] == '>') return 3;
-        return 2;
-    }
-    if (ch == '<') {
-        if (start + 2 < input.len and input[start + 1] == '<' and input[start + 2] == '<') return 3;
-        if (start + 1 < input.len and (input[start + 1] == '<' or input[start + 1] == '&' or input[start + 1] == '>')) return 2;
-        return 1;
-    }
-    if (ch == '>') {
-        if (start + 1 < input.len and (input[start + 1] == '>' or input[start + 1] == '|' or input[start + 1] == '&')) return 2;
-        return 1;
+/// A redirection operator at `start`: how many bytes it spans, with the
+/// line continuations between its bytes, and its value without them.
+const RedirectionOperator = struct { len: usize, value: []const u8 };
+
+/// The redirection operators, each before any that starts it.
+const redirection_operators = [_][]const u8{ "&>>", "<<<", "&>", "<<", "<&", "<>", ">>", ">|", ">&", "<", ">" };
+
+fn redirection_operator(input: []const u8, start: usize) ?RedirectionOperator {
+    for (redirection_operators) |operator| {
+        var at = start;
+        for (operator, 0..) |byte, n| {
+            // The shell removes each `\` and newline first, so `>\<newline>&` is `>&`.
+            if (n > 0) at = skipLineContinuations(input, at);
+            if (at >= input.len or input[at] != byte) break;
+            at += 1;
+        } else return .{ .len = at - start, .value = operator };
     }
     return null;
 }
@@ -292,13 +384,24 @@ pub fn redirection_kind(value: []const u8) ?RedirectionKind {
     return null;
 }
 
+/// How many bytes the control operator at `start` spans: `||` and `&&` can
+/// have line continuations between their two bytes. Null for other bytes.
 fn control_operator_len(input: []const u8, start: usize) ?usize {
     return switch (input[start]) {
         ';', '(', ')', '{', '}' => 1,
-        '|' => if (start + 1 < input.len and input[start + 1] == '|') 2 else 1,
-        '&' => if (start + 1 < input.len and input[start + 1] == '&') 2 else 1,
+        '|', '&' => blk: {
+            const next = skipLineContinuations(input, start + 1);
+            break :blk if (next < input.len and input[next] == input[start]) next + 1 - start else 1;
+        },
         else => null,
     };
+}
+
+/// The value of the control operator at `start` that spans `len` bytes,
+/// without the line continuations inside it.
+fn control_operator_value(input: []const u8, start: usize, len: usize) []const u8 {
+    if (len == 1) return input[start .. start + 1];
+    return if (input[start] == '|') "||" else "&&";
 }
 
 pub fn wrapper_strip_argv(argv: []const ArgvToken) ?[]const ArgvToken {
@@ -480,12 +583,33 @@ fn is_safe_env_name(name: []const u8) bool {
         std.mem.eql(u8, name, "CMAKE_BUILD_TYPE");
 }
 
+/// `word` as a POSIX shell reads it back as that one word: bare when it is
+/// not empty and every byte is a letter, a digit, or one of `._/-`, and in
+/// single quotes otherwise, with each `'` written as `'\''`. A word that
+/// starts with `-` is still read as an option by the command it is passed
+/// to. The caller owns the result.
+pub fn quoteWord(alloc: std.mem.Allocator, word: []const u8) std.mem.Allocator.Error![]u8 {
+    const bare = word.len > 0 and for (word) |byte| {
+        if (!std.ascii.isAlphanumeric(byte) and std.mem.findScalar(u8, "._/-", byte) == null) break false;
+    } else true;
+    if (bare) return alloc.dupe(u8, word);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.append(alloc, '\'');
+    for (word) |byte| {
+        if (byte == '\'') try out.appendSlice(alloc, "'\\''") else try out.append(alloc, byte);
+    }
+    try out.append(alloc, '\'');
+    return out.toOwnedSlice(alloc);
+}
+
 fn check_input(input: []const u8) LexError!void {
     if (std.mem.findScalar(u8, input, 0) != null) return error.EmbeddedNul;
     if (!std.unicode.utf8ValidateSlice(input)) return error.InvalidUtf8;
 }
 
-fn is_whitespace(ch: u8) bool {
+/// Whether `ch` is one of the shell's blanks or a newline, which end a word.
+pub fn is_whitespace(ch: u8) bool {
     return std.mem.findScalar(u8, whitespace, ch) != null;
 }
 
@@ -585,6 +709,60 @@ test "pipe_segments keeps overwrite pipe redirection within its segment" {
     try std.testing.expectEqualStrings("cat", segments[1].text);
 }
 
+test "operators split by a line continuation read as the shell reads them" {
+    // The shell removes each `\` and newline before it reads words, so
+    // `|\<newline>|` is `||`, and `>\<newline>|` is still the `>|` redirection.
+    const alloc = std.testing.allocator;
+    const or_list = try pipe_segments(alloc, "false |\\\n| echo b");
+    defer alloc.free(or_list);
+    try std.testing.expectEqual(@as(usize, 1), or_list.len);
+    const clobber = try pipe_segments(alloc, "printf x >\\\n| out | cat");
+    defer alloc.free(clobber);
+    try std.testing.expectEqual(@as(usize, 2), clobber.len);
+    try std.testing.expectEqualStrings("cat", clobber[1].text);
+
+    try std.testing.expect(unsafe_compound_indicator("false |\\\n| echo b"));
+    try std.testing.expect(unsafe_compound_indicator("echo $\\\n(id)"));
+    try std.testing.expect(!unsafe_compound_indicator("echo a >\\\n&2"));
+    try std.testing.expect(!unsafe_compound_indicator("echo a &\\\n>out"));
+
+    var argv = try tokenize_argv(alloc, "false |\\\n| echo b &\\\n& true");
+    defer argv.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 6), argv.tokens.len);
+    try std.testing.expectEqualStrings("||", argv.tokens[1].value);
+    try std.testing.expectEqualStrings("|\\\n|", argv.tokens[1].raw);
+    try std.testing.expectEqualStrings("&&", argv.tokens[4].value);
+}
+
+test "a redirection split by a line continuation is one operator token" {
+    const alloc = std.testing.allocator;
+    for ([_][2][]const u8{
+        .{ "echo a >\\\n&2", "echo a >& 2" },
+        .{ "printf x >\\\n| out", "printf x >| out" },
+        .{ "echo a >\\\n>out", "echo a >> out" },
+        .{ "echo a &\\\n>out", "echo a &> out" },
+        .{ "echo a &\\\n>\\\n>out", "echo a &>> out" },
+        .{ "cat <\\\n<EOF", "cat << EOF" },
+        .{ "cat <\\\n<\\\n<hi", "cat <<< hi" },
+        .{ "cat <\\\n&0", "cat <& 0" },
+        .{ "cat <\\\n>f", "cat <> f" },
+    }) |case| {
+        var argv = try tokenize_argv(alloc, case[0]);
+        defer argv.deinit(alloc);
+        var values: std.ArrayList(u8) = .empty;
+        defer values.deinit(alloc);
+        for (argv.tokens, 0..) |token, n| {
+            if (n > 0) try values.append(alloc, ' ');
+            try values.appendSlice(alloc, token.value);
+        }
+        try std.testing.expectEqualStrings(case[1], values.items);
+    }
+    var argv = try tokenize_argv(alloc, "echo a >\\\n&2");
+    defer argv.deinit(alloc);
+    // The token's raw text keeps the bytes the shell read, continuation and all.
+    try std.testing.expectEqualStrings(">\\\n&", argv.tokens[2].raw);
+}
+
 test "pipe_segments reports unbalanced quotes" {
     try std.testing.expectError(error.UnbalancedQuote, pipe_segments(std.testing.allocator, "printf 'x | cat"));
 }
@@ -593,9 +771,80 @@ test "pipe_segments reports malformed trailing escapes" {
     try std.testing.expectError(error.MalformedEscape, pipe_segments(std.testing.allocator, "printf x\\"));
 }
 
+test "an escaped > before | or & is a plain byte, so | is a pipe and & a background job" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "ls \\>| grep", "printf x \\>\\\n| tr x y", "echo a\\\\\\>| cat" }) |command| {
+        const segments = try pipe_segments(alloc, command);
+        defer alloc.free(segments);
+        try std.testing.expectEqual(@as(usize, 2), segments.len);
+    }
+    try std.testing.expect(unsafe_compound_indicator("ls \\>& foo"));
+    try std.testing.expect(unsafe_compound_indicator("echo \\>\\\n& echo AFTER"));
+    // After an escaped `\`, the `>` is an operator again.
+    const clobber = try pipe_segments(alloc, "printf x \\\\>| out");
+    defer alloc.free(clobber);
+    try std.testing.expectEqual(@as(usize, 1), clobber.len);
+    try std.testing.expect(!unsafe_compound_indicator("echo a \\\\>&2"));
+}
+
+test "pipe segments keep a line continuation and an escaped blank whole at their ends, so each one lexes" {
+    const alloc = std.testing.allocator;
+    for ([_]struct { []const u8, []const []const u8 }{
+        .{ "ls \\>| grep", &.{ "ls \\>", "grep" } },
+        .{ "printf x \\>\\\n| tr x y", &.{ "printf x \\>", "tr x y" } },
+        .{ "printf x \\>\\\n\\\n| tr x y", &.{ "printf x \\>", "tr x y" } },
+        .{ "echo a\\\\\\>| cat", &.{ "echo a\\\\\\>", "cat" } },
+        .{ "\\>| grep", &.{ "\\>", "grep" } },
+        .{ "printf x\\ | cat", &.{ "printf x\\ ", "cat" } },
+        .{ "ls |\\\n grep x", &.{ "ls", "grep x" } },
+    }) |case| {
+        const segments = try pipe_segments(alloc, case[0]);
+        defer alloc.free(segments);
+        try std.testing.expectEqual(case[1].len, segments.len);
+        for (segments, case[1]) |segment, text| {
+            try std.testing.expectEqualStrings(text, segment.text);
+            var argv = try tokenize_argv(alloc, segment.text);
+            argv.deinit(alloc);
+        }
+    }
+
+    // The shell runs `printf x '>'` and `printf 'x '`.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "printf x \\>\\\n| tr x y", ">" },
+        .{ "printf x\\ | cat", "x " },
+    }) |case| {
+        const segments = try pipe_segments(alloc, case[0]);
+        defer alloc.free(segments);
+        var argv = try tokenize_argv(alloc, segments[0].text);
+        defer argv.deinit(alloc);
+        try std.testing.expectEqualStrings(case[1], argv.tokens[argv.tokens.len - 1].value);
+    }
+}
+
 test "pipe_segments rejects embedded nul and invalid utf8" {
     try std.testing.expectError(error.EmbeddedNul, pipe_segments(std.testing.allocator, "cat \x00 file"));
     try std.testing.expectError(error.InvalidUtf8, pipe_segments(std.testing.allocator, "cat \xff"));
+}
+
+test "quoteWord leaves plain words bare and reads back every hostile word as one" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "github", "my-server_2", "/tmp/a.b", "v1.2" }) |word| {
+        const quoted = try quoteWord(alloc, word);
+        defer alloc.free(quoted);
+        try std.testing.expectEqualStrings(word, quoted);
+    }
+    const hostile = [_][]const u8{ "", "x; touch /tmp/p #", "$(id)", "`id`", "it's", "a\"b", "two words", "line\nbreak", "~/x", "a|b&c>d<e", "*?[x]", "\\", "car\rriage" };
+    for (hostile) |word| {
+        const quoted = try quoteWord(alloc, word);
+        defer alloc.free(quoted);
+        try std.testing.expect(quoted[0] == '\'');
+        const command = try std.mem.concat(alloc, u8, &.{ "fx mcp approve ", quoted });
+        defer alloc.free(command);
+        var argv = try tokenize_argv(alloc, command);
+        defer argv.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 4), argv.tokens.len);
+        try std.testing.expectEqualStrings(word, argv.tokens[3].value);
+    }
 }
 
 test "tokenize_argv decodes single and double quoted tokens" {
@@ -606,6 +855,28 @@ test "tokenize_argv decodes single and double quoted tokens" {
     try std.testing.expectEqualStrings("hello world", argv.tokens[1].value);
     try std.testing.expectEqualStrings("file name.txt", argv.tokens[2].value);
     try std.testing.expect(argv.tokens[1].quoted);
+}
+
+test "tokenize_argv keeps a double-quoted backslash unless it quotes a special character" {
+    var argv = try tokenize_argv(std.testing.allocator, "printf \"a\\&b\" \"\\$x \\` \\\" \\\\\" a\\&b");
+    defer argv.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 4), argv.tokens.len);
+    try std.testing.expectEqualStrings("a\\&b", argv.tokens[1].value);
+    try std.testing.expectEqualStrings("$x ` \" \\", argv.tokens[2].value);
+    try std.testing.expectEqualStrings("a&b", argv.tokens[3].value);
+}
+
+test "tokenize_argv reads a backslash before a newline as a line continuation" {
+    // The shell passes `ab`, `ab`, and `c`: the continuation between words
+    // joins nothing and starts no empty word.
+    var argv = try tokenize_argv(std.testing.allocator, "printf \"a\\\nb\" a\\\nb \\\n c");
+    defer argv.deinit(std.testing.allocator);
+
+    try std.testing.expectEqual(@as(usize, 4), argv.tokens.len);
+    try std.testing.expectEqualStrings("ab", argv.tokens[1].value);
+    try std.testing.expectEqualStrings("ab", argv.tokens[2].value);
+    try std.testing.expectEqualStrings("c", argv.tokens[3].value);
 }
 
 test "tokenize_argv preserves raw byte offsets" {
@@ -624,6 +895,15 @@ test "tokenize_argv handles escaped spaces without splitting" {
     try std.testing.expectEqual(@as(usize, 2), argv.tokens.len);
     try std.testing.expectEqualStrings("file name.txt", argv.tokens[1].value);
     try std.testing.expectEqualStrings("file\\ name.txt", argv.tokens[1].raw);
+}
+
+test "tokenize_argv keeps a carriage return inside a word" {
+    // The shell's blanks are only space, tab, and newline.
+    var argv = try tokenize_argv(std.testing.allocator, "ls alpha\rbeta \rgamma");
+    defer argv.deinit(std.testing.allocator);
+    try std.testing.expectEqual(@as(usize, 3), argv.tokens.len);
+    try std.testing.expectEqualStrings("alpha\rbeta", argv.tokens[1].value);
+    try std.testing.expectEqualStrings("\rgamma", argv.tokens[2].value);
 }
 
 test "tokenize_argv emits redirection operators as tokens" {
@@ -705,4 +985,76 @@ test "wrapper_strip_argv declines ambiguous wrappers" {
     var timeout_argv = try tokenize_argv(std.testing.allocator, "timeout --kill-after '1;rm' 10s grep x");
     defer timeout_argv.deinit(std.testing.allocator);
     try std.testing.expect(wrapper_strip_argv(timeout_argv.tokens) == null);
+}
+
+/// Pieces of generated commands, weighted toward the quoting, escapes, and
+/// operators where two readings of a command can disagree.
+const fuzz_fragments = [_][]const u8{
+    " ",    "\t", "a",    "-x", "=",  "'",    "\"",     "\\",
+    "\\ ",  "''", "\"\"", "|",  "||", "&",    "&&",     ";",
+    "(",    ")",  ">",    ">>", "<",  "2>&1", "&>",     "<<<",
+    ">|",   "$",  "`",    "#",  "\n", "\r",   "\u{e9}", "\x00",
+    "\xff",
+};
+
+fn writeFuzzCommand(smith: *std.testing.Smith, out: *std.Io.Writer) std.Io.Writer.Error!void {
+    for (0..smith.valueRangeAtMost(u8, 0, 24)) |_| {
+        if (smith.boolWeighted(3, 1)) {
+            try out.writeAll(fuzz_fragments[smith.index(fuzz_fragments.len)]);
+            continue;
+        }
+        var raw: [8]u8 = undefined;
+        try out.writeAll(raw[0..smith.slice(&raw)]);
+    }
+}
+
+fn fuzzTokenize(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var buffer: [512]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buffer);
+    writeFuzzCommand(smith, &writer) catch |err| switch (err) {
+        // A full buffer ends the command early, which is still a command.
+        error.WriteFailed => {},
+    };
+    const command = writer.buffered();
+
+    var argv = tokenize_argv(alloc, command) catch |err| {
+        // Both read quotes and escapes the same way, so both reject it.
+        try std.testing.expectError(err, pipe_segments(alloc, command));
+        return;
+    };
+    defer argv.deinit(alloc);
+    alloc.free(try pipe_segments(alloc, command));
+
+    var previous_end: usize = 0;
+    for (argv.tokens) |token| {
+        try std.testing.expect(previous_end <= token.start and token.start < token.end and token.end <= command.len);
+        try std.testing.expectEqualStrings(command[token.start..token.end], token.raw);
+        previous_end = token.end;
+    }
+
+    // Lexing the values again, each in single quotes, gives the same values.
+    var requoted: std.ArrayList(u8) = .empty;
+    defer requoted.deinit(alloc);
+    for (argv.tokens, 0..) |token, index| {
+        if (index > 0) try requoted.append(alloc, ' ');
+        try requoted.append(alloc, '\'');
+        for (token.value) |byte| {
+            if (byte == '\'') try requoted.appendSlice(alloc, "'\\''") else try requoted.append(alloc, byte);
+        }
+        try requoted.append(alloc, '\'');
+    }
+    var again = try tokenize_argv(alloc, requoted.items);
+    defer again.deinit(alloc);
+    try std.testing.expectEqual(argv.tokens.len, again.tokens.len);
+    for (argv.tokens, again.tokens) |original, round_trip| {
+        try std.testing.expectEqualStrings(original.value, round_trip.value);
+        try std.testing.expect(round_trip.quoted);
+    }
+}
+
+test "lexing generated commands is consistent and round-trips through quoting" {
+    try std.testing.fuzz({}, fuzzTokenize, .{
+        .corpus = &(.{""} ++ @import("fuzz_corpus").command_lex.*),
+    });
 }

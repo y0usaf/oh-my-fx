@@ -1,12 +1,34 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-const EncodeError = Allocator.Error || std.Io.Writer.Error || error{
+/// Most questions one `ask_user_question` call may ask. The tool schema, the
+/// argument parser, and saved-result decoding all share this bound.
+pub const max_questions: u32 = 20;
+
+const EncodeError = Allocator.Error || error{
     AnswerCountMismatch,
 };
+
+fn writeEncodedJson(
+    writer: *std.Io.Writer,
+    entries: []const types.QuestionBatchEntry,
+    answers: []const []const u8,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("[");
+    for (entries, 0..) |entry, index| {
+        if (index > 0) try writer.writeAll(",");
+        try writer.writeAll("{\"question\":");
+        try text_utils.writeJsonCompact(entry.question, writer);
+        try writer.writeAll(",\"answer\":");
+        try text_utils.writeJsonCompact(answers[index], writer);
+        try writer.writeAll("}");
+    }
+    try writer.writeAll("]");
+}
 
 /// Encodes ordered question entries and answers as an owned JSON result.
 /// The caller owns the returned slice and must free it with `alloc`.
@@ -20,16 +42,9 @@ pub fn encodeJson(
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    try out.writer.writeAll("[");
-    for (entries, 0..) |entry, index| {
-        if (index > 0) try out.writer.writeAll(",");
-        try out.writer.writeAll("{\"question\":");
-        try std.json.Stringify.value(entry.question, .{}, &out.writer);
-        try out.writer.writeAll(",\"answer\":");
-        try std.json.Stringify.value(answers[index], .{}, &out.writer);
-        try out.writer.writeAll("}");
-    }
-    try out.writer.writeAll("]");
+    writeEncodedJson(&out.writer, entries, answers) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
 
     return out.toOwnedSlice();
 }
@@ -52,7 +67,7 @@ pub fn decodeJson(
 
     if (root != .array) return null;
     const items = root.array.items;
-    if (items.len < 1 or items.len > 4) return null;
+    if (items.len < 1 or items.len > max_questions) return null;
 
     const answers = try arena.alloc(types.QuestionAnswer, items.len);
     for (items, 0..) |item, index| {
@@ -106,6 +121,36 @@ test "question answer decoding rejects non-result payloads" {
     try std.testing.expect((try decodeJson(arena, "[{\"question\":\"Q\",\"answer\":\"A\"}] trailing")) == null);
 }
 
+test "question answers round-trip a full batch and reject one more" {
+    const alloc = std.testing.allocator;
+    const count = max_questions + 1;
+    var question_bufs: [count][24]u8 = undefined;
+    var answer_bufs: [count][24]u8 = undefined;
+    var entries: [count]types.QuestionBatchEntry = undefined;
+    var answers: [count][]const u8 = undefined;
+    for (&entries, &answers, &question_bufs, &answer_bufs, 0..) |*entry, *answer, *question_buf, *answer_buf, index| {
+        entry.* = .{ .question = try std.mem.print(question_buf, "Question {d}?", .{index + 1}), .options = &.{} };
+        answer.* = try std.mem.print(answer_buf, "Answer {d}", .{index + 1});
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const full = try encodeJson(alloc, entries[0..max_questions], answers[0..max_questions]);
+    defer alloc.free(full);
+    const decoded = (try decodeJson(arena, full)).?;
+    try std.testing.expectEqual(@as(usize, max_questions), decoded.len);
+    for (decoded, entries[0..max_questions], answers[0..max_questions]) |pair, entry, answer| {
+        try std.testing.expectEqualStrings(entry.question, pair.question);
+        try std.testing.expectEqualStrings(answer, pair.answer);
+    }
+
+    const oversized = try encodeJson(alloc, &entries, &answers);
+    defer alloc.free(oversized);
+    try std.testing.expect((try decodeJson(arena, oversized)) == null);
+}
+
 test "question answer codec exposes structural and allocation failures" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Continue?", .options = &.{} },
@@ -123,4 +168,34 @@ test "question answer codec exposes structural and allocation failures" {
         error.OutOfMemory,
         decodeJson(failing.allocator(), "[{\"question\":\"Q\",\"answer\":\"A\"}]"),
     );
+}
+
+test "FXC-2140: encodeJson allocation sweep returns OutOfMemory without leaks" {
+    const entries = [_]types.QuestionBatchEntry{
+        .{ .question = "Which depth?", .options = &.{} },
+        .{ .question = "Ship \"it\"?", .options = &.{} },
+    };
+    const answers = [_][]const u8{ "Thorough", "Yes\nnow" };
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(
+            testing_allocator.no_resize,
+            .{ .fail_index = fail_index },
+        );
+        const alloc = failing.allocator();
+        const completed = if (encodeJson(alloc, &entries, &answers)) |encoded| blk: {
+            alloc.free(encoded);
+            break :blk !failing.has_induced_failure;
+        } else |err| switch (err) {
+            error.OutOfMemory => blk: {
+                try std.testing.expect(failing.has_induced_failure);
+                break :blk false;
+            },
+            else => return err,
+        };
+        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        if (completed) break;
+    }
+    try std.testing.expect(fail_index > 0);
 }

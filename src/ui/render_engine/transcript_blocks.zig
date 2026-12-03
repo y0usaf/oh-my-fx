@@ -11,12 +11,14 @@ const assistant_wrap = @import("assistant_wrap.zig");
 const assistant_pacer = @import("../assistant/pacer.zig");
 const transcript_measure = @import("transcript_measure.zig");
 const user_message_card = @import("../assistant/user_message_card.zig");
+const question_resolution = @import("question_resolution.zig");
 const input_visual_layout = @import("../input/visual_layout.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 const assistant_presentation = @import("../../core/agent/assistant_presentation.zig");
 const code_highlight = @import("../../core/agent/presentation/code_highlight.zig");
 const code_highlight_languages = @import("../../core/agent/presentation/code_highlight_languages.zig");
 const ui_render = @import("../render.zig");
+const table_layout = @import("table_layout.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -64,15 +66,60 @@ pub const ToolDetailRecord = struct {
     command_display: ?[]u8 = null,
     command_action_label: ?[]u8 = null,
     result: ?[]u8 = null,
+    /// The notice lines of a shell run's result, joined by newlines, as the person sees them
+    /// (`ToolResultMemory.notice`). Only the call's own end sets it.
+    notice: ?[]u8 = null,
     result_handle: ?[]u8 = null,
     command_artifact_handle: ?[]u8 = null,
     command_output_replay: ?types.CommandOutputReplay = null,
     command_process_presentation: ?types.CommandProcessPresentation = null,
     outcome: ?types.ToolOutcomeKind = null,
+    /// Whether the call's arguments still stream in, before the call
+    /// itself starts.
+    streaming: bool = false,
     fallback_disposition: ?ToolFallbackDisposition = null,
     lifecycle_id: ?types.ToolLifecycleId = null,
     presentation_group_id: ?types.ToolPresentationGroupId = null,
     command_output_entry_id: ?u32 = null,
+    /// Whether the row shows a subagent's report or message to main
+    /// (src/core/subagent/reports.zig, Row), not a call main made. Its call
+    /// has no id, so only this mark tells the two apart.
+    subagent_report: bool = false,
+    /// Whether the call, a shell check, found its session's command ended,
+    /// which its status (`Observed`) does not say when the command passed
+    /// (`checkFoundCommandEnded` in src/core/agent/runtime/tool_presentation.zig).
+    check_found_command_ended: bool = false,
+    /// The file a read, edit, or write read or changed, as core resolved it
+    /// with symlinks followed, the same for every way the call named the
+    /// file: live, from the terminal event; on resume, the path its saved
+    /// result names. It is absolute when the transcript knows the folder a
+    /// relative one is in, and relative when the call may have run in another
+    /// workspace (`TranscriptRuntime.saved_calls_root`). Only the compact rows
+    /// read it: to join a file's changes, and to link to the file, which
+    /// they do only from an absolute path.
+    resolved_path: ?[]u8 = null,
+    /// A `subagent` message that made a new subagent, as its host said
+    /// live and its session saved (D101).
+    subagent_started: bool = false,
+    /// What the saved call a `read_tool_result` call reopened did, as core
+    /// read it from the record live and its session saved (D105). Owned.
+    opened_record: ?types.OpenedRecord = null,
+    /// Where an admitted shell command ran, from admission's placement
+    /// (`ToolLifecycleEvent.authoritative_started.command_placement` and
+    /// `ToolResultMemory.command_placement`). Null for any other call or a
+    /// row restored from a saved session (R3.5).
+    command_placement: ?types.CommandPlacement = null,
+    /// The MCP server a call's tool is on and the tool's own name, as core
+    /// knew them when the call started or the session recorded them
+    /// (`types.McpToolName`); null for any other call, or one core could not
+    /// name. Only the compact rows read them.
+    mcp_server: ?[]u8 = null,
+    mcp_tool: ?[]u8 = null,
+    failure_reason: ?[]u8 = null,
+    command_session_id: ?[]u8 = null,
+    stopped_question: bool = false,
+    toolbox_opened_skill: bool = false,
+    invalid_field_count: u16 = 0,
 
     pub fn isCapturedCommand(self: ToolDetailRecord) bool {
         // Hand-built details and restored records may predate the explicit
@@ -86,12 +133,19 @@ pub const ToolDetailRecord = struct {
         if (self.command_display) |value| alloc.free(value);
         if (self.command_action_label) |value| alloc.free(value);
         if (self.result) |value| alloc.free(value);
+        if (self.notice) |value| alloc.free(value);
         if (self.result_handle) |value| alloc.free(value);
         if (self.command_artifact_handle) |value| alloc.free(value);
         if (self.command_output_replay) |replay| {
             types.freeCommandOutputReplay(alloc, replay);
         }
+        if (self.resolved_path) |value| alloc.free(value);
         if (self.lifecycle_id) |id| alloc.free(@constCast(id.call_id));
+        if (self.mcp_server) |value| alloc.free(value);
+        if (self.mcp_tool) |value| alloc.free(value);
+        types.freeOpenedRecord(alloc, self.opened_record);
+        if (self.failure_reason) |value| alloc.free(value);
+        if (self.command_session_id) |value| alloc.free(value);
         self.* = undefined;
     }
 };
@@ -108,6 +162,10 @@ pub const FullPresentationSink = struct {
     append_override: *const fn (context: *anyopaque, entry: TranscriptEntry, out: *std.Io.Writer.Allocating) anyerror!bool,
     before_entry: *const fn (context: *anyopaque, entry_id: u32, out: *std.Io.Writer.Allocating) anyerror!void,
     append_detail: *const fn (context: *anyopaque, entry_id: u32, out: *std.Io.Writer.Allocating) anyerror!FullDetailAppend,
+    /// Whether an overridden entry starts on the row under the block before
+    /// it, with no blank row between: a model call's line under the text
+    /// the call wrote.
+    attaches_below: *const fn (context: *anyopaque, entry: TranscriptEntry, previous: TranscriptBlockKind) bool,
 };
 
 pub const AssistantTurnSegments = struct {
@@ -228,6 +286,7 @@ fn blockKindForEntry(entry: TranscriptEntry) TranscriptBlockKind {
         .assistant_table => .assistant_table,
         .assistant_code_block => .assistant_code_block,
         .assistant_thematic_rule => .assistant_thematic_rule,
+        .question_answers => .unknown_raw,
     };
 }
 
@@ -245,6 +304,7 @@ pub fn entryClassForEntry(entry: TranscriptEntry) TranscriptEntryClass {
         .assistant_table => .assistant_table,
         .assistant_code_block => .assistant_code_block,
         .assistant_thematic_rule => .assistant_thematic_rule,
+        .question_answers => .unknown_raw,
         .semantic_notice => |notice| switch (notice.tone) {
             .information, .success, .warning, .neutral => if (std.ascii.eqlIgnoreCase(notice.topic, "context"))
                 .context_notice
@@ -297,6 +357,14 @@ pub const EntryRenderAction = union(enum) {
 
 pub const default_block_gap_policy: BlockGapPolicy = .{};
 
+pub const TurnRecap = union(enum) {
+    /// A turn summary made without `appendTurnSummaryEntry` has no stored
+    /// recap, so projection computes it from the entries before it.
+    uncomputed,
+    empty,
+    text: []const u8,
+};
+
 pub const TranscriptEntry = union(enum) {
     /// Banners, command-output summaries, system notices, spinners:
     /// content with a fixed byte shape that does not reshape across
@@ -321,6 +389,9 @@ pub const TranscriptEntry = union(enum) {
     /// One completed Markdown thematic rule, retained semantically so it
     /// can fill the active terminal width.
     assistant_thematic_rule: AssistantThematicRuleEntry,
+    /// One answered question batch, retained as its question and answer
+    /// pairs so the block re-wraps at the active terminal width.
+    question_answers: QuestionAnswersEntry,
 
     pub const RawBytesEntry = struct {
         id: u32,
@@ -329,6 +400,8 @@ pub const TranscriptEntry = union(enum) {
         bytes: []const u8,
         class: RawEntryClass = .unknown_raw,
         lifecycle_pinned: bool = false,
+        tail_trimmed: bool = false,
+        turn_recap: TurnRecap = .uncomputed,
     };
 
     pub const SemanticNoticeEntry = struct {
@@ -339,6 +412,8 @@ pub const TranscriptEntry = union(enum) {
         tone: types.NoticeTone,
         body: []const u8,
         visibility: types.NoticeVisibility,
+        detail: []const u8 = "",
+        detail_visibility: types.NoticeVisibility = .compact_and_full,
         // The producer will replace this entry in place; its bytes are not
         // final and must not be released into terminal history.
         pending_replacement: bool = false,
@@ -356,6 +431,10 @@ pub const TranscriptEntry = union(enum) {
         id: u32,
         created_at_ms: i64 = 0,
         inline_hidden: bool = false,
+        /// Holds a line fx wrote between steps, such as the empty-reply
+        /// nudge. It draws as any other text; the main screen draws the
+        /// turn's later calls below it (`breaksPresentationGroup`).
+        operational: bool = false,
         segments: AssistantTurnSegments,
     };
 
@@ -379,6 +458,14 @@ pub const TranscriptEntry = union(enum) {
         inline_hidden: bool = false,
     };
 
+    pub const QuestionAnswersEntry = struct {
+        id: u32,
+        created_at_ms: i64 = 0,
+        inline_hidden: bool = false,
+        /// Owned by the entry, strings included (`question_resolution.dupeAnswers`).
+        answers: []const types.QuestionAnswer,
+    };
+
     pub fn hideInline(self: *TranscriptEntry) void {
         switch (self.*) {
             inline else => |*payload| payload.inline_hidden = true,
@@ -394,6 +481,7 @@ pub const TranscriptEntry = union(enum) {
             .assistant_table => |e| e.id,
             .assistant_code_block => |e| e.id,
             .assistant_thematic_rule => |e| e.id,
+            .question_answers => |e| e.id,
         };
     }
 
@@ -406,6 +494,7 @@ pub const TranscriptEntry = union(enum) {
             .assistant_table => |e| e.created_at_ms,
             .assistant_code_block => |e| e.created_at_ms,
             .assistant_thematic_rule => |e| e.created_at_ms,
+            .question_answers => |e| e.created_at_ms,
         };
     }
 
@@ -413,10 +502,15 @@ pub const TranscriptEntry = union(enum) {
         switch (self.*) {
             .raw_bytes => |e| {
                 alloc.free(e.bytes);
+                switch (e.turn_recap) {
+                    .text => |recap| alloc.free(recap),
+                    .uncomputed, .empty => {},
+                }
             },
             .semantic_notice => |e| {
                 alloc.free(e.topic);
                 alloc.free(e.body);
+                alloc.free(e.detail);
             },
             .user_turn => |*e| {
                 types.freeUserTurn(alloc, e.turn);
@@ -430,6 +524,7 @@ pub const TranscriptEntry = union(enum) {
             .assistant_table => |*e| e.table.deinit(alloc),
             .assistant_code_block => |*e| e.block.deinit(alloc),
             .assistant_thematic_rule => {},
+            .question_answers => |e| question_resolution.freeAnswers(alloc, e.answers),
         }
     }
 };
@@ -974,9 +1069,9 @@ fn trackToolStatusStyle(style: *assistant_pacer.SgrState, text: []const u8) bool
     return styled;
 }
 
-/// Renders a table as a boxed grid whose cells wrap onto extra lines when the
-/// natural layout is wider than `cols`. Stacked `header: value` fields are
-/// used only when even the narrowest legible grid cannot fit.
+/// Renders a table in the first layout that keeps every word whole within
+/// `cols`: a boxed grid, then a borderless grid, then cards
+/// (`table_layout.choose`). Caller owns the result.
 pub fn renderTableForTranscript(
     alloc: Allocator,
     table: assistant_presentation.TablePayload,
@@ -984,176 +1079,33 @@ pub fn renderTableForTranscript(
 ) ![]u8 {
     var rendered: std.ArrayList(u8) = .empty;
     errdefer rendered.deinit(alloc);
+    if (table.column_count == 0 or table.rows.len == 0) return rendered.toOwnedSlice(alloc);
     if (cols <= 2) {
         try renderUnboxedTable(alloc, table, cols, &rendered);
-    } else {
-        const measures = try alloc.alloc(TableColumnMeasure, table.column_count);
-        defer alloc.free(measures);
-        const widths = try alloc.alloc(usize, table.column_count);
-        defer alloc.free(widths);
-        measureTableColumns(table, measures);
-        if (table.column_count > 0 and fitTableColumnWidths(measures, cols, widths)) {
-            try renderBoxedGrid(alloc, table, widths, &rendered);
-        } else {
-            try renderBoxedVertical(alloc, table, cols, &rendered);
-        }
+        return rendered.toOwnedSlice(alloc);
+    }
+    const columns = try alloc.alloc(table_layout.Column, table.column_count);
+    defer alloc.free(columns);
+    const widths = try alloc.alloc(usize, table.column_count);
+    defer alloc.free(widths);
+    measureTableColumns(table, columns);
+    switch (table_layout.choose(columns, cols, widths)) {
+        .boxed => try renderBoxedGrid(alloc, table, widths, &rendered),
+        .borderless => try renderBorderlessGrid(alloc, table, widths, &rendered),
+        .cards => try renderCards(alloc, table, cols, &rendered),
     }
     return rendered.toOwnedSlice(alloc);
 }
 
-/// A wrapped column keeps at least this many cells, or its natural width when
-/// narrower, so its text stays legible and every two-cell rune still fits.
-const table_min_column_width: usize = 3;
+/// `text_utils.min_secret_cell_piece_bytes` is checked against it.
+pub const table_min_column_width = table_layout.min_column_cells;
 
-const TableColumnMeasure = struct {
-    /// Width of the widest cell laid out on one line.
-    natural: usize = 0,
-    /// Width of the widest run between spaces.
-    word: usize = 0,
-};
-
-fn measureTableColumns(table: assistant_presentation.TablePayload, measures: []TableColumnMeasure) void {
-    @memset(measures, .{});
-    for (table.rows) |row| for (row.cells, 0..) |cell, col| {
-        measures[col].natural = @max(measures[col].natural, display_width.visibleWidthIgnoringAnsi(cell));
-        measures[col].word = @max(measures[col].word, longestTableWordWidth(cell));
+fn measureTableColumns(table: assistant_presentation.TablePayload, columns: []table_layout.Column) void {
+    @memset(columns, .{});
+    for (table.rows, 0..) |row, row_index| for (row.cells, 0..) |cell, col| {
+        if (col >= columns.len) break;
+        columns[col].addCell(cell, row_index > 0);
     };
-}
-
-fn longestTableWordWidth(text: []const u8) usize {
-    var longest: usize = 0;
-    var current: usize = 0;
-    var index: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b) {
-            index = display_width.ansiSequenceEnd(text, index);
-            continue;
-        }
-        if (text[index] == ' ' or text[index] == '\t') {
-            longest = @max(longest, current);
-            current = 0;
-            index += 1;
-            continue;
-        }
-        const unit = display_width.displayUnitAt(text, index);
-        current += unit.cell_width;
-        index += unit.byte_len;
-    }
-    return @max(longest, current);
-}
-
-/// Marks a column whose wrapped width is still being chosen.
-const table_column_open = std.math.maxInt(usize);
-
-/// Fractional bits of the shared scale applied to natural widths.
-const table_scale_bits = 16;
-
-/// Chooses content widths so the boxed grid fits within `cols`. Columns that
-/// fit within an even share keep their natural width. The remaining columns
-/// wrap and grow by one shared factor of their natural width, keeping whole
-/// words when every column can. Returns false when the minimum legible widths
-/// do not fit.
-fn fitTableColumnWidths(measures: []const TableColumnMeasure, cols: usize, widths: []usize) bool {
-    std.debug.assert(measures.len == widths.len);
-    const border_width = measures.len * 3 + 1;
-    if (cols <= border_width) return false;
-    const available = cols - border_width;
-
-    var natural_total: usize = 0;
-    var floor_total: usize = 0;
-    for (measures, widths) |measure, *width| {
-        width.* = measure.natural;
-        natural_total += measure.natural;
-        floor_total += @min(measure.natural, table_min_column_width);
-    }
-    if (natural_total <= available) return true;
-    // This is the only reason to stack. A column settles below only while its
-    // natural width fits an even share, so the open floors always fit.
-    if (floor_total > available) return false;
-
-    // Settle every column that fits on one line within an even share of what
-    // remains. A settled column takes no more than that share, so the share
-    // only grows for the columns still open.
-    @memset(widths, table_column_open);
-    var settled_total: usize = 0;
-    var open_count = measures.len;
-    var settled_any = true;
-    while (settled_any and open_count > 0) {
-        settled_any = false;
-        const share = (available - settled_total) / open_count;
-        for (measures, widths) |measure, *width| {
-            if (width.* != table_column_open or measure.natural > share) continue;
-            width.* = measure.natural;
-            settled_total += measure.natural;
-            open_count -= 1;
-            settled_any = true;
-        }
-    }
-
-    var word_total = settled_total;
-    for (measures, widths) |measure, width| {
-        if (width == table_column_open) word_total += wrappedColumnSpan(measure, false).base;
-    }
-    const break_words = word_total > available;
-
-    // Find the largest shared scale that fits. At `high` every open column
-    // reaches its target, which overflows `available`, so the answer is lower.
-    var low: u64 = 0;
-    var high: u64 = (@as(u64, available) + 1) << table_scale_bits;
-    while (high - low > 1) {
-        const middle = low + (high - low) / 2;
-        if (settled_total + openColumnsWidth(measures, widths, break_words, middle) <= available) {
-            low = middle;
-        } else {
-            high = middle;
-        }
-    }
-    var assigned = settled_total;
-    for (measures, widths) |measure, *width| {
-        if (width.* != table_column_open) continue;
-        width.* = scaledColumnWidth(measure, break_words, low);
-        assigned += width.*;
-    }
-    // Settled columns already sit at or above their span target, and the open
-    // targets sum above `available`, so every pass finds room.
-    while (assigned < available) {
-        for (measures, widths) |measure, *width| {
-            if (assigned == available) break;
-            if (width.* >= wrappedColumnSpan(measure, break_words).target) continue;
-            width.* += 1;
-            assigned += 1;
-        }
-    }
-    return true;
-}
-
-fn openColumnsWidth(measures: []const TableColumnMeasure, widths: []const usize, break_words: bool, scale: u64) usize {
-    var total: usize = 0;
-    for (measures, widths) |measure, width| {
-        if (width == table_column_open) total += scaledColumnWidth(measure, break_words, scale);
-    }
-    return total;
-}
-
-fn scaledColumnWidth(measure: TableColumnMeasure, break_words: bool, scale: u64) usize {
-    const span = wrappedColumnSpan(measure, break_words);
-    const scaled = (@as(u128, measure.natural) * scale) >> table_scale_bits;
-    if (scaled >= span.target) return span.target;
-    return @max(span.base, @as(usize, @intCast(scaled)));
-}
-
-const TableColumnSpan = struct { base: usize, target: usize };
-
-/// The width a wrapped column starts from and the width it grows toward.
-/// Columns first keep their longest word and grow toward one line; when
-/// words must break, they start at the legible minimum and grow toward it.
-fn wrappedColumnSpan(measure: TableColumnMeasure, break_words: bool) TableColumnSpan {
-    const floor = @min(measure.natural, table_min_column_width);
-    const word = @max(floor, @min(measure.word, measure.natural));
-    return if (break_words)
-        .{ .base = floor, .target = word }
-    else
-        .{ .base = word, .target = measure.natural };
 }
 
 pub fn renderCodeBlockForTranscript(
@@ -1455,40 +1407,17 @@ fn appendTableBorder(alloc: Allocator, out: *std.ArrayList(u8), left: []const u8
 }
 
 fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8)) !void {
-    const cell_lines = try alloc.alloc(std.ArrayList(TableCellLine), widths.len);
-    @memset(cell_lines, .empty);
-    defer {
-        for (cell_lines) |*lines| lines.deinit(alloc);
-        alloc.free(cell_lines);
-    }
+    const cell_lines = try allocCellLines(alloc, widths.len);
+    defer freeCellLines(alloc, cell_lines);
 
     try appendTableBorder(alloc, out, "┌", "┬", "┐", widths);
     for (table.rows, 0..) |row, row_index| {
-        var row_height: usize = 1;
-        for (widths, cell_lines, 0..) |width, *lines, col| {
-            const cell: []const u8 = if (col < row.cells.len) row.cells[col] else "";
-            try wrapTableCell(alloc, cell, width, lines);
-            row_height = @max(row_height, lines.items.len);
-        }
+        const row_height = try wrapTableRow(alloc, row, widths, cell_lines);
         for (0..row_height) |line_index| {
             try out.appendSlice(alloc, "│");
             for (widths, cell_lines, 0..) |width, lines, col| {
                 try out.append(alloc, ' ');
-                if (line_index < lines.items.len) {
-                    const line = lines.items[line_index];
-                    const pad = width -| line.width;
-                    const alignment: assistant_presentation.TableColumnAlign = if (row_index == 0) .left else table.alignments[col];
-                    const left_pad = switch (alignment) {
-                        .left => 0,
-                        .right => pad,
-                        .center => pad / 2,
-                    };
-                    try out.appendNTimes(alloc, ' ', left_pad);
-                    try appendTableCellLine(alloc, out, line, row_index == 0);
-                    try out.appendNTimes(alloc, ' ', pad - left_pad);
-                } else {
-                    try out.appendNTimes(alloc, ' ', width);
-                }
+                try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, .padded);
                 try out.appendSlice(alloc, " │");
             }
             try out.append(alloc, '\n');
@@ -1497,6 +1426,134 @@ fn renderBoxedGrid(alloc: Allocator, table: assistant_presentation.TablePayload,
         if (row_index > 0 and row_index + 1 < table.rows.len) try appendTableBorder(alloc, out, "├", "┼", "┤", widths);
     }
     try appendTableBorder(alloc, out, "└", "┴", "┘", widths);
+}
+
+/// The space between two borderless columns.
+const borderless_gap = text_utils.repeat(" ", table_layout.borderless_gap_cells);
+
+/// A grid without a frame: columns `borderless_gap` apart and a dim rule
+/// under the header. Body rows are a blank line apart when any of them wraps,
+/// so the lines of one row stay together. Whether one wraps is known only
+/// after the last row, so the body is drawn first, each row wrapped once, and
+/// the blank lines go in as it is copied out.
+fn renderBorderlessGrid(alloc: Allocator, table: assistant_presentation.TablePayload, widths: []const usize, out: *std.ArrayList(u8)) !void {
+    const cell_lines = try allocCellLines(alloc, widths.len);
+    defer freeCellLines(alloc, cell_lines);
+
+    _ = try appendBorderlessRow(alloc, out, table, 0, widths, cell_lines);
+    try appendBorderlessRule(alloc, out, widths);
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(alloc);
+    // Where each body row ends in `body`.
+    const row_ends = try alloc.alloc(usize, table.rows.len - 1);
+    defer alloc.free(row_ends);
+    var body_wraps = false;
+    for (row_ends, 1..) |*row_end, row_index| {
+        if (try appendBorderlessRow(alloc, &body, table, row_index, widths, cell_lines) > 1) body_wraps = true;
+        row_end.* = body.items.len;
+    }
+    if (!body_wraps) return out.appendSlice(alloc, body.items);
+    var row_start: usize = 0;
+    for (row_ends, 0..) |row_end, index| {
+        if (index > 0) try out.append(alloc, '\n');
+        try out.appendSlice(alloc, body.items[row_start..row_end]);
+        row_start = row_end;
+    }
+}
+
+/// Writes row `row_index` of a borderless grid and returns its height in lines.
+fn appendBorderlessRow(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    table: assistant_presentation.TablePayload,
+    row_index: usize,
+    widths: []const usize,
+    cell_lines: []std.ArrayList(TableCellLine),
+) !usize {
+    const row_height = try wrapTableRow(alloc, table.rows[row_index], widths, cell_lines);
+    for (0..row_height) |line_index| {
+        for (widths, cell_lines, 0..) |width, lines, col| {
+            if (col > 0) try out.appendSlice(alloc, borderless_gap);
+            const padding: CellPadding = if (col + 1 == widths.len) .unpadded_right else .padded;
+            try appendGridCellLine(alloc, out, lines.items, line_index, width, cellAlignment(table, row_index, col), row_index == 0, padding);
+        }
+        try out.append(alloc, '\n');
+    }
+    return row_height;
+}
+
+fn appendBorderlessRule(alloc: Allocator, out: *std.ArrayList(u8), widths: []const usize) !void {
+    try out.appendSlice(alloc, "\x1b[2m");
+    for (widths, 0..) |width, col| {
+        if (col > 0) try out.appendSlice(alloc, borderless_gap);
+        for (0..width) |_| try out.appendSlice(alloc, "─");
+    }
+    try out.appendSlice(alloc, "\x1b[22m\n");
+}
+
+fn allocCellLines(alloc: Allocator, count: usize) ![]std.ArrayList(TableCellLine) {
+    const cell_lines = try alloc.alloc(std.ArrayList(TableCellLine), count);
+    @memset(cell_lines, .empty);
+    return cell_lines;
+}
+
+fn freeCellLines(alloc: Allocator, cell_lines: []std.ArrayList(TableCellLine)) void {
+    for (cell_lines) |*lines| lines.deinit(alloc);
+    alloc.free(cell_lines);
+}
+
+/// Wraps each cell of `row` into `cell_lines` and returns the row's height.
+fn wrapTableRow(alloc: Allocator, row: assistant_presentation.TableRow, widths: []const usize, cell_lines: []std.ArrayList(TableCellLine)) !usize {
+    var row_height: usize = 1;
+    for (widths, cell_lines, 0..) |width, *lines, col| {
+        try wrapTableCell(alloc, cellAt(row, col), width, lines);
+        row_height = @max(row_height, lines.items.len);
+    }
+    return row_height;
+}
+
+fn cellAt(row: assistant_presentation.TableRow, col: usize) []const u8 {
+    return if (col < row.cells.len) row.cells[col] else "";
+}
+
+/// Header cells sit at the left; body cells follow their column.
+fn cellAlignment(table: assistant_presentation.TablePayload, row_index: usize, col: usize) assistant_presentation.TableColumnAlign {
+    return if (row_index == 0) .left else table.alignments[col];
+}
+
+const CellPadding = enum {
+    padded,
+    /// The last column of a borderless grid ends with its text.
+    unpadded_right,
+};
+
+/// Writes line `line_index` of a wrapped cell, padded to `width`; a cell with
+/// fewer lines writes blank space.
+fn appendGridCellLine(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    lines: []const TableCellLine,
+    line_index: usize,
+    width: usize,
+    alignment: assistant_presentation.TableColumnAlign,
+    header: bool,
+    padding: CellPadding,
+) !void {
+    if (line_index >= lines.len) {
+        if (padding == .padded) try out.appendNTimes(alloc, ' ', width);
+        return;
+    }
+    const line = lines[line_index];
+    const pad = width -| line.width;
+    const left_pad = switch (alignment) {
+        .left => 0,
+        .right => pad,
+        .center => pad / 2,
+    };
+    try out.appendNTimes(alloc, ' ', left_pad);
+    try appendTableCellLine(alloc, out, line, header);
+    if (padding == .padded) try out.appendNTimes(alloc, ' ', pad - left_pad);
 }
 
 /// One physical line of a wrapped cell. `text` borrows the cell bytes; the
@@ -1513,7 +1570,8 @@ const TableCellLine = struct {
 };
 
 /// Splits a rendered cell into lines no wider than `width`, breaking at
-/// spaces where possible and inside a word only when it cannot fit. Callers
+/// spaces where possible, then after a path mark, and inside a word only when
+/// no mark fits. Callers
 /// choose widths no narrower than the cell's widest display unit.
 fn wrapTableCell(alloc: Allocator, cell: []const u8, width: usize, lines: *std.ArrayList(TableCellLine)) !void {
     lines.clearRetainingCapacity();
@@ -1561,11 +1619,82 @@ fn hasTableCellText(text: []const u8) bool {
 }
 
 /// Cuts at the last space that fits, or at the width itself when the text
-/// continues with a space there.
+/// continues with a space there. A word wider than the line breaks after its
+/// last path mark that fits (`tableTokenCut`).
 fn tableCellCut(text: []const u8, width: usize) []const u8 {
     const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
-    if (prefix.len < text.len and (text[prefix.len] == ' ' or text[prefix.len] == '\t')) return prefix;
-    return display_width.wrapCutIgnoringAnsi(text, width);
+    if (prefix.len == text.len) return prefix;
+    if (text[prefix.len] == ' ' or text[prefix.len] == '\t') return prefix;
+    const at_space = display_width.wrapCutIgnoringAnsi(text, width);
+    if (at_space.len < prefix.len) return at_space;
+    return tableTokenCut(text, prefix);
+}
+
+/// Cuts `prefix`, the part of a word that fits, after its last path mark, or
+/// inside the word when it has none. When that cut would leave only closing
+/// punctuation for the next line, it cuts before the word's last other unit
+/// instead, at a mark when one comes before it, so the punctuation goes with it.
+fn tableTokenCut(text: []const u8, prefix: []const u8) []const u8 {
+    var after_mark: ?usize = null;
+    // The last unit that is not closing punctuation and comes after another
+    // such unit, so a cut before it keeps a letter on this line, and the last
+    // mark cut at or before it.
+    var word_end_start: ?usize = null;
+    var mark_before_word_end: ?usize = null;
+    var seen_word_unit = false;
+    var unit_count: usize = 0;
+    var index: usize = 0;
+    while (index < prefix.len) {
+        if (prefix[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(prefix, index);
+            if (end > index) {
+                index = end;
+                continue;
+            }
+        }
+        const unit = display_width.displayUnitAt(prefix, index);
+        const ascii = unit.byte_len == 1;
+        if (unit.cell_width > 0) {
+            unit_count += 1;
+            const closing = ascii and std.mem.findScalar(u8, table_layout.closing_punctuation, prefix[index]) != null;
+            if (!closing) {
+                if (seen_word_unit) {
+                    word_end_start = index;
+                    mark_before_word_end = after_mark;
+                }
+                seen_word_unit = true;
+            }
+        }
+        const is_mark = ascii and std.mem.findScalar(u8, table_layout.token_break_marks, prefix[index]) != null;
+        index += unit.byte_len;
+        // A mark that starts the word, as in `/usr` or `-v`, is not a break.
+        if (is_mark and unit_count > 1) after_mark = index;
+    }
+    const cut = after_mark orelse prefix.len;
+    if (!onlyClosingPunctuation(text[cut..])) return text[0..cut];
+    if (word_end_start) |start| return text[0 .. mark_before_word_end orelse start];
+    return text[0..cut];
+}
+
+/// Whether the rest of the word, up to the next space, is only closing
+/// punctuation, ignoring escapes.
+fn onlyClosingPunctuation(rest: []const u8) bool {
+    var seen = false;
+    var index: usize = 0;
+    while (index < rest.len) {
+        if (rest[index] == 0x1b) {
+            const end = display_width.ansiSequenceEnd(rest, index);
+            if (end > index) {
+                index = end;
+                continue;
+            }
+        }
+        if (rest[index] == ' ' or rest[index] == '\t') break;
+        if (std.mem.findScalar(u8, table_layout.closing_punctuation, rest[index]) == null) return false;
+        seen = true;
+        index += 1;
+    }
+    return seen;
 }
 
 /// Drops the spaces at a break. Escapes among them only update the carried
@@ -1616,75 +1745,116 @@ fn appendTableCellLine(alloc: Allocator, out: *std.ArrayList(u8), line: TableCel
     if (line.close_hyperlink) try out.appendSlice(alloc, notice_osc8_close);
 }
 
-fn appendVerticalLine(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, inner_width: usize) !void {
-    var remaining = content;
-    if (remaining.len == 0) {
-        try out.appendSlice(alloc, "│");
-        try out.appendNTimes(alloc, ' ', inner_width);
-        try out.appendSlice(alloc, "│\n");
+/// Cells a card's value lines sit in from its label.
+const card_value_indent = 2;
+
+/// Each body row as fields, rows apart by a dim rule. A field is
+/// `Label: value` when that fits on one line; otherwise the label takes its
+/// own lines and the value wraps under it, indented.
+fn renderCards(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
+    const width: usize = cols;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+    const header = table.rows[0];
+    if (table.rows.len == 1) {
+        // A table with no body rows still shows its labels.
+        for (0..table.column_count) |col| try appendWrappedLines(alloc, out, cellAt(header, col), width, 0, true, &lines);
         return;
     }
-    while (remaining.len > 0) {
-        var prefix = display_width.prefixByWidthIgnoringAnsi(remaining, inner_width);
-        var consumed = prefix.len;
-        if (prefix.len == 0) {
-            const unit = display_width.displayUnitAt(remaining, 0);
-            prefix = "?";
-            consumed = unit.byte_len;
-        }
-        const visible = display_width.visibleWidthIgnoringAnsi(prefix);
-        try out.appendSlice(alloc, "│");
-        try out.appendSlice(alloc, prefix);
-        try out.appendNTimes(alloc, ' ', inner_width -| visible);
-        try out.appendSlice(alloc, "│\n");
-        remaining = remaining[consumed..];
-    }
-}
-
-fn renderBoxedVertical(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
-    const inner_width: usize = cols - 2;
-    try out.appendSlice(alloc, "┌");
-    var edge: usize = 0;
-    while (edge < inner_width) : (edge += 1) try out.appendSlice(alloc, "─");
-    try out.appendSlice(alloc, "┐\n");
     for (table.rows[1..], 0..) |row, row_index| {
-        for (table.alignments, 0..) |_, col| {
-            var field: std.ArrayList(u8) = .empty;
-            defer field.deinit(alloc);
-            const header: []const u8 = if (col < table.rows[0].cells.len) table.rows[0].cells[col] else "";
-            const value: []const u8 = if (col < row.cells.len) row.cells[col] else "";
-            try field.appendSlice(alloc, header);
-            try field.appendSlice(alloc, ": ");
-            try field.appendSlice(alloc, value);
-            try appendVerticalLine(alloc, out, field.items, inner_width);
-        }
-        if (row_index + 1 < table.rows.len - 1) {
-            try out.appendSlice(alloc, "├");
-            edge = 0;
-            while (edge < inner_width) : (edge += 1) try out.appendSlice(alloc, "─");
-            try out.appendSlice(alloc, "┤\n");
+        if (row_index > 0) try appendCardRule(alloc, out, width);
+        for (0..table.column_count) |col| {
+            try appendCardField(alloc, out, cellAt(header, col), cellAt(row, col), width, &lines);
         }
     }
-    try out.appendSlice(alloc, "└");
-    edge = 0;
-    while (edge < inner_width) : (edge += 1) try out.appendSlice(alloc, "─");
-    try out.appendSlice(alloc, "┘\n");
 }
 
+fn appendCardField(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    label: []const u8,
+    value: []const u8,
+    width: usize,
+    lines: *std.ArrayList(TableCellLine),
+) !void {
+    const label_width = display_width.visibleWidthIgnoringAnsi(label);
+    const value_width = display_width.visibleWidthIgnoringAnsi(value);
+    const separator = ": ";
+    if (label_width + separator.len + value_width <= width) inline_field: {
+        try wrapTableCell(alloc, value, @max(value_width, 1), lines);
+        if (lines.items.len != 1) break :inline_field;
+        try assistant_presentation.writeTableHeaderCell(alloc, out, label);
+        try out.append(alloc, ':');
+        if (value_width > 0) {
+            try out.append(alloc, ' ');
+            try appendTableCellLine(alloc, out, lines.items[0], false);
+        }
+        try out.append(alloc, '\n');
+        return;
+    }
+    try appendWrappedLines(alloc, out, label, width, 0, true, lines);
+    if (value_width == 0) return;
+    // A screen too narrow for the indent and a legible value drops the indent.
+    const indent: usize = if (width >= card_value_indent + table_layout.min_column_cells) card_value_indent else 0;
+    try appendWrappedLines(alloc, out, value, width - indent, indent, false, lines);
+}
+
+/// Writes `text` wrapped at `width`, each line after `indent` spaces.
+fn appendWrappedLines(
+    alloc: Allocator,
+    out: *std.ArrayList(u8),
+    text: []const u8,
+    width: usize,
+    indent: usize,
+    header: bool,
+    lines: *std.ArrayList(TableCellLine),
+) !void {
+    try wrapTableCell(alloc, text, width, lines);
+    for (lines.items) |line| {
+        try out.appendNTimes(alloc, ' ', indent);
+        try appendTableCellLine(alloc, out, line, header);
+        try out.append(alloc, '\n');
+    }
+}
+
+fn appendCardRule(alloc: Allocator, out: *std.ArrayList(u8), width: usize) !void {
+    try out.appendSlice(alloc, "\x1b[2m");
+    for (0..width) |_| try out.appendSlice(alloc, "─");
+    try out.appendSlice(alloc, "\x1b[22m\n");
+}
+
+/// A screen of one or two columns: each field as `Label: value` cut to the
+/// width, one line each. Like cards, a table with no body rows shows its labels.
 fn renderUnboxedTable(alloc: Allocator, table: assistant_presentation.TablePayload, cols: u16, out: *std.ArrayList(u8)) !void {
     const width: usize = cols;
-    for (table.rows[1..]) |row| for (table.alignments, 0..) |_, col| {
-        const header: []const u8 = if (col < table.rows[0].cells.len) table.rows[0].cells[col] else "";
-        const value: []const u8 = if (col < row.cells.len) row.cells[col] else "";
-        var field: std.ArrayList(u8) = .empty;
-        defer field.deinit(alloc);
-        try field.appendSlice(alloc, header);
+    const header = table.rows[0];
+    if (table.rows.len == 1) {
+        for (0..table.column_count) |col| try appendCutLine(alloc, out, cellAt(header, col), width);
+        return;
+    }
+    var field: std.ArrayList(u8) = .empty;
+    defer field.deinit(alloc);
+    for (table.rows[1..]) |row| for (0..table.column_count) |col| {
+        field.clearRetainingCapacity();
+        try field.appendSlice(alloc, cellAt(header, col));
         try field.appendSlice(alloc, ": ");
-        try field.appendSlice(alloc, value);
-        const prefix = display_width.prefixByWidthIgnoringAnsi(field.items, width);
-        try out.appendSlice(alloc, prefix);
-        try out.append(alloc, '\n');
+        try field.appendSlice(alloc, cellAt(row, col));
+        try appendCutLine(alloc, out, field.items, width);
     };
+}
+
+/// Writes the part of `text` that fits in `width` as one line. The cut can
+/// drop the closes of the styles and links that part opens, so the line
+/// closes them itself, as a wrapped cell line does (`appendTableCellLine`).
+fn appendCutLine(alloc: Allocator, out: *std.ArrayList(u8), text: []const u8, width: usize) !void {
+    const prefix = display_width.prefixByWidthIgnoringAnsi(text, width);
+    var style: assistant_pacer.SgrState = .{};
+    var hyperlink: ?[]const u8 = null;
+    const styled = trackTableCellEscapes(prefix, &style, &hyperlink);
+    try out.appendSlice(alloc, prefix);
+    if (styled or style.isActive()) try out.appendSlice(alloc, "\x1b[0m");
+    if (hyperlink != null) try out.appendSlice(alloc, notice_osc8_close);
+    try out.append(alloc, '\n');
 }
 
 const NoticeLine = struct {
@@ -1694,6 +1864,32 @@ const NoticeLine = struct {
 
 const notice_osc8_prefix = "\x1b]8;";
 const notice_osc8_close = "\x1b]8;;\x1b\\";
+const notice_link_underline = "\x1b[4m";
+const notice_link_underline_off = "\x1b[24m";
+
+/// Copies a notice's text, underlining what an OSC 8 link in it covers, as
+/// fx underlines every link. `linked`: a link from the row before goes on.
+fn appendNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, linked: bool) !void {
+    var link: ?[]const u8 = if (linked) "" else null;
+    if (linked) try out.appendSlice(alloc, notice_link_underline);
+    var copied: usize = 0;
+    while (std.mem.findPos(u8, text, copied, notice_osc8_prefix)) |start| {
+        const end = display_width.ansiSequenceEnd(text, start);
+        if (end <= start or end > text.len) break;
+        const was = link != null;
+        updateNoticeHyperlinkState(text[start..end], &link);
+        if (was and link == null) {
+            try out.appendSlice(alloc, text[copied..start]);
+            try out.appendSlice(alloc, notice_link_underline_off);
+            try out.appendSlice(alloc, text[start..end]);
+        } else {
+            try out.appendSlice(alloc, text[copied..end]);
+            if (!was and link != null) try out.appendSlice(alloc, notice_link_underline);
+        }
+        copied = end;
+    }
+    try out.appendSlice(alloc, text[copied..]);
+}
 
 fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
     var offset: usize = 0;
@@ -1717,13 +1913,137 @@ fn updateNoticeHyperlinkState(fragment: []const u8, active: *?[]const u8) void {
     }
 }
 
+/// A bare URL up to this wide shows whole in the compact view; a longer one shows its host.
+const max_full_url_cells: usize = 40;
+
+/// Host of a notice URL, or the URL itself when it has no host. Userinfo is
+/// dropped, so the shown host is the one the link opens.
+fn urlHost(url: []const u8) []const u8 {
+    const authority = text_utils.urlAuthority(url) orelse return url;
+    const host = url[authority.host_start..authority.end];
+    return if (host.len == 0) url else host;
+}
+
+/// URL an fx OSC 8 opener carries: the payload after its first ';'.
+fn noticeOpenerUrl(opener: []const u8) []const u8 {
+    const terminator_len: usize = if (opener[opener.len - 1] == 0x07) 1 else 2;
+    const payload = opener[notice_osc8_prefix.len .. opener.len - terminator_len];
+    const separator = std.mem.findScalar(u8, payload, ';') orelse return "";
+    return payload[separator + 1 ..];
+}
+
+/// One OSC 8 link on a bare URL. The compact view shows the URL when it fits
+/// `max_full_url_cells` and its host when it does not; the full view always
+/// shows the whole URL. A link target is printable ASCII, so its bytes are its cells.
+fn appendBareUrlLink(out: *std.ArrayList(u8), alloc: Allocator, url: []const u8, presentation: TranscriptPresentation) !void {
+    try out.appendSlice(alloc, "\x1b]8;;");
+    try out.appendSlice(alloc, url);
+    try out.appendSlice(alloc, "\x1b\\");
+    const shows_whole_url = presentation == .full or url.len <= max_full_url_cells;
+    try out.appendSlice(alloc, if (shows_whole_url) url else urlHost(url));
+    try out.appendSlice(alloc, notice_osc8_close);
+}
+
+/// Copies notice text and turns each bare http(s) URL outside an fx link into
+/// an OSC 8 link, labeled as appendBareUrlLink describes. In the full view, a
+/// link whose label is not its URL gets the URL after it, so the full
+/// transcript shows where the link goes.
+fn appendLinkedNoticeText(out: *std.ArrayList(u8), alloc: Allocator, text: []const u8, presentation: TranscriptPresentation) !void {
+    var link: ?[]const u8 = null;
+    var label_start: usize = 0;
+    var copied: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] == 0x1b) {
+            const sequence_end = display_width.ansiSequenceEnd(text, index);
+            if (sequence_end <= index or sequence_end > text.len) {
+                index += 1;
+                continue;
+            }
+            const opener = link;
+            updateNoticeHyperlinkState(text[index..sequence_end], &link);
+            if (opener == null and link != null) label_start = sequence_end;
+            if (opener != null and link == null and presentation == .full) {
+                const url = noticeOpenerUrl(opener.?);
+                if (!std.mem.eql(u8, text[label_start..index], url)) {
+                    try out.appendSlice(alloc, text[copied..sequence_end]);
+                    try out.appendSlice(alloc, " (");
+                    try out.appendSlice(alloc, url);
+                    try out.append(alloc, ')');
+                    copied = sequence_end;
+                }
+            }
+            index = sequence_end;
+            continue;
+        }
+        if (link == null) {
+            if (assistant_presentation.bareUrlEnd(text, index)) |bare_end| {
+                // An escaped outside byte shows as `\xNN` text, so it must not join a link.
+                const url_end = if (std.mem.findScalar(u8, text[index..bare_end], '\\')) |backslash| index + backslash else bare_end;
+                const url = text[index..url_end];
+                if (text_utils.isLinkTarget(url)) {
+                    try out.appendSlice(alloc, text[copied..index]);
+                    try appendBareUrlLink(out, alloc, url, presentation);
+                    index = url_end;
+                    copied = url_end;
+                    continue;
+                }
+            }
+        }
+        index += 1;
+    }
+    try out.appendSlice(alloc, text[copied..]);
+}
+
+/// Notice text with each fx OSC 8 link written as "label (url)", for plain-text views. The caller owns the result.
+pub fn noticeLinksAsText(alloc: Allocator, text: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var link: ?[]const u8 = null;
+    var label_start: usize = 0;
+    var copied: usize = 0;
+    var index: usize = 0;
+    while (index < text.len) {
+        if (text[index] != 0x1b) {
+            index += 1;
+            continue;
+        }
+        const sequence_end = display_width.ansiSequenceEnd(text, index);
+        if (sequence_end <= index or sequence_end > text.len) {
+            index += 1;
+            continue;
+        }
+        if (!std.mem.startsWith(u8, text[index..sequence_end], notice_osc8_prefix)) {
+            index = sequence_end;
+            continue;
+        }
+        const opener = link;
+        updateNoticeHyperlinkState(text[index..sequence_end], &link);
+        try out.appendSlice(alloc, text[copied..index]);
+        copied = sequence_end;
+        if (opener == null and link != null) label_start = sequence_end;
+        if (opener != null and link == null) {
+            const url = noticeOpenerUrl(opener.?);
+            if (!std.mem.eql(u8, text[label_start..index], url)) {
+                try out.appendSlice(alloc, " (");
+                try out.appendSlice(alloc, url);
+                try out.append(alloc, ')');
+            }
+        }
+        index = sequence_end;
+    }
+    try out.appendSlice(alloc, text[copied..]);
+    return out.toOwnedSlice(alloc);
+}
+
 fn skipNoticeWhitespace(text: []const u8, start: usize) usize {
     var index = start;
     while (index < text.len and (text[index] == ' ' or text[index] == '\t')) : (index += 1) {}
     return index;
 }
 
-fn scanNoticeLine(text: []const u8, start: usize, max_width: usize) NoticeLine {
+/// `linked`: the row starts inside an fx link, so its `/` is not a break point.
+fn scanNoticeLine(text: []const u8, start: usize, max_width: usize, linked: bool) NoticeLine {
     std.debug.assert(max_width > 0);
     if (start >= text.len) return .{ .end = start, .next = start };
 
@@ -1731,11 +2051,13 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize) NoticeLine {
     var width: usize = 0;
     var last_wrap_end: ?usize = null;
     var last_wrap_next: usize = start;
+    var link: ?[]const u8 = if (linked) "" else null;
     while (index < text.len) {
         const byte = text[index];
         if (byte == 0x1b) {
             const sequence_end = display_width.ansiSequenceEnd(text, index);
             if (sequence_end <= index) return .{ .end = index, .next = index + 1 };
+            updateNoticeHyperlinkState(text[index..sequence_end], &link);
             index = sequence_end;
             continue;
         }
@@ -1771,7 +2093,7 @@ fn scanNoticeLine(text: []const u8, start: usize, max_width: usize) NoticeLine {
         }
         width += cell_width;
         index += unit.byte_len;
-        if (byte == '/' or byte == '\\') {
+        if ((byte == '/' or byte == '\\') and link == null) {
             last_wrap_end = index;
             last_wrap_next = index;
         }
@@ -1820,12 +2142,15 @@ fn appendNoticeRow(
     }
     if (end > label_end) {
         try out.appendSlice(alloc, styles.system_notice_text_style);
-        try out.appendSlice(alloc, logical[@max(start, label_end)..end]);
+        try appendNoticeText(out, alloc, logical[@max(start, label_end)..end], active_hyperlink.* != null);
         try out.appendSlice(alloc, styles.reset_style);
     }
     if (start == end) try out.appendSlice(alloc, styles.reset_style);
     updateNoticeHyperlinkState(logical[start..end], active_hyperlink);
-    if (active_hyperlink.* != null) try out.appendSlice(alloc, notice_osc8_close);
+    if (active_hyperlink.* != null) {
+        try out.appendSlice(alloc, notice_link_underline_off);
+        try out.appendSlice(alloc, notice_osc8_close);
+    }
 }
 
 /// Returns an owned semantic notice block without surrounding blank rows.
@@ -1834,6 +2159,17 @@ pub fn renderSemanticNotice(
     notice: types.SemanticNotice,
     styles: Styles,
     cols: u16,
+) ![]u8 {
+    return renderSemanticNoticeForPresentation(alloc, notice, styles, cols, .compact);
+}
+
+/// Returns an owned semantic notice block for `presentation`, without surrounding blank rows.
+pub fn renderSemanticNoticeForPresentation(
+    alloc: Allocator,
+    notice: types.SemanticNotice,
+    styles: Styles,
+    cols: u16,
+    presentation: TranscriptPresentation,
 ) ![]u8 {
     var logical: std.ArrayList(u8) = .empty;
     defer logical.deinit(alloc);
@@ -1848,8 +2184,19 @@ pub fn renderSemanticNotice(
     const body = std.mem.trimEnd(u8, notice.body, "\r\n");
     if (body.len > 0) {
         if (notice.topic.len > 0) try logical.append(alloc, ' ');
-        try logical.appendSlice(alloc, body);
+        try appendLinkedNoticeText(&logical, alloc, body, presentation);
     }
+    // The detail starts on its own row; rows from here on render dim.
+    const detail = if (notice.detail_visibility == .compact_and_full or presentation == .full)
+        std.mem.trim(u8, notice.detail, "\r\n")
+    else
+        "";
+    const detail_start = if (detail.len > 0) blk: {
+        try logical.append(alloc, '\n');
+        const start = logical.items.len;
+        try appendLinkedNoticeText(&logical, alloc, detail, presentation);
+        break :blk start;
+    } else logical.items.len;
 
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
@@ -1860,7 +2207,9 @@ pub fn renderSemanticNotice(
         if (row > 0) try out.append(alloc, '\n');
         const indent: usize = if (row > 0) noticeContinuationIndent(logical.items, cursor, cols) else 0;
         const available: usize = @max(@as(usize, cols) -| indent, 1);
-        const line = scanNoticeLine(logical.items, cursor, available);
+        const line = scanNoticeLine(logical.items, cursor, available, active_hyperlink != null);
+        var row_styles = styles;
+        if (cursor >= detail_start) row_styles.system_notice_text_style = styles.dim_style;
         try appendNoticeRow(
             &out,
             alloc,
@@ -1869,7 +2218,7 @@ pub fn renderSemanticNotice(
             cursor,
             line.end,
             indent,
-            styles,
+            row_styles,
             notice.tone,
             &active_hyperlink,
         );
@@ -1941,16 +2290,19 @@ fn renderEntryToBlockForPresentationInterruptible(
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, compact);
         } else try normalizeRenderedBlockTail(alloc, kind, e.bytes),
         .semantic_notice => |e| blk: {
-            const rendered = try renderSemanticNotice(
+            const rendered = try renderSemanticNoticeForPresentation(
                 alloc,
                 .{
                     .topic = e.topic,
                     .tone = e.tone,
                     .body = e.body,
                     .visibility = e.visibility,
+                    .detail = e.detail,
+                    .detail_visibility = e.detail_visibility,
                 },
                 styles,
                 cols,
+                presentation,
             );
             break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
         },
@@ -2013,6 +2365,10 @@ fn renderEntryToBlockForPresentationInterruptible(
                 .owned = true,
             };
         },
+        .question_answers => |e| blk: {
+            const rendered = try question_resolution.compose(alloc, e.answers, cols);
+            break :blk try normalizeOwnedRenderedBlock(alloc, kind, rendered);
+        },
     };
 }
 
@@ -2061,7 +2417,8 @@ pub fn renderEntriesForFullPresentationInterruptible(
         }
 
         if (sink.override_kind(sink.context, entry)) |kind| {
-            try out.writer.splatByteAll('\n', sequence.separatorNewlineCountBefore(kind));
+            const attached = if (sequence.previous_kind) |previous| sink.attaches_below(sink.context, entry, previous) else false;
+            try out.writer.splatByteAll('\n', if (attached) sequence.attachedNewlineCountBefore() else sequence.separatorNewlineCountBefore(kind));
             try sink.before_entry(sink.context, entry_id, out);
             const override_ends_with_newline = try sink.append_override(sink.context, entry, out);
             const detail = try sink.append_detail(sink.context, entry_id, out);
@@ -2166,6 +2523,10 @@ test "full presentation composition keeps normal block gaps around detail" {
             try out.writer.writeAll("\n  input\n  FULL_DETAIL\n");
             return .{ .attached = true, .ends_with_newline = true };
         }
+
+        fn attaches_below(_: *anyopaque, _: TranscriptEntry, _: TranscriptBlockKind) bool {
+            return false;
+        }
     };
 
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -2178,6 +2539,7 @@ test "full presentation composition keeps normal block gaps around detail" {
         .append_override = Context.append_override,
         .before_entry = Context.before,
         .append_detail = Context.append_detail,
+        .attaches_below = Context.attaches_below,
     };
     try renderEntriesForFullPresentationInterruptible(
         alloc,
@@ -2203,7 +2565,7 @@ pub fn leadingWelcomeCutLine(alloc: Allocator, entries: []const TranscriptEntry,
     for (entries[1..]) |entry| {
         switch (entry) {
             .user_turn, .assistant_turn, .assistant_table, .assistant_code_block, .assistant_thematic_rule => return null,
-            .raw_bytes, .semantic_notice => {},
+            .raw_bytes, .semantic_notice, .question_answers => {},
         }
     }
     const boundary = try leadingWelcomeBoundary(alloc, entries, cols, styles) orelse return null;
@@ -2259,6 +2621,7 @@ const RenderedEntries = struct {
     bytes: []u8,
     target_entry_start_line: ?usize,
     target_entry_start_byte: ?usize,
+    tail_start_byte: ?usize = null,
 };
 
 const BlockSequenceState = struct {
@@ -2275,6 +2638,20 @@ const BlockSequenceState = struct {
     fn separatorNewlineCountBefore(self: BlockSequenceState, next_kind: TranscriptBlockKind) u16 {
         if (!self.emitted_any) return 0;
         return blockSeparatorNewlineCount(self.previous_kind.?, next_kind) -| @intFromBool(self.previous_ends_with_newline);
+    }
+
+    /// The newlines that start a block on the row under the last one.
+    fn attachedNewlineCountBefore(self: BlockSequenceState) u16 {
+        if (!self.emitted_any) return 0;
+        return 1 -| @intFromBool(self.previous_ends_with_newline);
+    }
+
+    /// The newlines that continue the previous block's text: the newlines its
+    /// text ended with, which the block drops, so the blank rows they make stay
+    /// as they will when the next text commits into the same block.
+    fn continuedTextNewlineCountBefore(self: BlockSequenceState) usize {
+        if (!self.emitted_any) return 0;
+        return @max(1, self.final_tail_newlines) -| @intFromBool(self.previous_ends_with_newline);
     }
 
     fn observe(
@@ -2306,6 +2683,14 @@ const RenderEntriesOptions = struct {
     summary_transcript_indices: []usize = &.{},
     line_provenance: ?*std.ArrayList(LineProvenance) = null,
     entry_overrides: []const EntryRenderOverride = &.{},
+    /// Rendered after the committed entries, and never captured in a prefix.
+    tail: []const TranscriptEntry = &.{},
+    /// Continue after this prefix instead of rendering from the first entry.
+    resume_from: ?*const PreparationResume = null,
+    /// Save the renderer's state before the entry at this index (or after the
+    /// last entry) into `captured`.
+    capture_at: ?usize = null,
+    captured: ?*?PreparationResume = null,
 
     fn resetSummaryIndices(self: RenderEntriesOptions) void {
         std.debug.assert(self.summary_entry_ids.len == self.summary_transcript_indices.len);
@@ -2347,15 +2732,119 @@ const RenderEntriesOptions = struct {
     }
 };
 
+/// Where one rendered entry begins in a prepared flow.
+pub const PreparationMark = struct {
+    entry_id: u32,
+    start_line: usize,
+    start_byte: usize,
+    finalized_prefix_bytes: ?usize,
+};
+
+/// The preparation renderer's state after the first `entry_count` entries,
+/// so a later preparation of the same entries renders only the ones after
+/// them. The flow up to this point is `bytes`; `finish` has not run, so the
+/// closing newlines are not part of it.
+pub const PreparationResume = struct {
+    entry_count: usize,
+    bytes: []u8,
+    has_provenance: bool,
+    line_provenance: []LineProvenance,
+    sequence: BlockSequenceState,
+    line_index: usize,
+    marks: []PreparationMark,
+    mark_by_id: std.AutoHashMapUnmanaged(u32, u32) = .empty,
+
+    pub fn deinit(self: *PreparationResume, alloc: Allocator) void {
+        alloc.free(self.bytes);
+        alloc.free(self.line_provenance);
+        alloc.free(self.marks);
+        self.mark_by_id.deinit(alloc);
+        self.* = undefined;
+    }
+
+    fn mark(self: *const PreparationResume, entry_id: u32) ?PreparationMark {
+        const index = self.mark_by_id.get(entry_id) orelse return null;
+        return self.marks[index];
+    }
+};
+
 const RenderEntriesBuilder = struct {
     out: std.ArrayList(u8) = .empty,
     sequence: BlockSequenceState = .{},
     line_index: usize = 0,
     target_entry_start_line: ?usize = null,
     target_entry_start_byte: ?usize = null,
+    record_marks: bool = false,
+    marks: std.ArrayList(PreparationMark) = .empty,
+    tail_start_byte: ?usize = null,
 
     fn deinit(self: *RenderEntriesBuilder, alloc: Allocator) void {
         self.out.deinit(alloc);
+        self.marks.deinit(alloc);
+    }
+
+    /// Restores the state `prefix` saved, and the outputs its entries wrote:
+    /// the target positions, finality floors, and folded-summary lines.
+    fn resumeFrom(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        prefix: *const PreparationResume,
+        options: RenderEntriesOptions,
+    ) !void {
+        std.debug.assert(prefix.has_provenance == (options.line_provenance != null));
+        try self.out.appendSlice(alloc, prefix.bytes);
+        self.sequence = prefix.sequence;
+        self.line_index = prefix.line_index;
+        if (options.line_provenance) |lines| try lines.appendSlice(alloc, prefix.line_provenance);
+        if (self.record_marks) try self.marks.appendSlice(alloc, prefix.marks);
+        if (options.target_entry_id) |entry_id| {
+            if (prefix.mark(entry_id)) |found| self.target_entry_start_line = found.start_line;
+        }
+        if (options.target_byte_entry_id) |entry_id| {
+            if (prefix.mark(entry_id)) |found| self.target_entry_start_byte = found.start_byte;
+        }
+        for (options.finality_entry_ids, 0..) |entry_id, index| {
+            const found = prefix.mark(entry_id) orelse continue;
+            options.finality_entry_floor_bytes[index] = found.start_byte + (found.finalized_prefix_bytes orelse 0);
+        }
+        for (options.summary_entry_ids, 0..) |summary_entry_id, index| {
+            const entry_id = summary_entry_id orelse continue;
+            const found = prefix.mark(entry_id) orelse continue;
+            options.summary_transcript_indices[index] = found.start_line + 1;
+        }
+    }
+
+    fn capture(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        options: RenderEntriesOptions,
+        entry_count: usize,
+    ) !void {
+        const out = options.captured orelse return;
+        const bytes = try alloc.dupe(u8, self.out.items);
+        errdefer alloc.free(bytes);
+        const provenance = try alloc.dupe(
+            LineProvenance,
+            if (options.line_provenance) |lines| lines.items else &.{},
+        );
+        errdefer alloc.free(provenance);
+        const marks = try alloc.dupe(PreparationMark, self.marks.items);
+        errdefer alloc.free(marks);
+        var by_id: std.AutoHashMapUnmanaged(u32, u32) = .empty;
+        errdefer by_id.deinit(alloc);
+        try by_id.ensureTotalCapacity(alloc, @intCast(marks.len));
+        for (marks, 0..) |found, index| by_id.putAssumeCapacity(found.entry_id, @intCast(index));
+        if (out.*) |*previous| previous.deinit(alloc);
+        out.* = .{
+            .entry_count = entry_count,
+            .bytes = bytes,
+            .has_provenance = options.line_provenance != null,
+            .line_provenance = provenance,
+            .sequence = self.sequence,
+            .line_index = self.line_index,
+            .marks = marks,
+            .mark_by_id = by_id,
+        };
     }
 
     fn appendSeparatorBefore(
@@ -2411,8 +2900,46 @@ const RenderEntriesBuilder = struct {
         checkpoint: ?*build_checkpoint.BuildCheckpoint,
     ) !void {
         try self.appendSeparatorBefore(alloc, block.kind, options.line_provenance);
+        try self.appendBlockAfterSeparator(alloc, entry, block, options, block_provenance, checkpoint);
+    }
 
+    /// Starts an assistant text block where the previous block's text would
+    /// continue, after the blank rows that text ended with, as the text of one
+    /// turn continues in the same block.
+    fn appendContinuedBlock(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        entry: TranscriptEntry,
+        block: RenderedBlock,
+        options: RenderEntriesOptions,
+        block_provenance: []const LineProvenance,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !void {
+        const newlines = self.sequence.continuedTextNewlineCountBefore();
+        try self.out.appendNTimes(alloc, '\n', newlines);
+        self.line_index += newlines;
+        if (options.line_provenance) |lines| {
+            try lines.appendNTimes(alloc, .block_separator, newlines -| 1);
+        }
+        try self.appendBlockAfterSeparator(alloc, entry, block, options, block_provenance, checkpoint);
+    }
+
+    fn appendBlockAfterSeparator(
+        self: *RenderEntriesBuilder,
+        alloc: Allocator,
+        entry: TranscriptEntry,
+        block: RenderedBlock,
+        options: RenderEntriesOptions,
+        block_provenance: []const LineProvenance,
+        checkpoint: ?*build_checkpoint.BuildCheckpoint,
+    ) !void {
         const entry_id = entry.id();
+        if (self.record_marks) try self.marks.append(alloc, .{
+            .entry_id = entry_id,
+            .start_line = self.line_index,
+            .start_byte = self.out.items.len,
+            .finalized_prefix_bytes = block.assistant_finalized_prefix_bytes,
+        });
         if (options.target_entry_id == entry_id) self.target_entry_start_line = self.line_index;
         if (options.target_byte_entry_id == entry_id) self.target_entry_start_byte = self.out.items.len;
         for (options.finality_entry_ids, 0..) |finality_entry_id, index| {
@@ -2443,10 +2970,13 @@ const RenderEntriesBuilder = struct {
 
     fn finish(self: *RenderEntriesBuilder, alloc: Allocator) !RenderedEntries {
         try self.out.appendNTimes(alloc, '\n', self.sequence.finalNewlineCount());
+        self.marks.deinit(alloc);
+        self.marks = .empty;
         return .{
             .bytes = try self.out.toOwnedSlice(alloc),
             .target_entry_start_line = self.target_entry_start_line,
             .target_entry_start_byte = self.target_entry_start_byte,
+            .tail_start_byte = self.tail_start_byte,
         };
     }
 };
@@ -2459,7 +2989,9 @@ fn renderEntries(
     styles: Styles,
     options: RenderEntriesOptions,
 ) !RenderedEntries {
-    return renderEntriesInterruptible(alloc, entries, cols, styles, options, null) catch |err| switch (err) {
+    // Keep this wrapper out of line so constant `checkpoint = null` does not
+    // specialize and inline the full entry renderer into a second copy.
+    return @call(.never_inline, renderEntriesInterruptible, .{ alloc, entries, cols, styles, options, null }) catch |err| switch (err) {
         error.InputPending => unreachable,
         else => |other| return other,
     };
@@ -2479,10 +3011,17 @@ fn renderEntriesInterruptible(
         std.debug.assert(options.entry_actions.len == entries.len);
     }
 
-    var builder: RenderEntriesBuilder = .{};
+    var builder: RenderEntriesBuilder = .{ .record_marks = options.capture_at != null };
     errdefer builder.deinit(alloc);
 
-    for (entries, 0..) |entry, entry_index| {
+    var first: usize = 0;
+    if (options.resume_from) |prefix| {
+        std.debug.assert(prefix.entry_count <= entries.len);
+        first = prefix.entry_count;
+        try builder.resumeFrom(alloc, prefix, options);
+    }
+    for (entries[first..], first..) |entry, entry_index| {
+        if (options.capture_at == entry_index) try builder.capture(alloc, options, entry_index);
         try build_checkpoint.tick(checkpoint);
         if (!isEntryVisibleInCompactPresentation(entry) or options.shouldOmit(entry_index, entry)) continue;
         if (options.overrideForEntry(entry_index, entry)) |override| {
@@ -2509,8 +3048,62 @@ fn renderEntriesInterruptible(
 
         try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
     }
+    if (options.capture_at == entries.len) try builder.capture(alloc, options, entries.len);
+    try appendTailEntries(&builder, alloc, options.tail, cols, styles, options, checkpoint);
 
     return builder.finish(alloc);
+}
+
+/// Draws the provisional tail with the same per-entry renderer as committed
+/// entries. Its first rendered byte is the tail start, which the caller uses
+/// as a finality floor, so tail rows never enter native history.
+fn appendTailEntries(
+    builder: *RenderEntriesBuilder,
+    alloc: Allocator,
+    tail: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    options: RenderEntriesOptions,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
+    for (tail) |entry| {
+        try build_checkpoint.tick(checkpoint);
+        if (!isEntryVisibleInCompactPresentation(entry)) continue;
+        const block = try renderEntryToBlockForPresentationInterruptible(
+            alloc,
+            entry,
+            cols,
+            styles,
+            .compact,
+            checkpoint,
+        );
+        defer block.deinit(alloc);
+        if (!renderedBlockHasContent(block)) continue;
+        if (builder.tail_start_byte == null) builder.tail_start_byte = builder.out.items.len;
+        if (block.kind == .assistant_turn and builder.sequence.previous_kind == .assistant_turn) {
+            try builder.appendContinuedBlock(alloc, entry, block, options, &.{}, checkpoint);
+        } else {
+            try builder.appendBlock(alloc, entry, block, options, &.{}, checkpoint);
+        }
+    }
+}
+
+/// `renderEntriesToBytes` that continues after `resume_from` and saves the
+/// renderer's state before entry `capture_at` into `captured`.
+pub fn renderEntriesToBytesResumable(
+    alloc: Allocator,
+    entries: []const TranscriptEntry,
+    cols: u16,
+    styles: Styles,
+    resume_from: ?*const PreparationResume,
+    capture_at: ?usize,
+    captured: ?*?PreparationResume,
+) ![]u8 {
+    return (try renderEntries(alloc, entries, cols, styles, .{
+        .resume_from = resume_from,
+        .capture_at = capture_at,
+        .captured = captured,
+    })).bytes;
 }
 
 pub fn renderEntriesToBytes(
@@ -2634,6 +3227,7 @@ pub const TranscriptPreparationBytes = struct {
     trailing_boundary_blank_rows: u16,
     target_entry_start_line: ?usize = null,
     target_entry_start_byte: ?usize = null,
+    tail_start_byte: ?usize = null,
     folded_summary_indices: []usize,
     line_provenance: []const LineProvenance = &.{},
 
@@ -2657,6 +3251,10 @@ pub const TranscriptPreparationOptions = struct {
     folded_summary_entry_ids: []const ?u32 = &.{},
     capture_provenance: bool = false,
     entry_overrides: []const EntryRenderOverride = &.{},
+    tail: []const TranscriptEntry = &.{},
+    resume_from: ?*const PreparationResume = null,
+    capture_at: ?usize = null,
+    captured: ?*?PreparationResume = null,
 };
 
 pub fn renderEntriesForPreparation(
@@ -2707,6 +3305,10 @@ pub fn renderEntriesForPreparationInterruptible(
             .summary_transcript_indices = summary_indices,
             .line_provenance = if (options.capture_provenance) &line_provenance else null,
             .entry_overrides = options.entry_overrides,
+            .tail = options.tail,
+            .resume_from = options.resume_from,
+            .capture_at = options.capture_at,
+            .captured = options.captured,
         },
         checkpoint,
     );
@@ -2729,6 +3331,7 @@ pub fn renderEntriesForPreparationInterruptible(
             .trailing_boundary_blank_rows = boundary.blank_rows,
             .target_entry_start_line = rendered.target_entry_start_line,
             .target_entry_start_byte = rendered.target_entry_start_byte,
+            .tail_start_byte = rendered.tail_start_byte,
             .folded_summary_indices = summary_indices,
             .line_provenance = owned_provenance,
         };
@@ -2741,6 +3344,7 @@ pub fn renderEntriesForPreparationInterruptible(
         .trailing_boundary_blank_rows = boundary.blank_rows,
         .target_entry_start_line = rendered.target_entry_start_line,
         .target_entry_start_byte = rendered.target_entry_start_byte,
+        .tail_start_byte = rendered.tail_start_byte,
         .folded_summary_indices = summary_indices,
         .line_provenance = owned_provenance,
     };
@@ -2908,6 +3512,18 @@ pub fn compactTailVisibleBlockKindForProjection(
     );
 }
 
+/// The last visible block kind on screen: the provisional tail when it shows
+/// anything, otherwise the committed entries. The footer gap follows it.
+pub fn compactTailVisibleBlockKindWithTail(
+    entries: []const TranscriptEntry,
+    tail: []const TranscriptEntry,
+    omitted_entry_id: ?u32,
+    entry_actions: []const EntryRenderAction,
+) ?TranscriptBlockKind {
+    return tailVisibleBlockKindOmittingEntries(tail, null, &.{}, .compact) orelse
+        compactTailVisibleBlockKindForProjection(entries, omitted_entry_id, entry_actions);
+}
+
 fn tailVisibleBlockKindOmittingEntries(
     entries: []const TranscriptEntry,
     omitted_entry_id: ?u32,
@@ -2941,6 +3557,7 @@ fn tailVisibleBlockKindOmittingEntries(
             .assistant_table => return .assistant_table,
             .assistant_code_block => return .assistant_code_block,
             .assistant_thematic_rule => return .assistant_thematic_rule,
+            .question_answers => return .unknown_raw,
         }
     }
     return null;
@@ -3075,6 +3692,8 @@ fn appendSemanticNoticeTestEntry(
         .tone = owned.tone,
         .body = owned.body,
         .visibility = owned.visibility,
+        .detail = owned.detail,
+        .detail_visibility = owned.detail_visibility,
     } });
 }
 
@@ -3098,7 +3717,7 @@ test "semantic notice renders every tone and resets before following content" {
     };
     const tones = [_]types.NoticeTone{ .information, .success, .warning, .@"error", .cancelled };
     const label_styles = [_][]const u8{ "\x1b[36m", "\x1b[32m", "\x1b[33m", "\x1b[31m", "\x1b[90m" };
-    const glyphs = [_][]const u8{ "i", "✓", "!", "✗", "⊘" };
+    const glyphs = [_][]const u8{ "i", "✓", "⚠", "✗", "⊘" };
 
     for (tones, label_styles, glyphs) |tone, label_style, glyph| {
         const rendered = try renderSemanticNotice(alloc, .{
@@ -3151,8 +3770,8 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
     }{
         .{ .tone = .neutral, .topic = "session", .body = "renamed to \"custom models\"", .row_text = "* session: renamed to \"custom models\"", .label_fg = 7 },
         .{ .tone = .information, .topic = "background", .body = "command #7 started", .row_text = "i background: command #7 started", .label_fg = 6 },
-        .{ .tone = .success, .topic = "upgrade", .body = "fx has been updated to v9.9.9", .row_text = "✓ upgrade: fx has been updated to v9.9.9", .label_fg = 2 },
-        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "! skills: 1 discovery issue", .label_fg = 3 },
+        .{ .tone = .success, .topic = "update", .body = "fx has been updated to v9.9.9", .row_text = "✓ update: fx has been updated to v9.9.9", .label_fg = 2 },
+        .{ .tone = .warning, .topic = "skills", .body = "1 discovery issue", .row_text = "⚠ skills: 1 discovery issue", .label_fg = 3 },
         .{ .tone = .@"error", .topic = "session", .body = "usage: /rename <title>", .row_text = "✗ session: usage: /rename <title>", .label_fg = 1 },
         .{ .tone = .cancelled, .topic = "system", .body = "cancelled", .row_text = "⊘ system: cancelled", .label_fg = 8 },
     };
@@ -3191,6 +3810,68 @@ test "semantic notice glyph grid regression locks tone markers and lowercase top
     }
 }
 
+test "semantic notice detail renders dim on its own indented rows" {
+    const alloc = std.testing.allocator;
+    const styles: Styles = .{
+        .system_notice_text_style = "<T>",
+        .dim_style = "<D>",
+        .reset_style = "<R>",
+    };
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .neutral,
+        .body = "Using Vercel team Acme (acme).",
+        .detail = "Get more tokens with a pass",
+    }, styles, 20);
+    defer alloc.free(rendered);
+    try std.testing.expectEqualStrings(
+        "<T>* <R><T>Using Vercel team<R>\n  <T>Acme (acme).<R>\n  <D>Get more tokens<R>\n  <D>with a pass<R>",
+        rendered,
+    );
+
+    const plain = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .neutral,
+        .body = "Using Vercel team Acme (acme).",
+    }, styles, 80);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "<D>") == null);
+    try std.testing.expect(std.mem.find(u8, plain, "\n") == null);
+}
+
+test "a full-only notice detail shows only in the full transcript" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendSemanticNoticeTestEntry(&entries, alloc, 1, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Gemini request failed.",
+        .detail = "HTTP 400",
+        .detail_visibility = .full_only,
+    });
+    const entry = entries.items[0];
+
+    const compact = try renderEntryToBlockForPresentation(alloc, entry, 80, .{}, .compact);
+    defer compact.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, compact.bytes, "HTTP 400") == null);
+
+    const full = try renderEntryToBlockForPresentation(alloc, entry, 80, .{}, .full);
+    defer full.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, full.bytes, "HTTP 400") != null);
+}
+
+test "a warning notice leads with the status line's warning sign" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "x",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.startsWith(u8, rendered, "⚠ "));
+}
+
 test "semantic notice topics never render the tool-activity bullet or forced capitalization" {
     const alloc = std.testing.allocator;
     for ([_]types.NoticeTone{ .neutral, .information, .success, .warning, .@"error", .cancelled }) |tone| {
@@ -3206,7 +3887,7 @@ test "semantic notice topics never render the tool-activity bullet or forced cap
     }
 }
 
-test "semantic notice keeps an OSC 8 target hidden and clickable" {
+test "semantic notice keeps an OSC 8 target hidden, clickable, and underlined" {
     const alloc = std.testing.allocator;
     const url = "https://fx.sh/feedback";
     const body = try alloc.print(
@@ -3234,6 +3915,7 @@ test "semantic notice keeps an OSC 8 target hidden and clickable" {
     try std.testing.expect(link_cell.style.hyperlink_id != 0);
     try std.testing.expectEqualStrings(url, grid.hyperlinkUrl(link_cell.style.hyperlink_id).?);
     try std.testing.expectEqual(@as(u32, 0), grid.cellAt(1, 31).?.style.hyperlink_id);
+    try expectUnderlinedExactlyWhereLinked(&grid);
 
     var narrow_grid = try vt_emulator.Grid.init(alloc, 9, 16);
     defer narrow_grid.deinit();
@@ -3258,6 +3940,260 @@ test "semantic notice keeps an OSC 8 target hidden and clickable" {
     }
     try std.testing.expectEqualStrings("Openfeedback form", linked_text.items);
     try std.testing.expectEqual(@as(u32, 0), narrow_grid.current_style.hyperlink_id);
+    // Each row a link wraps onto is underlined too, and nothing after it.
+    try expectUnderlinedExactlyWhereLinked(&narrow_grid);
+    try std.testing.expect(!narrow_grid.current_style.flags.underline);
+}
+
+const bare_notice_url = "https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fai-gateway%2Fbudgets%3Fdimension%3Duser&title=AI+Gateway+Budgets+%26+Spend";
+const bare_notice_body = "To keep sending requests, raise the budget in AI Gateway Budgets & Spend (" ++ bare_notice_url ++ ").";
+
+fn noticeGridText(alloc: Allocator, grid: *const vt_emulator.Grid) ![]u8 {
+    var text: std.ArrayList(u8) = .empty;
+    errdefer text.deinit(alloc);
+    for (1..grid.rows + 1) |row_index| {
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        try grid.rowTextTrimmed(@intCast(row_index), &row);
+        try text.appendSlice(alloc, row.items);
+        try text.append(alloc, '\n');
+    }
+    return text.toOwnedSlice(alloc);
+}
+
+/// Expects the linked cells to read `text`, with every linked cell pointing at `url`.
+fn expectLinkedText(alloc: Allocator, grid: *const vt_emulator.Grid, text: []const u8, url: []const u8) !void {
+    var linked: std.ArrayList(u8) = .empty;
+    defer linked.deinit(alloc);
+    for (1..grid.rows + 1) |row_index| {
+        for (1..grid.cols + 1) |col_index| {
+            const cell = grid.cellAt(@intCast(row_index), @intCast(col_index)).?;
+            if (cell.style.hyperlink_id == 0) continue;
+            try std.testing.expectEqualStrings(url, grid.hyperlinkUrl(cell.style.hyperlink_id).?);
+            try linked.append(alloc, @intCast(cell.codepoint));
+        }
+    }
+    try std.testing.expectEqualStrings(text, linked.items);
+}
+
+fn gridFirstRowText(alloc: Allocator, grid: *const vt_emulator.Grid) ![]u8 {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    try grid.rowTextTrimmed(1, &row);
+    return row.toOwnedSlice(alloc);
+}
+
+test "a notice links a bare URL under its host and never breaks it" {
+    const alloc = std.testing.allocator;
+    for ([_]u16{ 60, 80, 120 }) |cols| {
+        const rendered = try renderSemanticNotice(alloc, .{
+            .topic = "",
+            .tone = .warning,
+            .body = bare_notice_body,
+        }, .{}, cols);
+        defer alloc.free(rendered);
+
+        var grid = try vt_emulator.Grid.init(alloc, cols, 8);
+        defer grid.deinit();
+        try grid.feed(rendered);
+        const text = try noticeGridText(alloc, &grid);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "(vercel.com).") != null);
+        try std.testing.expect(std.mem.find(u8, text, "https://") == null);
+        try expectLinkedText(alloc, &grid, "vercel.com", bare_notice_url);
+        try expectUnderlinedExactlyWhereLinked(&grid);
+    }
+}
+
+test "the full transcript shows a notice link's whole URL" {
+    const alloc = std.testing.allocator;
+    const wide = try renderSemanticNoticeForPresentation(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = bare_notice_body,
+    }, .{}, 200, .full);
+    defer alloc.free(wide);
+    var wide_grid = try vt_emulator.Grid.init(alloc, 200, 4);
+    defer wide_grid.deinit();
+    try wide_grid.feed(wide);
+    const wide_text = try noticeGridText(alloc, &wide_grid);
+    defer alloc.free(wide_text);
+    try std.testing.expect(std.mem.find(u8, wide_text, bare_notice_url) != null);
+
+    const narrow = try renderSemanticNoticeForPresentation(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = bare_notice_body,
+    }, .{}, 60, .full);
+    defer alloc.free(narrow);
+    var narrow_grid = try vt_emulator.Grid.init(alloc, 60, 12);
+    defer narrow_grid.deinit();
+    try narrow_grid.feed(narrow);
+    const narrow_text = try noticeGridText(alloc, &narrow_grid);
+    defer alloc.free(narrow_text);
+    var found_url_row = false;
+    var lines = std.mem.splitScalar(u8, narrow_text, '\n');
+    while (lines.next()) |line| {
+        try std.testing.expect(!std.mem.endsWith(u8, line, "vercel.com/"));
+        if (std.mem.find(u8, line, "https://") == null) continue;
+        found_url_row = true;
+        try std.testing.expect(std.mem.startsWith(u8, line, "  (https://vercel.com/d?to="));
+    }
+    try std.testing.expect(found_url_row);
+}
+
+test "a labeled notice link shows its URL only in the full transcript" {
+    const alloc = std.testing.allocator;
+    const body = "\x1b]8;;https://fx.sh/token-pass\x1b\\Subscribe to Token Pass\x1b]8;;\x1b\\";
+
+    const compact = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = body,
+    }, .{}, 120);
+    defer alloc.free(compact);
+    var compact_grid = try vt_emulator.Grid.init(alloc, 120, 2);
+    defer compact_grid.deinit();
+    try compact_grid.feed(compact);
+    const compact_row = try gridFirstRowText(alloc, &compact_grid);
+    defer alloc.free(compact_row);
+    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass", compact_row);
+    try expectLinkedText(alloc, &compact_grid, "Subscribe to Token Pass", "https://fx.sh/token-pass");
+
+    const full = try renderSemanticNoticeForPresentation(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = body,
+    }, .{}, 120, .full);
+    defer alloc.free(full);
+    var full_grid = try vt_emulator.Grid.init(alloc, 120, 2);
+    defer full_grid.deinit();
+    try full_grid.feed(full);
+    const full_row = try gridFirstRowText(alloc, &full_grid);
+    defer alloc.free(full_row);
+    try std.testing.expectEqualStrings("⚠ Subscribe to Token Pass (https://fx.sh/token-pass)", full_row);
+}
+
+test "a notice keeps a short bare URL whole and still links it" {
+    const alloc = std.testing.allocator;
+    const url = "https://fx.sh/feedback";
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Could not open " ++ url ++ ". Open it manually.",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("⚠ Could not open https://fx.sh/feedback. Open it manually.", row);
+    try expectLinkedText(alloc, &grid, url, url);
+    try expectUnderlinedExactlyWhereLinked(&grid);
+}
+
+test "a notice link shows the real host after userinfo" {
+    const alloc = std.testing.allocator;
+    const url = "https://vercel.com@evil.example/login/session";
+    try std.testing.expect(url.len > max_full_url_cells);
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "Open " ++ url ++ " now",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("⚠ Open evil.example now", row);
+    try expectLinkedText(alloc, &grid, "evil.example", url);
+}
+
+test "a notice URL that cannot be a link stays plain text" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "See https://h.example/caf\xc3\xa9 now",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expect(std.mem.find(u8, rendered, "\x1b]8;") == null);
+
+    var grid = try vt_emulator.Grid.init(alloc, 80, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expect(std.mem.find(u8, row, "https://h.example/café") != null);
+}
+
+test "a notice does not link a URL inside an fx link again" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .warning,
+        .body = "\x1b]8;;https://fx.sh/a\x1b\\https://fx.sh/a\x1b]8;;\x1b\\",
+    }, .{}, 80);
+    defer alloc.free(rendered);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "\x1b]8;;https://fx.sh/a"));
+}
+
+test "a notice link stops before escaped outside bytes" {
+    const alloc = std.testing.allocator;
+    const rendered = try renderSemanticNotice(alloc, .{
+        .topic = "",
+        .tone = .neutral,
+        .body = "Open https://evil.example\\x07fake now",
+    }, .{}, 100);
+    defer alloc.free(rendered);
+
+    var grid = try vt_emulator.Grid.init(alloc, 100, 2);
+    defer grid.deinit();
+    try grid.feed(rendered);
+    const row = try gridFirstRowText(alloc, &grid);
+    defer alloc.free(row);
+    try std.testing.expectEqualStrings("* Open https://evil.example\\x07fake now", row);
+    try std.testing.expectEqual(@as(u21, 'h'), grid.cellAt(1, 8).?.codepoint);
+    try std.testing.expectEqualStrings("https://evil.example", grid.hyperlinkUrl(grid.cellAt(1, 8).?.style.hyperlink_id).?);
+    try std.testing.expectEqual(@as(u21, 'f'), grid.cellAt(1, 32).?.codepoint);
+    try std.testing.expectEqual(@as(u32, 0), grid.cellAt(1, 32).?.style.hyperlink_id);
+    try expectLinkedText(alloc, &grid, "https://evil.example", "https://evil.example");
+    try expectUnderlinedExactlyWhereLinked(&grid);
+}
+
+test "noticeLinksAsText writes a link as its label and URL" {
+    const alloc = std.testing.allocator;
+    const labeled = try noticeLinksAsText(alloc, "Pay \x1b]8;;https://a.example/pay\x1b\\here\x1b]8;;\x1b\\ now");
+    defer alloc.free(labeled);
+    try std.testing.expectEqualStrings("Pay here (https://a.example/pay) now", labeled);
+
+    const same = try noticeLinksAsText(alloc, "\x1b]8;;https://a.example/x\x1b\\https://a.example/x\x1b]8;;\x1b\\");
+    defer alloc.free(same);
+    try std.testing.expectEqualStrings("https://a.example/x", same);
+
+    const plain = try noticeLinksAsText(alloc, "No link here.");
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings("No link here.", plain);
+}
+
+test "urlHost keeps only the host and port of a notice URL" {
+    try std.testing.expectEqualStrings("a.example", urlHost("https://a.example/x"));
+    try std.testing.expectEqualStrings("a.example:8080", urlHost("http://a.example:8080?q"));
+    try std.testing.expectEqualStrings("b.example", urlHost("https://u:p@b.example#f"));
+    try std.testing.expectEqualStrings("https://", urlHost("https://"));
+    try std.testing.expectEqualStrings("c.example", urlHost("https://c.example"));
+}
+
+fn expectUnderlinedExactlyWhereLinked(grid: *vt_emulator.Grid) !void {
+    for (1..grid.rows + 1) |row_index| {
+        for (1..grid.cols + 1) |col_index| {
+            const cell = grid.cellAt(@intCast(row_index), @intCast(col_index)).?;
+            try std.testing.expectEqual(cell.style.hyperlink_id != 0, cell.style.flags.underline);
+        }
+    }
 }
 
 test "background semantic notices render one topic for launch and failure" {
@@ -3822,7 +4758,7 @@ test "tool status preview reasserts ANSI before standalone continuations" {
     };
     const fixtures = [_]Fixture{
         .{ .source = "\x1b[38;5;243m●\x1b[0m\x1b[1m Running\x1b[0m \x1b[38;5;245msleep waiting command words extend past line two\x1b[0m", .marker_color = 243 },
-        .{ .source = "\x1b[38;5;252m■\x1b[0m\x1b[1m\x1b[38;5;255m Cancelled\x1b[0m \x1b[38;5;245msleep waiting command words extend past line two\x1b[0m", .marker_color = 252 },
+        .{ .source = "\x1b[38;5;252m▪\x1b[0m\x1b[1m\x1b[38;5;255m Cancelled\x1b[0m \x1b[38;5;245msleep waiting command words extend past line two\x1b[0m", .marker_color = 252 },
         .{ .source = "\x1b[38;5;252m●\x1b[0m\x1b[1m Ran\x1b[0m \x1b[38;5;245msleep waiting command words extend past line two\x1b[0m", .marker_color = 252 },
     };
 
@@ -4117,8 +5053,8 @@ test "compact presentation hides context notices while full presentation retains
     defer first_full.deinit(alloc);
     const second_full = try renderEntryToBlockForPresentation(alloc, entries.items[2], 80, .{}, .full);
     defer second_full.deinit(alloc);
-    try std.testing.expectEqualStrings("! context: first warning", first_full.bytes);
-    try std.testing.expectEqualStrings("! context: second warning", second_full.bytes);
+    try std.testing.expectEqualStrings("⚠ context: first warning", first_full.bytes);
+    try std.testing.expectEqualStrings("⚠ context: second warning", second_full.bytes);
     try std.testing.expectEqual(TranscriptEntryClass.context_notice, entryClassForEntry(entries.items[0]));
 }
 
@@ -4556,7 +5492,7 @@ test "renderEntriesToBytes reflows parser-rendered lists at paint-time cols" {
     const third = std.mem.find(u8, narrow, "third-").?;
     try std.testing.expect(first < second and second < third);
     try std.testing.expect(std.mem.find(u8, narrow, "\n    ") != null);
-    try std.testing.expect(std.mem.find(u8, narrow, "\n     ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\n       ") != null);
     try std.testing.expect(std.mem.find(u8, narrow, "\n      ") != null);
 
     var lines = std.mem.splitScalar(u8, narrow, '\n');
@@ -4578,7 +5514,7 @@ test "renderEntriesToBytes preserves parser-rendered list paragraph indentation"
     try appendAssistantTestEntry(&entries, alloc, 1, source.items);
     const narrow = try renderEntriesToBytes(alloc, entries.items, 18, .{});
     defer alloc.free(narrow);
-    try std.testing.expect(std.mem.find(u8, narrow, "     alpha beta\n     gamma delta") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "       alpha beta\n       gamma delta") != null);
     try std.testing.expect(std.mem.find(u8, narrow, "    alpha beta\n    gamma delta") != null);
 }
 
@@ -4619,7 +5555,7 @@ test "renderEntriesToBytes reflows parser-rendered task lists at paint-time cols
     const nested = std.mem.find(u8, narrow, "nested-").?;
     try std.testing.expect(first < completed and completed < nested);
     try std.testing.expect(std.mem.find(u8, narrow, "\n    ") != null);
-    try std.testing.expect(std.mem.find(u8, narrow, "\n       ") != null);
+    try std.testing.expect(std.mem.find(u8, narrow, "\n         ") != null);
     try std.testing.expect(std.mem.find(u8, narrow, "\n      ") != null);
 
     var lines = std.mem.splitScalar(u8, narrow, '\n');
@@ -4971,6 +5907,111 @@ test "wrapTableCell advances past zero-width units at a break" {
     };
 }
 
+fn expectTableCellLines(cell: []const u8, width: usize, expected: []const []const u8) !void {
+    const alloc = std.testing.allocator;
+    var lines: std.ArrayList(TableCellLine) = .empty;
+    defer lines.deinit(alloc);
+    try wrapTableCell(alloc, cell, width, &lines);
+    try std.testing.expectEqual(expected.len, lines.items.len);
+    for (expected, lines.items) |text, line| {
+        try std.testing.expectEqualStrings(text, line.text);
+        try std.testing.expect(line.width <= width);
+    }
+}
+
+test "wrapTableCell breaks a path after a path mark instead of inside a name" {
+    try expectTableCellLines("src/board-agent/app/agent/lib/github-writes.ts", 16, &.{ "src/board-agent/", "app/agent/lib/", "github-writes.ts" });
+    try expectTableCellLines("not_planned_or_risky_actions", 12, &.{ "not_planned_", "or_risky_", "actions" });
+    try expectTableCellLines("native-const-prim-arrays,native-cow-clone", 20, &.{ "native-const-prim-", "arrays,native-cow-", "clone" });
+    // A mark that starts the word is not a break, and a part wider than the
+    // column still breaks inside it.
+    try expectTableCellLines("/usr/local/share/applications", 10, &.{ "/usr/", "local/", "share/", "applicatio", "ns" });
+
+    const alloc = std.testing.allocator;
+    const open = shared_theme.current().inline_code_open;
+    const styled = try alloc.print("{s}src/board-agent/github-writes.ts\x1b[39m", .{open});
+    defer alloc.free(styled);
+    const first = try alloc.print("{s}src/board-agent/", .{open});
+    defer alloc.free(first);
+    try expectTableCellLines(styled, 16, &.{ first, "github-writes.ts\x1b[39m" });
+}
+
+test "wrapTableCell keeps closing punctuation with its word" {
+    try expectTableCellLines("src/board-agent/github-writes.ts,", 16, &.{ "src/board-agent/", "github-", "writes.ts," });
+    try expectTableCellLines("abcdefghijklmnop,", 16, &.{ "abcdefghijklmno", "p," });
+    try expectTableCellLines("abcdefghijklmnop).", 16, &.{ "abcdefghijklmno", "p)." });
+    try expectTableCellLines("abcdefghijklmnop, next", 16, &.{ "abcdefghijklmno", "p, next" });
+    // The last mark ends the line, so the cut moves to the mark before it.
+    try expectTableCellLines("src/board-agent/app/agent/tools/,", 32, &.{ "src/board-agent/app/agent/", "tools/," });
+    try expectTableCellLines("ls/,", 3, &.{ "ls", "/," });
+    // A cut between two closing marks moves before the word's last letter.
+    try expectTableCellLines("xxZ;]", 4, &.{ "xx", "Z;]" });
+    try expectTableCellLines("a-,)", 3, &.{ "a", "-,)" });
+    try expectTableCellLines("abcdefghijklmno),", 16, &.{ "abcdefghijklmn", "o)," });
+}
+
+const path_column_table_source =
+    "| Gap | Why it's needed | Where in the repository |\n" ++
+    "|---|---|---|\n" ++
+    "| 1. Close and label issues | The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile that can write issues. | src/board-agent/github-writes.ts, src/board-agent/app/agent/tools/, src/board-agent/app/agent/lib/github-writes.ts |\n" ++
+    "| 2. Approval policy for scheduled writes | Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions. | src/board-agent/app/agent/lib/github-writes.ts, src/board-agent/convention-approval.ts (pattern for Slack cards) |\n" ++
+    "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
+
+const path_column_table_at_241 =
+    "┌─────────────────────────────────────────┬───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┬─────────────────────────────────────────────────┐\n" ++
+    "│ \x1b[1mGap\x1b[22m                                     │ \x1b[1mWhy it's needed\x1b[22m                                                                                                                                   │ \x1b[1mWhere in the repository\x1b[22m                         │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 1. Close and label issues               │ The agent cannot close issues (completed / not_planned / duplicate) or add and remove labels to track triage state. It also needs a token profile │ src/board-agent/github-writes.ts,               │\n" ++
+    "│                                         │ that can write issues.                                                                                                                            │ src/board-agent/app/agent/tools/,               │\n" ++
+    "│                                         │                                                                                                                                                   │ src/board-agent/app/agent/lib/github-writes.ts  │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 2. Approval policy for scheduled writes │ Scheduled runs block every write except comments and reviews. Closing issues on a schedule needs a channel-approved policy (for example, verified │ src/board-agent/app/agent/lib/github-writes.ts, │\n" ++
+    "│                                         │ completed or duplicate issues up to a daily cap) plus Approve and Deny cards for not_planned or risky actions.                                    │ src/board-agent/convention-approval.ts (pattern │\n" ++
+    "│                                         │                                                                                                                                                   │ for Slack cards)                                │\n" ++
+    "├─────────────────────────────────────────┼───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┼─────────────────────────────────────────────────┤\n" ++
+    "│ 3. Fix review friction                  │ Reviewers must respect replies and dismissals.                                                                                                    │ src/review/github/                              │\n" ++
+    "└─────────────────────────────────────────┴───────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┴─────────────────────────────────────────────────┘\n";
+
+const path_column_table_at_100 =
+    "┌───────────┬─────────────────────────────────────────────────────┬────────────────────────────────┐\n" ++
+    "│ \x1b[1mGap\x1b[22m       │ \x1b[1mWhy it's needed\x1b[22m                                     │ \x1b[1mWhere in the repository\x1b[22m        │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 1. Close  │ The agent cannot close issues (completed /          │ src/board-agent/github-        │\n" ++
+    "│ and label │ not_planned / duplicate) or add and remove labels   │ writes.ts,                     │\n" ++
+    "│ issues    │ to track triage state. It also needs a token        │ src/board-agent/app/agent/     │\n" ++
+    "│           │ profile that can write issues.                      │ tools/,                        │\n" ++
+    "│           │                                                     │ src/board-agent/app/agent/lib/ │\n" ++
+    "│           │                                                     │ github-writes.ts               │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 2.        │ Scheduled runs block every write except comments    │ src/board-agent/app/agent/lib/ │\n" ++
+    "│ Approval  │ and reviews. Closing issues on a schedule needs a   │ github-writes.ts,              │\n" ++
+    "│ policy    │ channel-approved policy (for example, verified      │ src/board-agent/convention-    │\n" ++
+    "│ for       │ completed or duplicate issues up to a daily cap)    │ approval.ts (pattern for Slack │\n" ++
+    "│ scheduled │ plus Approve and Deny cards for not_planned or      │ cards)                         │\n" ++
+    "│ writes    │ risky actions.                                      │                                │\n" ++
+    "├───────────┼─────────────────────────────────────────────────────┼────────────────────────────────┤\n" ++
+    "│ 3. Fix    │ Reviewers must respect replies and dismissals.      │ src/review/github/             │\n" ++
+    "│ review    │                                                     │                                │\n" ++
+    "│ friction  │                                                     │                                │\n" ++
+    "└───────────┴─────────────────────────────────────────────────────┴────────────────────────────────┘\n";
+
+test "renderTableForTranscript keeps a path column's longest path whole beside wrapping prose" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, path_column_table_source);
+    defer table.deinit(alloc);
+
+    // The path column keeps its 47-cell longest path, and the prose wraps at spaces.
+    const wide = try renderTableForTranscript(alloc, table, 241);
+    defer alloc.free(wide);
+    try std.testing.expectEqualStrings(path_column_table_at_241, wide);
+
+    // An even share is 30 cells, so paths break after a slash or a dash and
+    // each comma stays with its path.
+    const narrow = try renderTableForTranscript(alloc, table, 100);
+    defer alloc.free(narrow);
+    try std.testing.expectEqualStrings(path_column_table_at_100, narrow);
+}
+
 test "wrapTableCell resets a style it cannot restore before the padding" {
     const alloc = std.testing.allocator;
     var lines: std.ArrayList(TableCellLine) = .empty;
@@ -4982,59 +6023,35 @@ test "wrapTableCell resets a style it cannot restore before the padding" {
     try std.testing.expect(lines.items[0].close_style);
 }
 
-test "fitTableColumnWidths keeps short columns whole and gives longer text more room" {
-    const measures = [_]TableColumnMeasure{
-        .{ .natural = 1, .word = 1 },
-        .{ .natural = 90, .word = 24 },
-        .{ .natural = 170, .word = 14 },
-    };
-    var widths: [3]usize = undefined;
-
-    const wide = [_]TableColumnMeasure{ .{ .natural = 1, .word = 1 }, .{ .natural = 20, .word = 8 }, .{ .natural = 30, .word = 9 } };
-    try std.testing.expect(fitTableColumnWidths(&wide, 70, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 20, 30 }, &widths);
-
-    // Proportional shares are 31 and 58 of the 89 open cells.
-    try std.testing.expect(fitTableColumnWidths(&measures, 100, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 31, 58 }, &widths);
-
-    // The proportional share of the second column is below its longest word.
-    try std.testing.expect(fitTableColumnWidths(&measures, 60, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 24, 25 }, &widths);
-
-    // Whole words no longer fit, so both wrapped columns break words.
-    try std.testing.expect(fitTableColumnWidths(&measures, 30, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 6, 13 }, &widths);
-
-    try std.testing.expect(fitTableColumnWidths(&measures, 17, &widths));
-    try std.testing.expectEqualSlices(usize, &.{ 1, 3, 3 }, &widths);
-    try std.testing.expect(!fitTableColumnWidths(&measures, 16, &widths));
-}
-
-test "renderTableForTranscript keeps a grid at every width that fits minimum columns" {
+test "renderTableForTranscript keeps every line within the width at 3 to 120 columns" {
     const alloc = std.testing.allocator;
     var table = try assistant_presentation.parseTablePayload(alloc, decision_table_source);
     defer table.deinit(alloc);
 
-    // Borders take ten cells; "#" needs one and each wrapped column three.
     for (3..121) |width| {
         const cols: u16 = @intCast(width);
         const out = try renderTableForTranscript(alloc, table, cols);
         defer alloc.free(out);
-        const grid = std.mem.find(u8, out, "┬") != null;
-        try std.testing.expectEqual(width >= 17, grid);
-        if (grid) {
-            _ = try expectGridLines(out, cols);
-        } else {
-            var lines = std.mem.splitScalar(u8, out, '\n');
-            while (lines.next()) |line| {
-                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
-            }
-        }
+        try expectLinesWithin(out, cols);
+        // Borders take ten cells; "#" needs one cell, Choice 16, and the consequences 14.
+        try std.testing.expectEqual(width >= 41, std.mem.find(u8, out, "┬") != null);
     }
 }
 
-test "Unicode display units remain atomic in three-column vertical tables" {
+fn expectLinesWithin(out: []const u8, cols: usize) !void {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+}
+
+const token_breaks_table_source =
+    "| Check | Status | Notes |\n" ++
+    "|---|---|---|\n" ++
+    "| node tsec/scripts/seed.ts update && node tsec/scripts/seed.ts check | Pass (exit 0) | 63 .js files, byte-for-byte stage1 == stage2 == seed fixpoint |\n" ++
+    "| TSE_BUILD_JOBS=4 node tsec/scripts/native.ts | Pass (exit 0) | 58 C units compiled and linked cleanly into native tsec (8.0 MB) |\n" ++
+    "| TSE_BUILD_JOBS=4 node tsec/test/run.ts --only native-const-prim-arrays,native-cow-clone,native-export-inline,cache-gc,native-stats-line,native-fast-split,build-run305,d307 | Pass (exit 0) | All 8 sections passed (O2 -Werror, ASan+UBSan live 0, 8-thread TSan 0 races, --c-dir, nm -u inline proof, cache-gc 28/28, native-stats-line 213 checks) |\n" ++
+    "| node tsec/test/run.ts --only query | Pass (exit 0) | All query and query layout checks passed (nullable own + --cow-reachable) |\n";
+
+test "Unicode display units stay whole in a one-column table at three columns" {
     const alloc = std.testing.allocator;
     const sequences = [_][]const u8{
         "\u{2600}\u{FE0F}",
@@ -5055,14 +6072,352 @@ test "Unicode display units remain atomic in three-column vertical tables" {
         const out = try renderTableForTranscript(alloc, table, 3);
         defer alloc.free(out);
         try std.testing.expect(std.unicode.utf8ValidateSlice(out));
-        try std.testing.expect(std.mem.find(u8, out, sequence) == null);
-        try std.testing.expect(std.mem.find(u8, out, "?") != null);
+        try std.testing.expect(std.mem.find(u8, out, sequence) != null);
+        try expectLinesWithin(out, 3);
+    }
+}
 
-        var lines = std.mem.splitScalar(u8, out, '\n');
-        while (lines.next()) |line| {
-            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 3);
+/// `out` without escape sequences, as the screen shows it. Caller owns the result.
+fn plainTableText(alloc: Allocator, out: []const u8) ![]u8 {
+    var plain: std.ArrayList(u8) = .empty;
+    errdefer plain.deinit(alloc);
+    var index: usize = 0;
+    while (index < out.len) {
+        if (out[index] == 0x1b) {
+            index = @max(display_width.ansiSequenceEnd(out, index), index + 1);
+            continue;
+        }
+        try plain.append(alloc, out[index]);
+        index += 1;
+    }
+    return plain.toOwnedSlice(alloc);
+}
+
+fn expectPlainTable(source: []const u8, cols: u16, expected: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, source);
+    defer table.deinit(alloc);
+    const out = try renderTableForTranscript(alloc, table, cols);
+    defer alloc.free(out);
+    const plain = try plainTableText(alloc, out);
+    defer alloc.free(plain);
+    try std.testing.expectEqualStrings(expected, plain);
+}
+
+const risk_table_source =
+    "| Rank | Sev | Failure Mode (Source-Verified on 48785e1) | Exact Gap in vpg Today | Prior Art Parallel |\n" ++
+    "|---:|---|---|---|---|\n" ++
+    "| 1 | P0 | **GET /v1/pg Describe can execute mutations** | crates/pg-gateway/src/http/pg.rs:290 calls live query during Describe for row-returning SQL, including INSERT/UPDATE/DELETE ... RETURNING, *before* Execute or wire Sync | PG extended-protocol contract / Supabase PostgREST dry-run |\n" ++
+    "| 2 | P0 | **Snapshot pin leaks across pooled sessions** | crates/vpage/src/snapshot.rs:118 keeps the pinned version in a thread-local that survives connection reuse | Neon compute pinning / PgBouncer transaction mode |\n";
+
+test "renderTableForTranscript shows a five-column table on a phone as cards with whole words" {
+    try expectPlainTable(risk_table_source, 42,
+        \\Rank: 1
+        \\Sev: P0
+        \\Failure Mode (Source-Verified on 48785e1)
+        \\  GET /v1/pg Describe can execute
+        \\  mutations
+        \\Exact Gap in vpg Today
+        \\  crates/pg-gateway/src/http/pg.rs:290
+        \\  calls live query during Describe for
+        \\  row-returning SQL, including
+        \\  INSERT/UPDATE/DELETE ... RETURNING,
+        \\  before Execute or wire Sync
+        \\Prior Art Parallel
+        \\  PG extended-protocol contract / Supabase
+        \\  PostgREST dry-run
+        \\──────────────────────────────────────────
+        \\Rank: 2
+        \\Sev: P0
+        \\Failure Mode (Source-Verified on 48785e1)
+        \\  Snapshot pin leaks across pooled
+        \\  sessions
+        \\Exact Gap in vpg Today
+        \\  crates/vpage/src/snapshot.rs:118 keeps
+        \\  the pinned version in a thread-local
+        \\  that survives connection reuse
+        \\Prior Art Parallel
+        \\  Neon compute pinning / PgBouncer
+        \\  transaction mode
+        \\
+    );
+}
+
+test "renderTableForTranscript keeps the five-column table a boxed grid when its words fit" {
+    try expectPlainTable(risk_table_source, 78,
+        \\┌──────┬─────┬──────────────────┬────────────────────────┬───────────────────┐
+        \\│ Rank │ Sev │ Failure Mode     │ Exact Gap in vpg Today │ Prior Art         │
+        \\│      │     │ (Source-Verified │                        │ Parallel          │
+        \\│      │     │ on 48785e1)      │                        │                   │
+        \\├──────┼─────┼──────────────────┼────────────────────────┼───────────────────┤
+        \\│    1 │ P0  │ GET /v1/pg       │ crates/pg-gateway/src/ │ PG                │
+        \\│      │     │ Describe can     │ http/pg.rs:290 calls   │ extended-protocol │
+        \\│      │     │ execute          │ live query during      │ contract /        │
+        \\│      │     │ mutations        │ Describe for           │ Supabase          │
+        \\│      │     │                  │ row-returning SQL,     │ PostgREST dry-run │
+        \\│      │     │                  │ including              │                   │
+        \\│      │     │                  │ INSERT/UPDATE/DELETE   │                   │
+        \\│      │     │                  │ ... RETURNING, before  │                   │
+        \\│      │     │                  │ Execute or wire Sync   │                   │
+        \\├──────┼─────┼──────────────────┼────────────────────────┼───────────────────┤
+        \\│    2 │ P0  │ Snapshot pin     │ crates/vpage/src/      │ Neon compute      │
+        \\│      │     │ leaks across     │ snapshot.rs:118 keeps  │ pinning /         │
+        \\│      │     │ pooled sessions  │ the pinned version in  │ PgBouncer         │
+        \\│      │     │                  │ a thread-local that    │ transaction mode  │
+        \\│      │     │                  │ survives connection    │                   │
+        \\│      │     │                  │ reuse                  │                   │
+        \\└──────┴─────┴──────────────────┴────────────────────────┴───────────────────┘
+        \\
+    );
+}
+
+const short_columns_table_source =
+    "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" ++
+    "|---|---:|---:|---:|---:|---:|---:|---:|---|\n" ++
+    "| deep-5.5 | 12.1k | 2.3k | 1.8s | 4.2s | 0.1% | $0.41 | 62% | yes |\n" ++
+    "| quick-5 | 11.9k | 1.7k | 0.4s | 1.1s | 0.9% | $0.02 | 40% | partial |\n";
+
+test "renderTableForTranscript drops the frame when only the frame keeps many short columns from fitting" {
+    try expectPlainTable(short_columns_table_source, 70,
+        \\Model     In     Out   p50   p95   Err   Cost   Cache  Tools
+        \\────────  ─────  ────  ────  ────  ────  ─────  ─────  ───────
+        \\deep-5.5  12.1k  2.3k  1.8s  4.2s  0.1%  $0.41    62%  yes
+        \\quick-5   11.9k  1.7k  0.4s  1.1s  0.9%  $0.02    40%  partial
+        \\
+    );
+}
+
+test "renderTableForTranscript keeps an eleven-column numeric table a boxed grid on a wide screen" {
+    const alloc = std.testing.allocator;
+    const source =
+        "| Model | Params | Context | MMLU | GPQA | HumanEval | SWE-bench | p50 latency | p95 latency | Input price | Output price |\n" ++
+        "|---|---|---|---|---|---|---|---|---|---|---|\n" ++
+        "| Atlas-XL | 405B | 128K | 88.6% | 51.1% | 89.0% | 41.2% | 820 ms | 2.4 s | $3.00 / 1M | $15.00 / 1M |\n" ++
+        "| Corvid-Pro | 230B (MoE, 22B active) | 256K | 86.9% | 49.3% | 87.2% | 38.8% | 520 ms | 1.6 s | $1.20 / 1M | $4.80 / 1M |\n";
+    var table = try assistant_presentation.parseTablePayload(alloc, source);
+    defer table.deinit(alloc);
+    const out = try renderTableForTranscript(alloc, table, 118);
+    defer alloc.free(out);
+    try std.testing.expect(std.mem.startsWith(u8, out, "┌"));
+    try std.testing.expectEqual(@as(usize, 10), try expectGridLines(out, 118));
+}
+
+test "renderTableForTranscript shows the labels of a table with no rows when it stacks" {
+    try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 5, "Alpha\nBeta\n");
+}
+
+/// Expects each line of `out` to close the styles and links it opens, so a
+/// line shown alone, or the text after the table, starts plain.
+fn expectLinesClose(out: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, out, '\n');
+    while (lines.next()) |line| {
+        var style: assistant_pacer.SgrState = .{};
+        var hyperlink: ?[]const u8 = null;
+        var index: usize = 0;
+        while (std.mem.findScalarPos(u8, line, index, 0x1b)) |start| {
+            const end = display_width.ansiSequenceEnd(line, start);
+            style.apply(line[start..end]);
+            updateNoticeHyperlinkState(line[start..end], &hyperlink);
+            index = end;
+        }
+        try std.testing.expect(!style.isActive());
+        try std.testing.expect(hyperlink == null);
+    }
+}
+
+const styled_table_sources = [_][]const u8{
+    "| **Alpha** | [Beta](https://example.com/b) |\n|---|---|\n",
+    "| **Alpha** | PlainCol |\n|---|---|\n| [Beta](https://example.com/b) | `code` and *italic* words |\n",
+    "| Name | Link |\n|---|---|\n| **a bold name that wraps** | [a link label that also wraps](https://example.com/a) |\n",
+};
+
+test "renderTableForTranscript closes the styles and links of each line it cuts at one and two columns" {
+    const alloc = std.testing.allocator;
+    for (styled_table_sources[0..2]) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for ([_]u16{ 1, 2 }) |cols| {
+            const out = try renderTableForTranscript(alloc, table, cols);
+            defer alloc.free(out);
+            try expectLinesClose(out);
+            try expectLinesWithin(out, cols);
         }
     }
+}
+
+test "renderTableForTranscript closes the styles and links of every line at every width" {
+    const alloc = std.testing.allocator;
+    for (styled_table_sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for (1..81) |width| {
+            const out = try renderTableForTranscript(alloc, table, @intCast(width));
+            defer alloc.free(out);
+            try expectLinesClose(out);
+        }
+    }
+}
+
+test "renderTableForTranscript shows the labels of a table with no rows at one and two columns" {
+    try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 2, "Al\nBe\n");
+    try expectPlainTable("| Alpha | Beta |\n|---|---|\n", 1, "A\nB\n");
+}
+
+const wrapped_steps_table_source =
+    "| Step | Status | Notes |\n" ++
+    "|---|---|---|\n" ++
+    "| build | pass | ok |\n" ++
+    "| unit tests | pass | 710 of 710 passed in release safe mode |\n" ++
+    "| e2e | fail | two shards timed out |\n";
+
+test "renderTableForTranscript puts a blank line between borderless rows once any row wraps" {
+    // The first body row fits on one line; a later one wraps, so every body
+    // row is a blank line apart, and the header rule is not.
+    try expectPlainTable(wrapped_steps_table_source, 26,
+        \\Step   Status  Notes
+        \\─────  ──────  ───────────
+        \\build  pass    ok
+        \\
+        \\unit   pass    710 of 710
+        \\tests          passed in
+        \\               release
+        \\               safe mode
+        \\
+        \\e2e    fail    two shards
+        \\               timed out
+        \\
+    );
+}
+
+/// The runs of `word` that may not break: it splits after a path mark that
+/// is not its first character and has more than closing punctuation after it.
+fn expectPiecesWhole(word: []const u8, shown: []const u8) !void {
+    var start: usize = 0;
+    for (word, 0..) |byte, index| {
+        if (index == 0 or std.mem.findScalar(u8, table_layout.token_break_marks, byte) == null) continue;
+        if (std.mem.trim(u8, word[index + 1 ..], table_layout.closing_punctuation).len == 0) continue;
+        try expectShownWhole(word[start .. index + 1], shown);
+        start = index + 1;
+    }
+    try expectShownWhole(word[start..], shown);
+}
+
+fn expectShownWhole(piece: []const u8, shown: []const u8) !void {
+    if (display_width.visibleWidth(piece) > table_layout.whole_word_cells) return;
+    var lines = std.mem.splitScalar(u8, shown, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, piece) != null) return;
+    }
+    return error.PieceSplit;
+}
+
+test "renderTableForTranscript breaks a long token instead of widening its column" {
+    const alloc = std.testing.allocator;
+    var table = try assistant_presentation.parseTablePayload(alloc, token_breaks_table_source);
+    defer table.deinit(alloc);
+
+    var columns: [3]table_layout.Column = undefined;
+    measureTableColumns(table, &columns);
+    var widths: [3]usize = undefined;
+    try std.testing.expectEqual(table_layout.Layout.boxed, table_layout.choose(&columns, 160, &widths));
+    // Check and Notes share the open width in proportion to their natural widths, and the long token breaks.
+    try std.testing.expectEqualSlices(usize, &.{ 73, 13, 64 }, &widths);
+
+    const out = try renderTableForTranscript(alloc, table, 160);
+    defer alloc.free(out);
+    _ = try expectGridLines(out, 160);
+    try std.testing.expect(std.mem.find(u8, out, "Pass (exit 0)") != null);
+}
+
+test "renderTableForTranscript never splits a word piece of up to 16 cells at 24 columns or wider" {
+    const alloc = std.testing.allocator;
+    const sources = [_][]const u8{
+        risk_table_source,
+        path_column_table_source,
+        decision_table_source,
+        token_breaks_table_source,
+        short_columns_table_source,
+        "| English | Japanese | Usage note |\n|---|---|---|\n| Thank you | ありがとうございます | Polite form, safe with strangers and staff |\n| Excuse me | すみません | Useful for getting attention in crowds |\n",
+    };
+    for (sources) |source| {
+        var table = try assistant_presentation.parseTablePayload(alloc, source);
+        defer table.deinit(alloc);
+        for (24..241) |width| {
+            const cols: u16 = @intCast(width);
+            const out = try renderTableForTranscript(alloc, table, cols);
+            defer alloc.free(out);
+            try expectLinesWithin(out, cols);
+            const shown = try plainTableText(alloc, out);
+            defer alloc.free(shown);
+            for (table.rows) |row| for (row.cells) |cell| {
+                const text = try plainTableText(alloc, cell);
+                defer alloc.free(text);
+                var words = std.mem.tokenizeAny(u8, text, " \t");
+                while (words.next()) |word| try expectPiecesWhole(word, shown);
+            };
+        }
+    }
+}
+
+const StreamedTables = struct {
+    alloc: Allocator,
+    events: *std.ArrayList(assistant_presentation.Event),
+    sink: assistant_presentation.TableCompletion = undefined,
+
+    fn completions(self: *StreamedTables) assistant_presentation.MarkdownCompletions {
+        self.sink = .{ .ctx = self, .deliver = deliver };
+        return .{ .table = &self.sink };
+    }
+
+    fn deliver(raw: *anyopaque, table: assistant_presentation.TablePayload, out: *std.ArrayList(u8)) anyerror!void {
+        const self: *StreamedTables = @ptrCast(@alignCast(raw));
+        out.clearRetainingCapacity();
+        try self.events.append(self.alloc, .{ .table = table });
+    }
+};
+
+fn lastTableEvent(events: []const assistant_presentation.Event) ?assistant_presentation.TablePayload {
+    var found: ?assistant_presentation.TablePayload = null;
+    for (events) |event| switch (event) {
+        .table => |table| found = table,
+        else => {},
+    };
+    return found;
+}
+
+test "a streaming table never changes back to a wider layout" {
+    const alloc = std.testing.allocator;
+    const sources = [_][]const u8{ risk_table_source, path_column_table_source, decision_table_source, token_breaks_table_source, short_columns_table_source };
+    const chunk_bytes = 3;
+    for (sources) |source| for ([_]u16{ 42, 58, 78, 118 }) |cols| {
+        var processor = assistant_presentation.MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(assistant_presentation.Event) = .empty;
+        defer assistant_presentation.deinitEvents(alloc, &committed);
+        var collector = StreamedTables{ .alloc = alloc, .events = &committed };
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        var widest: u8 = 0;
+        var start: usize = 0;
+        while (start < source.len) : (start += chunk_bytes) {
+            const end = @min(start + chunk_bytes, source.len);
+            try processor.pushWithCompletions(alloc, source[start..end], &text, collector.completions());
+            text.clearRetainingCapacity();
+            var tail: std.ArrayList(assistant_presentation.Event) = .empty;
+            defer assistant_presentation.deinitEvents(alloc, &tail);
+            _ = try processor.renderProvisional(alloc, &tail);
+            const shown = lastTableEvent(tail.items) orelse lastTableEvent(committed.items) orelse continue;
+            if (shown.column_count == 0) continue;
+            const columns = try alloc.alloc(table_layout.Column, shown.column_count);
+            defer alloc.free(columns);
+            const widths = try alloc.alloc(usize, shown.column_count);
+            defer alloc.free(widths);
+            measureTableColumns(shown, columns);
+            const layout: u8 = @backingInt(table_layout.choose(columns, cols, widths));
+            try std.testing.expect(layout >= widest);
+            widest = layout;
+        }
+    };
 }
 
 test "renderEntriesToBytes keeps semantic code as its own assistant entry" {
@@ -5212,4 +6567,93 @@ test "current compact rendering reflows user prompts without card background" {
     try std.testing.expect(std.mem.startsWith(u8, out, "\x1b[38;5;255m┃\x1b[0m \x1b[1mminimal prompt"));
     try std.testing.expect(std.mem.find(u8, out, "\x1b[48;") == null);
     try std.testing.expect(std.mem.find(u8, out, "\x1b[K") == null);
+}
+
+test "current compact rendering reflows user prompts with the fill after the rail when the message background is on" {
+    const alloc = std.testing.allocator;
+    user_message_card.setStyle(false, .{ .r = 20, .g = 80, .b = 140 });
+    user_message_card.setFillEnabled(true);
+    defer {
+        user_message_card.setFillEnabled(false);
+        user_message_card.setStyle(false, null);
+    }
+
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendUserTestEntry(&entries, alloc, 1, "minimal prompt");
+
+    const out = try renderEntriesWithOverridesToBytes(alloc, entries.items, 80, .{}, &.{});
+    defer alloc.free(out);
+
+    // The fill is the terminal background tinted toward white.
+    try std.testing.expect(std.mem.startsWith(
+        u8,
+        out,
+        "\x1b[38;5;255m┃\x1b[0m\x1b[48;2;38;94;149m \x1b[1mminimal prompt\x1b[63X\x1b[0m\n",
+    ));
+}
+
+test "a preparation resumed after any prefix equals the full preparation" {
+    const alloc = std.testing.allocator;
+    var entries: std.ArrayList(TranscriptEntry) = .empty;
+    defer deinitTestEntries(&entries, alloc);
+    try appendRawTestEntry(&entries, alloc, 1, "fx v0 · Run /help for commands\n", .welcome);
+    try appendUserTestEntry(&entries, alloc, 2, "Read the notes");
+    try appendRawTestEntry(&entries, alloc, 3, "● Read notes.txt\n", .tool_status);
+    try appendAssistantTestEntry(&entries, alloc, 4, "Here is **a** summary with a long line that wraps across the narrow width used here.");
+    try entries.append(alloc, .{ .assistant_thematic_rule = .{ .id = 5 } });
+    try appendRawTestEntry(&entries, alloc, 6, "0s (↑5 ↓5)\n", .turn_summary);
+    try appendSemanticNoticeTestEntry(&entries, alloc, 7, .{ .topic = "version", .tone = .neutral, .body = "0.0.16" });
+    try appendUserTestEntry(&entries, alloc, 8, "Run a command");
+    try appendRawTestEntry(&entries, alloc, 9, "● Ran printf 'hello'\n", .tool_status);
+    try appendRawTestEntry(&entries, alloc, 10, "hello\n", .command_output);
+    try appendAssistantTestEntry(&entries, alloc, 11, "TURN_TWO_DONE");
+
+    const finality_ids = [_]u32{ 3, 11 };
+    const summary_ids = [_]?u32{ 6, null, 9 };
+    const Run = struct {
+        fn prepare(
+            list: []const TranscriptEntry,
+            resume_from: ?*const PreparationResume,
+            capture_at: ?usize,
+            captured: ?*?PreparationResume,
+            floors: []?usize,
+        ) !TranscriptPreparationBytes {
+            @memset(floors, null);
+            return renderEntriesForPreparation(std.testing.allocator, list, 40, .{}, .{
+                .target_entry_id = 4,
+                .target_byte_entry_id = 9,
+                .finality_entry_ids = &finality_ids,
+                .finality_entry_floor_bytes = floors,
+                .folded_summary_entry_ids = &summary_ids,
+                .capture_provenance = true,
+                .resume_from = resume_from,
+                .capture_at = capture_at,
+                .captured = captured,
+            });
+        }
+    };
+    var full_floors: [finality_ids.len]?usize = undefined;
+    var full = try Run.prepare(entries.items, null, null, null, &full_floors);
+    defer full.deinit(alloc);
+    for (0..entries.items.len + 1) |at| {
+        var captured: ?PreparationResume = null;
+        defer if (captured) |*value| value.deinit(alloc);
+        var first_floors: [finality_ids.len]?usize = undefined;
+        var first = try Run.prepare(entries.items, null, at, &captured, &first_floors);
+        defer first.deinit(alloc);
+        try std.testing.expectEqualStrings(full.bytes, first.bytes);
+        try std.testing.expectEqual(at, captured.?.entry_count);
+
+        var floors: [finality_ids.len]?usize = undefined;
+        var resumed = try Run.prepare(entries.items, &captured.?, null, null, &floors);
+        defer resumed.deinit(alloc);
+        try std.testing.expectEqualStrings(full.bytes, resumed.bytes);
+        try std.testing.expectEqualDeep(full.line_provenance, resumed.line_provenance);
+        try std.testing.expectEqualSlices(usize, full.folded_summary_indices, resumed.folded_summary_indices);
+        try std.testing.expectEqual(full.target_entry_start_line, resumed.target_entry_start_line);
+        try std.testing.expectEqual(full.target_entry_start_byte, resumed.target_entry_start_byte);
+        try std.testing.expectEqual(full.trailing_boundary_blank_rows, resumed.trailing_boundary_blank_rows);
+        try std.testing.expectEqualSlices(?usize, &full_floors, &floors);
+    }
 }

@@ -84,6 +84,13 @@ comptime {
     );
 }
 
+/// Whether fx's working marker, the `•` of `• Thinking`, shows at animation
+/// phase `phase`: a steady on/off blink with no fade. Folding in the padding
+/// keeps the phase non-negative so the blink wraps seamlessly across the cycle.
+pub fn markerBlinkVisible(phase: i16) bool {
+    return @mod(phase + animation_padding, 2 * blink_half_period_frames) < blink_half_period_frames;
+}
+
 fn nextAnimationPhase(phase: i16) i16 {
     const next = phase + 1;
     if (next > animation_max_phase) return -animation_padding;
@@ -234,10 +241,16 @@ pub const RenderRequestState = struct {
         self.frame_admission_block_depth -= 1;
     }
 
-    pub fn requestAnimationDue(self: *RenderRequestState, now_ms: i64) bool {
+    /// Whether `requestAnimationDue` would request a frame now, without
+    /// requesting one, so a caller can skip costly work between frames.
+    pub fn animationDue(self: *const RenderRequestState, now_ms: i64) bool {
         if (!self.animation_visible or self.animation_next_deadline_ms == 0) return false;
         if (now_ms < self.animation_next_deadline_ms) return false;
-        if (self.animation_candidate_in_flight or self.animation_candidate_len > 0) return false;
+        return !self.animation_candidate_in_flight and self.animation_candidate_len == 0;
+    }
+
+    pub fn requestAnimationDue(self: *RenderRequestState, now_ms: i64) bool {
+        if (!self.animationDue(now_ms)) return false;
 
         self.animation_candidates[0] = .{
             .generation = self.next_animation_generation,
@@ -360,11 +373,24 @@ pub const RenderRequestState = struct {
     }
 };
 
+/// Pending work that can change what a file approval shows. Every change to an
+/// approval's request, review, choice, or scroll position requests `.modal`, so
+/// footer, transcript, and subagent panel frames only repaint around the
+/// approval and must not hold back the user's answer.
 fn reasonsAffectApproval(reasons: ReasonSet) bool {
-    var relevant = reasons;
-    relevant.remove(.animation);
-    relevant.remove(.notification);
-    return relevant.count() > 0;
+    return reasons.contains(.modal) or reasons.contains(.resize) or
+        reasons.contains(.external_damage) or reasons.contains(.first_frame);
+}
+
+test "marker blink is on and off for equal halves of the 40-frame cycle" {
+    var on: usize = 0;
+    var pos: i16 = -8;
+    while (pos <= 31) : (pos += 1) {
+        if (markerBlinkVisible(pos)) on += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 20), on);
+    try std.testing.expect(!markerBlinkVisible(31));
+    try std.testing.expect(markerBlinkVisible(-8));
 }
 
 test "compaction revisions request footer repaint without restarting animation" {
@@ -378,6 +404,19 @@ test "compaction revisions request footer repaint without restarting animation" 
     state.observeCompactionRevision(2);
     try std.testing.expect(state.hasReason(.footer));
     try std.testing.expectEqual(@as(i64, 100), state.animation_next_deadline_ms);
+}
+
+test "animationDue answers what requestAnimationDue would do without requesting" {
+    var state: RenderRequestState = .{};
+    try std.testing.expect(!state.animationDue(1_000));
+    state.animation_visible = true;
+    state.animation_next_deadline_ms = 1_000;
+    try std.testing.expect(!state.animationDue(999));
+    try std.testing.expect(state.animationDue(1_000));
+    try std.testing.expect(!state.hasPending());
+    try std.testing.expect(state.requestAnimationDue(1_000));
+    // A candidate already waits for its frame.
+    try std.testing.expect(!state.animationDue(1_050));
 }
 
 test "render request state exposes the transaction operations" {
@@ -621,6 +660,25 @@ test "approval settlement ignores animation and notification presentation work" 
     try std.testing.expect(state.settledForApproval());
 
     state.observeResizeSignal(1_200, 80);
+    try std.testing.expect(!state.settledForApproval());
+}
+
+test "approval settlement ignores footer, transcript, and subagent panel work" {
+    var state = RenderRequestState{};
+    for ([_]Reason{ .footer, .transcript, .subagent_panel }) |reason| {
+        state.request(reason);
+        try std.testing.expect(state.settledForApproval());
+        state.clearReason(reason);
+    }
+    for ([_]Reason{ .modal, .resize, .external_damage, .first_frame }) |reason| {
+        state.request(reason);
+        try std.testing.expect(!state.settledForApproval());
+        state.clearReason(reason);
+    }
+
+    // Unrelated work queued with an approval change still waits for the change.
+    state.request(.footer);
+    state.request(.modal);
     try std.testing.expect(!state.settledForApproval());
 }
 

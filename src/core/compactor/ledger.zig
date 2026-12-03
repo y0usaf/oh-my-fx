@@ -18,6 +18,7 @@ const std = @import("std");
 const checkpoint = @import("checkpoint.zig");
 const trace = @import("trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -452,12 +453,12 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
             if (rest.len > 0) try earlier_summary.print(arena, "{s}\n", .{rest});
             continue;
         }
-        if (sectionRest(plain)) |rest| {
+        if (sectionHeading(plain)) |heading| {
             in_sections = true;
             in_earlier = false;
             turn = null;
             current = null;
-            try sections.print(arena, "{s}\n", .{rest});
+            try sections.print(arena, "{s}\n", .{heading.rest});
             continue;
         }
         if (in_earlier) {
@@ -656,16 +657,51 @@ fn earlierRest(plain: []const u8) ?[]const u8 {
     return null;
 }
 
-/// What follows a section heading like `Rules:` or `Facts of the session:`
-/// on its line, or null when `plain` is not one.
-fn sectionRest(plain: []const u8) ?[]const u8 {
-    const headings = [_][]const u8{ "Rules of the session", "Facts of the session", "Status and open", "Rules", "Facts", "Decisions", "Status", "Open" };
-    for (headings) |heading| {
-        if (!startsWithIgnoreCase(plain, heading)) continue;
-        const after = plain[heading.len..];
-        if (after.len == 0) return after;
-        if (after[0] == ':') return std.mem.trim(u8, after[1..], " ");
+/// A section of the notes after the turns', and Earlier, which only a request
+/// that folds the compaction before it asks for.
+pub const Section = enum { rules, facts, decisions, status, open, earlier };
+
+/// The section headings `read` accepts, a longer one before its prefix.
+const section_headings = [_]struct { name: []const u8, section: Section }{
+    .{ .name = "Rules of the session", .section = .rules },
+    .{ .name = "Facts of the session", .section = .facts },
+    .{ .name = "Status and open", .section = .status },
+    .{ .name = "Rules", .section = .rules },
+    .{ .name = "Facts", .section = .facts },
+    .{ .name = "Decisions", .section = .decisions },
+    .{ .name = "Status", .section = .status },
+    .{ .name = "Open", .section = .open },
+};
+
+const SectionHeading = struct { section: Section, rest: []const u8 };
+
+/// The section a heading like `Rules:` or `Facts of the session:` starts and
+/// what follows it on its line, or null when `plain` is not one.
+fn sectionHeading(plain: []const u8) ?SectionHeading {
+    for (section_headings) |heading| {
+        if (!startsWithIgnoreCase(plain, heading.name)) continue;
+        const after = plain[heading.name.len..];
+        if (after.len == 0) return .{ .section = heading.section, .rest = after };
+        if (after[0] == ':') return .{ .section = heading.section, .rest = std.mem.trim(u8, after[1..], " ") };
     }
+    return null;
+}
+
+/// What a line of the notes starts, read as `read` reads it.
+pub const LineStart = union(enum) {
+    /// A note for calls `first` through `last`.
+    tools: struct { first: usize, last: usize },
+    section: Section,
+};
+
+/// What `line` starts, or null for any other line. `arena` holds the line
+/// without its Markdown when it has any `**`, never more than `line.len`
+/// bytes.
+pub fn lineStart(arena: Allocator, line: []const u8) Allocator.Error!?LineStart {
+    const plain = try undecorated(arena, std.mem.trim(u8, line, " \t\r"));
+    if (toolNote(plain)) |note| return .{ .tools = .{ .first = note.number, .last = @max(note.number, note.last) } };
+    if (earlierRest(plain) != null) return .{ .section = .earlier };
+    if (sectionHeading(plain)) |heading| return .{ .section = heading.section };
     return null;
 }
 
@@ -805,8 +841,9 @@ pub const Call = struct {
 };
 
 /// `earlier` with the skills and MCP tools that `calls` used added, each
-/// counted, in the order first used. `arena` owns the result.
-pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call) Allocator.Error![]const checkpoint.Used {
+/// counted, in the order first used. `toolbox_name` names a call to fx's
+/// toolbox tool, or is null where there is none. `arena` owns the result.
+pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []const Call, toolbox_name: ?[]const u8) Allocator.Error![]const checkpoint.Used {
     var list: std.ArrayList(checkpoint.Used) = .empty;
     for (earlier) |entry| {
         var copy = entry;
@@ -814,7 +851,7 @@ pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []cons
         try list.append(arena, copy);
     }
     for (calls) |call| {
-        const found = try usedBy(arena, call) orelse continue;
+        const found = try usedBy(arena, call, toolbox_name) orelse continue;
         const entry = for (list.items) |*existing| {
             if (existing.kind == found.kind and std.mem.eql(u8, existing.name, found.name)) break existing;
         } else {
@@ -830,21 +867,38 @@ pub fn addUsed(arena: Allocator, earlier: []const checkpoint.Used, calls: []cons
 const Found = struct { kind: checkpoint.Used.Kind, name: []const u8 };
 
 /// The skill or MCP tool a call used: a `skill` call's location (and
-/// resource), an MCP tool by its name, or an `mcp_features` call by its
-/// server and action.
-fn usedBy(arena: Allocator, call: Call) Allocator.Error!?Found {
+/// resource), an MCP tool by its name, an `mcp_features` call by its server
+/// and action, or what a call to fx's toolbox tool, named `toolbox_name`,
+/// opened or ran.
+fn usedBy(arena: Allocator, call: Call, toolbox_name: ?[]const u8) Allocator.Error!?Found {
+    if (toolbox_name != null and std.mem.eql(u8, call.name, toolbox_name.?)) {
+        if (try stringArgument(arena, call.arguments, "run")) |tool| {
+            return if (types.isMcpToolName(tool)) .{ .kind = .mcp, .name = tool } else null;
+        }
+        const opened = try stringArgument(arena, call.arguments, "open") orelse return null;
+        // An MCP tool's definition isn't a use of it. Any other open is
+        // counted as the skill it most often is; a server's name can't be
+        // told apart from a skill's here.
+        if (types.isMcpToolName(opened)) return null;
+        const resource = try stringArgument(arena, call.arguments, "resource") orelse "";
+        const name = if (resource.len == 0) opened else try arena.print("{s} {s}", .{ opened, resource });
+        return .{ .kind = .skill, .name = name };
+    }
     if (std.mem.eql(u8, call.name, "skill")) {
         const location = try stringArgument(arena, call.arguments, "location") orelse return null;
         const resource = try stringArgument(arena, call.arguments, "resource") orelse "";
         const name = if (resource.len == 0) location else try arena.print("{s} {s}", .{ location, resource });
         return .{ .kind = .skill, .name = name };
     }
+    // The v1 client's `mcp_features` tool is gone (#1353), but sessions saved
+    // before it was removed still hold its calls, and a compaction of one must
+    // keep counting them as MCP use (R3.5).
     if (std.mem.eql(u8, call.name, "mcp_features")) {
         const server = try stringArgument(arena, call.arguments, "server") orelse "";
         const action = try stringArgument(arena, call.arguments, "action") orelse "";
         return .{ .kind = .mcp, .name = try arena.print("mcp_features {s} {s}", .{ server, action }) };
     }
-    if (std.mem.startsWith(u8, call.name, "mcp_") and !std.mem.eql(u8, call.name, "mcp_select_tool")) {
+    if (types.isMcpToolName(call.name) and !std.mem.eql(u8, call.name, "mcp_select_tool")) {
         return .{ .kind = .mcp, .name = try arena.dupe(u8, call.name) };
     }
     return null;
@@ -862,6 +916,34 @@ fn stringArgument(arena: Allocator, arguments: []const u8, field: []const u8) Al
 }
 
 const testing = std.testing;
+
+test "a toolbox call is used as the skill it opened or the MCP tool it ran" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const opened = (try usedBy(arena, .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"fx-commit\",\"resource\":\"ship.md\"}" }, "toolbox")).?;
+    try std.testing.expectEqual(checkpoint.Used.Kind.skill, opened.kind);
+    try std.testing.expectEqualStrings("fx-commit ship.md", opened.name);
+    const ran = (try usedBy(arena, .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_linear_get_issue\",\"arguments\":{}}" }, "toolbox")).?;
+    try std.testing.expectEqual(checkpoint.Used.Kind.mcp, ran.kind);
+    try std.testing.expectEqualStrings("mcp_linear_get_issue", ran.name);
+    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 3, .name = "toolbox", .arguments = "{\"open\":\"mcp_linear_get_issue\"}" }, "toolbox"));
+    try std.testing.expectEqual(@as(?Found, null), try usedBy(arena, .{ .number = 4, .name = "toolbox", .arguments = "{\"run\":\"install_skill\",\"arguments\":{}}" }, "toolbox"));
+}
+
+test "where fx has no toolbox, a host's own tool named toolbox opens and runs nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    // A libfx host's tool may be named toolbox and take the same arguments;
+    // its calls are that tool's, not a skill or an MCP tool of fx's.
+    const calls = [_]Call{
+        .{ .number = 1, .name = "toolbox", .arguments = "{\"open\":\"my-host-item\"}" },
+        .{ .number = 2, .name = "toolbox", .arguments = "{\"run\":\"mcp_host_echo\",\"arguments\":{}}" },
+    };
+    try std.testing.expectEqual(@as(usize, 0), (try addUsed(arena, &.{}, &calls, null)).len);
+    try std.testing.expectEqual(@as(usize, 2), (try addUsed(arena, &.{}, &calls, "toolbox")).len);
+}
 
 test "a saved entry with an empty ID is skipped when new IDs are numbered" {
     var text: std.ArrayList(u8) = .empty;
@@ -1029,7 +1111,7 @@ test "skills and MCP tools are listed from their calls, counted in the order fir
         .{ .number = 13, .name = "skill", .arguments = "{\"location\":\"skill:ab:4/zig\",\"resource\":\"references/io.md\"}" },
         .{ .number = 14, .name = "skill", .arguments = "not json" },
     };
-    const used = try addUsed(arena, &earlier, &calls);
+    const used = try addUsed(arena, &earlier, &calls, "toolbox");
     try testing.expectEqual(@as(usize, 4), used.len);
     try testing.expectEqual(@as(usize, 2), used[0].calls);
     try testing.expectEqual(@as(usize, 9), used[0].last_tool);

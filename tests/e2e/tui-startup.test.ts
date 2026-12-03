@@ -1,6 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
+  chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -9,8 +11,13 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { FX_BIN, HAS_API_KEY } from "../evals/eval-helpers";
+import { dirname, join } from "node:path";
+import {
+  cleanupIsolatedTestHome,
+  createIsolatedTestHome,
+  FX_BIN,
+  HAS_API_KEY,
+} from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -18,11 +25,30 @@ import {
   startDynamicFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
+import { ignoresFileModes } from "./file-modes";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
 const SKIP_TMUX = !tmuxAvailable();
 const TIMEOUT = 30_000;
+const MODERN_FIXTURE = join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs");
+
+/// Whether `chflags` can make a file immutable here, as macOS can and Linux
+/// cannot without root.
+function canMakeImmutable(): boolean {
+  const probe = mkdtempSync(join(tmpdir(), "fx-e2e-immutable-probe-"));
+  try {
+    const file = join(probe, "probe");
+    writeFileSync(file, "");
+    if (spawnSync("chflags", ["uchg", file]).status !== 0) return false;
+    spawnSync("chflags", ["nouchg", file]);
+    return true;
+  } finally {
+    spawnSync("chflags", ["-R", "nouchg", probe]);
+    rmSync(probe, { recursive: true, force: true });
+  }
+}
 
 let session: TmuxSession | null = null;
 
@@ -47,7 +73,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 37", 5_000);
+      const pane = await session.waitForText("Commands 44", 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -91,7 +117,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
             VERCEL_OIDC_TOKEN: undefined,
             FX_AUTO_UPGRADE: "0",
             FX_DISABLE_KEYCHAIN: "1",
-            FX_SKIP_ONBOARDING: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
           },
           stderrPath,
           width: 100,
@@ -136,8 +162,10 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
         await session.waitForComposer(10_000);
         await session.sendText("/help");
+        // Typing "/help" opens the command menu, whose one row puts the
+        // description at another column, so wait for the catalog Enter opens.
         const wide = await session.waitForPane(
-          (pane) => pane.includes("/help") && pane.includes("show available slash commands"),
+          (pane) => pane.includes("tab category") && pane.includes("show available slash commands"),
           5_000,
         );
         const wideHelp = wide.split("\n").find(
@@ -186,7 +214,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       writeFileSync(headPath, "ref: refs/heads/initial-branch\n");
       writeFileSync(
         join(home, ".fx", "settings.json"),
-        `${JSON.stringify({ statusLine: { workspace: true }, fast_mode: false })}\n`,
+        `${JSON.stringify({ status_line: { workspace: true }, fast_mode: false })}\n`,
       );
       writeFileSync(stderrPath, "");
 
@@ -199,7 +227,10 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
             VERCEL_OIDC_TOKEN: undefined,
             FX_AUTO_UPGRADE: "0",
             FX_DISABLE_KEYCHAIN: "1",
-            FX_SKIP_ONBOARDING: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            // The narrow widths below leave room for this model's label, so
+            // the test does not follow the built-in default's name.
+            FX_MODEL: "spacexai/grok-4.7",
           },
           stderrPath,
           width: 100,
@@ -273,13 +304,13 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(initial.split(banner)).toHaveLength(2);
 
         for (const command of ["/clear", "/reset", "/new"]) {
-          await session.sendText("/status");
-          await session.waitForText("model=", 5_000);
+          await session.sendText("/allowlist");
+          await session.waitForText("* allowlist: effective", 5_000);
           await session.sendText(command);
           const pane = await session.waitForPane(
             (value) =>
               value.includes(banner) &&
-              !value.includes("model=") &&
+              !value.includes("* allowlist:") &&
               hasEmptyComposer(value),
             5_000,
           );
@@ -333,24 +364,24 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         });
         await session.waitForComposer(10_000);
         for (let i = 0; i < 8; i++) {
-          await session.sendText("/status");
+          await session.sendText("/allowlist");
           await session.waitForComposer(5_000);
         }
         const before = await session.captureFullScrollback();
-        const lastStatus = before.slice(before.lastIndexOf("* status:"));
-        expect(lastStatus).toContain("agent_step_limit=0");
+        const lastNotice = before.slice(before.lastIndexOf("* allowlist:"));
+        expect(lastNotice).toContain("* allowlist: effective persistent allow rules: (none)");
 
         await session.sendText("/new");
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("model=") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
           5_000,
         );
         const after = await session.captureFullScrollback();
-        const priorStatus = after.slice(after.lastIndexOf("* status:"), after.lastIndexOf(banner)).trimEnd();
-        expect(priorStatus).toBe(lastStatus.split("\n┃")[0]?.trimEnd());
-        expect(priorStatus).not.toContain("Commands 1");
-        expect(priorStatus).not.toContain("run /login ·");
-        expect(await session.capturePane()).not.toContain("model=");
+        const priorNotice = after.slice(after.lastIndexOf("* allowlist:"), after.lastIndexOf(banner)).trimEnd();
+        expect(priorNotice).toBe(lastNotice.split("\n┃")[0]?.trimEnd());
+        expect(priorNotice).not.toContain("Commands 1");
+        expect(priorNotice).not.toContain("run /login ·");
+        expect(await session.capturePane()).not.toContain("* allowlist:");
         const replay = JSON.parse(execFileSync(FX_BIN, ["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -387,7 +418,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
             VERCEL_OIDC_TOKEN: undefined,
             FX_GATEWAY_BASE_URL: gateway.baseUrl,
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
             FX_MODEL: FAKE_GATEWAY_MODEL,
           },
           stderrPath,
@@ -396,7 +427,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         });
         await session.waitForComposer(10_000);
         await session.sendText("first fixture prompt");
-        await session.waitForText("FIXTURE_REPLY_OK", 10_000);
+        await session.waitForReplyAndTurnEnd("FIXTURE_REPLY_OK", 10_000);
         await session.sendText("/new");
         await session.waitForPane((pane) => pane.includes(banner) && hasEmptyComposer(pane), 10_000);
         const history = await session.captureFullScrollback();
@@ -408,6 +439,128 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
         expect(gateway.requests).toHaveLength(2);
         expect(gateway.requests[1].body).toContain("second fixture prompt");
         expect(gateway.requests[1].body).not.toContain("first fixture prompt");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a quoted prompt after fx is sent as the first message",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-launch-prompt-")));
+      const home = join(root, "home");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(stderrPath, "");
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("LAUNCH_PROMPT_REPLY"));
+
+      try {
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} "fix the launch prompt fixture"`,
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            AI_GATEWAY_API_KEY: "launch-prompt-fixture-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          stderrPath,
+          width: 100,
+          height: 24,
+        });
+        await session.waitForText("LAUNCH_PROMPT_REPLY", 10_000);
+        await session.waitForPane((pane) => hasEmptyComposer(pane), 10_000);
+        expect(gateway.requests).toHaveLength(1);
+        expect(gateway.requests[0].body).toContain("fix the launch prompt fixture");
+        const history = await session.captureFullScrollback();
+        expect(history.indexOf("fix the launch prompt fixture")).toBeGreaterThanOrEqual(0);
+        expect(history.indexOf("fix the launch prompt fixture")).toBeLessThan(
+          history.indexOf("LAUNCH_PROMPT_REPLY"),
+        );
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx -c with a quoted prompt sends it in the remembered session",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-continue-prompt-")));
+      const home = join(root, "home");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      const gateway = startDynamicFakeGateway((body) =>
+        fakeGatewayFinalText(
+          body.includes("second launch fixture prompt") ? "SECOND_LAUNCH_REPLY" : "FIRST_LAUNCH_REPLY",
+        ),
+      );
+      const env = {
+        HOME: home,
+        FX_AUTO_UPGRADE: "0",
+        AI_GATEWAY_API_KEY: "continue-prompt-fixture-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+      };
+
+      try {
+        writeFileSync(stderrPath, "");
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} "first launch fixture prompt"`,
+          cwd: root,
+          env,
+          stderrPath,
+          width: 100,
+          height: 24,
+        });
+        await session.waitForText("FIRST_LAUNCH_REPLY", 10_000);
+        await session.waitForPane((pane) => hasEmptyComposer(pane), 10_000);
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd()).toBe(true);
+        await session.kill();
+        session = null;
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} -c "second launch fixture prompt"`,
+          cwd: root,
+          env,
+          stderrPath,
+          width: 100,
+          height: 24,
+        });
+        await session.waitForText("SECOND_LAUNCH_REPLY", 10_000);
+        await session.waitForPane((pane) => hasEmptyComposer(pane), 10_000);
+        expect(gateway.requests).toHaveLength(2);
+        // The second request carries the resumed history before the new prompt.
+        const second = gateway.requests[1].body;
+        expect(second).toContain("first launch fixture prompt");
+        expect(second).toContain("second launch fixture prompt");
+        expect(second.indexOf("first launch fixture prompt")).toBeLessThan(
+          second.indexOf("second launch fixture prompt"),
+        );
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
         if (session) {
@@ -448,34 +601,41 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
           height: 18,
         });
         await session.waitForComposer(10_000);
-        await session.sendText("/status");
-        await session.waitForPane((pane) => pane.includes("agent_step_limit=0"), 5_000);
+        // Three local notices, one after another.
+        for (const view of ["effective", "workspace", "global"]) {
+          await session.sendText(`/allowlist view ${view}`);
+          await session.waitForPane((pane) => pane.includes(`* allowlist: ${view} persistent allow rules`), 5_000);
+        }
         const before = await session.captureFullScrollback();
-        const expectedStatus = before.slice(before.lastIndexOf("* status:")).split("\n┃")[0]?.trimEnd();
-        expect(expectedStatus).toContain("agent_step_limit=0");
+        const expectedNotice = before.slice(before.lastIndexOf("* allowlist: effective")).split("\n┃")[0]?.trimEnd();
+        expect(expectedNotice).toContain("* allowlist: global persistent allow rules: (none)");
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 18, 0);
         await Bun.sleep(40);
         session.sendKeysImmediate(["Enter"]);
 
         await session.waitForPane(
-          (pane) => pane.includes(banner) && !pane.includes("model=") && hasEmptyComposer(pane),
+          (pane) => pane.includes(banner) && !pane.includes("* allowlist:") && hasEmptyComposer(pane),
           10_000,
         );
         const history = await session.captureFullScrollback();
-        const oldStatus = history.slice(history.lastIndexOf("* status:"), history.lastIndexOf(banner));
+        const oldNotice = history.slice(history.lastIndexOf("* allowlist: effective"), history.lastIndexOf(banner));
         let lastIndex = -1;
-        for (const field of ["* status:", "permission_mode=auto", "workspace=", "history_turns=0", "session_permission_grants=0", "agent_step_limit=0"]) {
-          const index = oldStatus.indexOf(field);
+        for (const field of [
+          "* allowlist: effective persistent allow rules: (none)",
+          "* allowlist: workspace persistent allow rules: (none)",
+          "* allowlist: global persistent allow rules: (none)",
+        ]) {
+          const index = oldNotice.indexOf(field);
           expect(index).toBeGreaterThan(lastIndex);
           lastIndex = index;
         }
-        expect(oldStatus.replace(/\s+/g, "")).toBe(expectedStatus?.replace(/\s+/g, ""));
-        expect(oldStatus).not.toContain("Commands 1");
-        expect(oldStatus).not.toContain("run /login ·");
+        expect(oldNotice.replace(/\s+/g, "")).toBe(expectedNotice?.replace(/\s+/g, ""));
+        expect(oldNotice).not.toContain("Commands 1");
+        expect(oldNotice).not.toContain("run /login ·");
         expect(session.isAlive()).toBe(true);
-        await session.sendText("/status");
-        await session.waitForPane((pane) => pane.includes("agent_step_limit=0") && hasEmptyComposer(pane), 5_000);
+        await session.sendText("/allowlist");
+        await session.waitForPane((pane) => pane.includes("* allowlist: effective persistent allow rules") && hasEmptyComposer(pane), 5_000);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
         const replay = JSON.parse(execFileSync(FX_BIN, ["replay", tapePath, "--json"], { encoding: "utf8" }));
         expect(replay.frame_count).toBeGreaterThan(0);
@@ -509,8 +669,8 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
           height: 18,
         });
         await session.waitForComposer(10_000);
-        await session.sendText("/status");
-        await session.waitForText("agent_step_limit=0", 5_000);
+        await session.sendText("/allowlist");
+        await session.waitForText("* allowlist: effective persistent allow rules", 5_000);
         session.sendLiteralImmediate("/new");
         await session.resizeWindow(78, 3, 0);
         session.sendKeysImmediate(["Enter"]);
@@ -541,19 +701,19 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
 
 describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
   test(
-    "unresponsive MCP discovery does not block startup or shutdown",
+    "an unresponsive MCP server blocks neither startup nor quitting",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-startup-")));
       const home = join(root, "home");
       mkdirSync(join(home, ".fx"), { recursive: true });
 
-      let discoveryRequests = 0;
+      let requests = 0;
       const server = Bun.serve({
         hostname: "127.0.0.1",
         port: 0,
         async fetch(request) {
-          const body = await request.text();
-          if (body.includes('"method":"initialize"')) discoveryRequests += 1;
+          await request.text();
+          requests += 1;
           return await new Promise<Response>(() => {});
         },
       });
@@ -580,27 +740,13 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
         });
         const pane = await session.waitForComposer(5_000);
         expect(hasEmptyComposer(pane)).toBe(true);
-        const startupDeadline = Date.now() + 5_000;
-        while (discoveryRequests < 1 && Date.now() < startupDeadline) {
+        // After the first frame the shell starts every server in the
+        // background; this one never answers. Quitting waits for no server.
+        const connectDeadline = Date.now() + 5_000;
+        while (requests < 1 && Date.now() < connectDeadline) {
           await Bun.sleep(25);
         }
-        expect(discoveryRequests).toBe(1);
-
-        await session.sendText("/mcp");
-        const summary = await session.waitForText("MCP 1", 5_000);
-        expect(summary).toContain("pending");
-        expect(summary).toContain("Connecting");
-        await session.sendKeys("Escape");
-        await session.waitForPane((pane) => !pane.includes("[Servers]"), 5_000);
-        const beforeListMenu = await session.captureFullScrollback();
-        await session.sendText("/mcp list");
-        const listMenu = await session.waitForText("[Servers]", 5_000);
-        expect(listMenu).toContain("pending");
-        expect(listMenu).toContain("Connecting");
-        await session.sendKeys("Escape");
-        await session.waitForPane((pane) => !pane.includes("[Servers]"), 5_000);
-        expect(await session.captureFullScrollback()).toBe(beforeListMenu);
-
+        expect(requests).toBeGreaterThanOrEqual(1);
         await session.sendText("/quit");
         expect(await session.waitForSessionEnd(5_000)).toBe(true);
       } finally {
@@ -614,11 +760,359 @@ describe.skipIf(SKIP_TMUX)("tui: MCP startup", () => {
     },
     TIMEOUT,
   );
+
+  test(
+    "a busy MCP sign-in store doesn't hold up the first frame",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-store-busy-")));
+      const home = join(root, "home");
+      const store = join(home, ".fx", "mcp-credentials");
+      mkdirSync(store, { recursive: true, mode: 0o700 });
+      const lock = join(store, "credentials-v3.lock");
+      writeFileSync(lock, "", { mode: 0o600 });
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({ mcp: { remote: { type: "http", url: "http://127.0.0.1:9/mcp", enabled: true } } }),
+      );
+      const tracePath = join(root, "trace.log");
+      // Another fx holds the store's lock, so reading the saved logins waits
+      // for it, then gives up after 2 s.
+      const holder = Bun.spawn(
+        ["perl", "-e", 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "held\n"; sleep $ARGV[1];', lock, "20"],
+        { stdout: "pipe" },
+      );
+      try {
+        const { value } = await holder.stdout.getReader().read();
+        expect(new TextDecoder().decode(value)).toBe("held\n");
+        session = await TmuxSession.create({
+          cwd: root,
+          env: { HOME: home, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_TRACE_LOG: tracePath },
+        });
+        await session.waitForComposer(10_000);
+        let trace = "";
+        const deadline = Date.now() + 10_000;
+        while (Date.now() < deadline) {
+          trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+          if (trace.includes("MCP credentials not loaded")) break;
+          await Bun.sleep(50);
+        }
+        const gaveUp = trace.indexOf("MCP credentials not loaded err=LockBusy");
+        const firstFrame = trace.indexOf("attempt_end outcome=committed");
+        expect(gaveUp).toBeGreaterThan(-1);
+        expect(firstFrame).toBeGreaterThan(-1);
+        // The first frame is drawn while the saved logins are still being read.
+        expect(firstFrame).toBeLessThan(gaveUp);
+      } finally {
+        holder.kill();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  // Before, the menu waited for the saved logins on the UI thread, so /mcp
+  // right after launch froze the shell until they were read.
+  test(
+    "with the MCP sign-in store busy, /mcp opens before the saved logins are read",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-mcp-menu-busy-")));
+      const home = join(root, "home");
+      const store = join(home, ".fx", "mcp-credentials");
+      mkdirSync(store, { recursive: true, mode: 0o700 });
+      const lock = join(store, "credentials-v3.lock");
+      writeFileSync(lock, "", { mode: 0o600 });
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        JSON.stringify({ mcp: { remote: { type: "http", url: "http://127.0.0.1:9/mcp", enabled: true } } }),
+      );
+      const tracePath = join(root, "trace.log");
+      const loaded = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "").includes("MCP credentials not loaded");
+      // Another fx holds the store's lock: reading the saved logins waits 2 s for it.
+      const holder = Bun.spawn(
+        ["perl", "-e", 'use Fcntl qw(:flock); open(my $f, ">>", $ARGV[0]) or die; flock($f, LOCK_EX) or die; $| = 1; print "held\n"; sleep $ARGV[1];', lock, "20"],
+        { stdout: "pipe" },
+      );
+      try {
+        const { value } = await holder.stdout.getReader().read();
+        expect(new TextDecoder().decode(value)).toBe("held\n");
+        session = await TmuxSession.create({
+          cwd: root,
+          env: { HOME: home, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_TRACE_LOG: tracePath },
+        });
+        await session.waitForComposer(10_000);
+        expect(loaded()).toBe(false);
+        await session.sendText("/mcp");
+        await session.waitForText("MCP servers  1", 5_000);
+        // Still being read when the menu shows.
+        expect(loaded()).toBe(false);
+        // Once they're read, the menu goes on working.
+        const deadline = Date.now() + 10_000;
+        while (!loaded() && Date.now() < deadline) await Bun.sleep(50);
+        expect(loaded()).toBe(true);
+        await session.sendKeys("Enter");
+        await session.waitForText("› Remove        /mcp remove remote", 5_000);
+      } finally {
+        holder.kill();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe.skipIf(SKIP_TMUX)("tui: standard terminal variables", () => {
+  const colorSgr = /\x1b\[(?:[0-9;]*;)?(?:3[0-9]|4[0-9]|9[0-7]|10[0-7])(?:;[0-9;]*)?m/;
+
+  test(
+    "NO_COLOR keeps the session and removes its colors",
+    async () => {
+      // The same screen with and without NO_COLOR, so the check can't pass vacuously.
+      const screens: string[] = [];
+      for (const noColor of [undefined, "1"]) {
+        const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-no-color-")));
+        session = await TmuxSession.create({
+          env: {
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            NO_COLOR: noColor,
+          },
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("/help");
+        // A row on the menu's first page, which the visible rows always show.
+        await session.waitForPane((pane) => pane.includes("/status"), TIMEOUT);
+        screens.push(await session.captureFullScrollbackEscapes());
+        await session.kill();
+        session = null;
+      }
+      expect(screens[0]).toMatch(colorSgr);
+      expect(screens[1]).not.toMatch(colorSgr);
+      expect(screens[1]).toContain("/status");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "TERM=dumb refuses the interactive session and points to fx ask",
+    async () => {
+      // The session needs cursor movement, which a dumb terminal lacks.
+      const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-dumb-term-")));
+      session = await TmuxSession.create({
+        env: { HOME: home, FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", TERM: "dumb" },
+        remainOnExit: true,
+      });
+      // The pane's wrapper records fx's exit status as fx exits; tmux can mark
+      // the pane dead many seconds later.
+      await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
+      expect(session.recordedExitStatus()).toBe(1);
+      expect(await session.captureFullScrollback()).toContain(
+        "fx: TERM=dumb can't show the interactive session; use fx ask, or run fx in a terminal that supports cursor movement",
+      );
+    },
+    TIMEOUT,
+  );
+});
+
+describe.skipIf(SKIP_TMUX)("tui: startup errors", () => {
+  test(
+    "an error that stops startup is shown in plain words, with its name only in the trace",
+    async () => {
+      // A file where the session store's folder belongs stops the resume with
+      // an error fx has no message of its own for.
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-startup-error-")));
+      const home = join(root, "home");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      mkdirSync(join(home, ".fx", "sessions"), { recursive: true });
+      writeFileSync(join(home, ".fx", "sessions", "v2"), "not a folder\n");
+      writeFileSync(stderrPath, "");
+      const quotedFx = shellQuote(FX_BIN);
+
+      try {
+        session = await TmuxSession.create({
+          cmd: `${quotedFx} --resume 0190a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b`,
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "core",
+          },
+          stderrPath,
+          remainOnExit: true,
+        });
+        // The pane's wrapper records fx's exit status as fx exits; tmux can
+        // mark the pane dead many seconds later.
+        await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
+        expect(session.recordedExitStatus()).toBe(1);
+        expect(readFileSync(stderrPath, "utf8")).toBe("fx: session path unsafe\n");
+        expect(readFileSync(tracePath, "utf8")).toContain("interactive error err=SessionPathUnsafe");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a debug recording that cannot start says why",
+    async () => {
+      // A file-size limit of zero fails the tape's first write as a full disk
+      // does. The limit also covers a stderr file, so the message is read from
+      // the pane. It also stops an instrumented build's profile writer, so the
+      // script points LLVM_PROFILE_FILE into this test's folder: the empty
+      // profile then stays out of the PGSO training profiles. Unsetting it is
+      // not enough, because the Linux instrumented build falls back to a
+      // profile path inside the training folder.
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-recording-fault-")));
+      const home = join(root, "home");
+      const limited = join(root, "limited.sh");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(
+        limited,
+        `#!/bin/sh\ntrap '' XFSZ\nLLVM_PROFILE_FILE=${shellQuote(join(root, "limited-%p.profraw"))}\nexport LLVM_PROFILE_FILE\nulimit -f 0\nexec ${shellQuote(FX_BIN)}\n`,
+        { mode: 0o700 },
+      );
+
+      try {
+        session = await TmuxSession.create({
+          cmd: limited,
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_DEBUG_RECORD: "1",
+          },
+          remainOnExit: true,
+        });
+        // The pane's wrapper records fx's exit status as fx exits; tmux can
+        // mark the pane dead many seconds later.
+        await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
+        expect(session.recordedExitStatus()).toBe(1);
+        const shown = await session.captureFullScrollback();
+        expect(shown).toContain("fx: unable to start terminal recording: a file-size limit was reached.");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(ignoresFileModes())(
+    "a debug recording in a folder fx cannot write says permission denied",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-recording-denied-")));
+      const home = join(root, "home");
+      const locked = join(root, "locked");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(locked);
+      chmodSync(locked, 0o500);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await TmuxSession.create({
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_DEBUG_RECORD: "1",
+            FX_RECORD: join(locked, "tape.fxtape"),
+          },
+          stderrPath,
+          remainOnExit: true,
+        });
+        // The pane's wrapper records fx's exit status as fx exits; tmux can
+        // mark the pane dead many seconds later.
+        await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
+        expect(session.recordedExitStatus()).toBe(1);
+        expect(readFileSync(stderrPath, "utf8")).toBe("fx: unable to start terminal recording: permission denied.\n");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        chmodSync(locked, 0o700);
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!canMakeImmutable())(
+    "a debug recording into an immutable file says permission denied",
+    async () => {
+      // An immutable file fails the open with EPERM, which Zig reports apart
+      // from the EACCES a read-only folder gives.
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-recording-immutable-")));
+      const home = join(root, "home");
+      const tape = join(root, "tape.fxtape");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(home, { recursive: true });
+      writeFileSync(tape, "");
+      writeFileSync(stderrPath, "");
+      execFileSync("chflags", ["uchg", tape]);
+
+      try {
+        session = await TmuxSession.create({
+          cwd: root,
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_DEBUG_RECORD: "1",
+            FX_RECORD: tape,
+          },
+          stderrPath,
+          remainOnExit: true,
+        });
+        // The pane's wrapper records fx's exit status as fx exits; tmux can
+        // mark the pane dead many seconds later.
+        await session.waitForPane(() => session!.recordedExitStatus() !== null, TIMEOUT);
+        expect(session.recordedExitStatus()).toBe(1);
+        expect(readFileSync(stderrPath, "utf8")).toBe("fx: unable to start terminal recording: permission denied.\n");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        spawnSync("chflags", ["-R", "nouchg", root]);
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
 });
 
 describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
   test(
-    "/setup opens the inline provider picker columns",
+    "/provider opens the inline provider picker columns",
     async () => {
       const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-direct-setup-")));
       session = await TmuxSession.create({
@@ -628,12 +1122,12 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
           HOME: home,
           FX_AUTO_UPGRADE: "0",
           FX_DISABLE_KEYCHAIN: "1",
-          FX_SKIP_ONBOARDING: "0",
+          FX_TEST_SKIP_ONBOARDING: "0",
         },
       });
 
       await session.waitForComposer(TIMEOUT);
-      await session.sendText("/setup");
+      await session.sendText("/provider");
       const picker = await session.waitForPane(
         (pane) =>
           pane.includes("/provider") &&
@@ -644,7 +1138,8 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       );
       expect(picker).not.toContain("Connections");
       expect(picker).not.toContain("Credential source");
-
+      const providerRows = [...picker.matchAll(/^\s*[›>]?\s*(vercel|google|codex|grok)\b/gm)].map((match) => match[1]);
+      expect(providerRows).toEqual(["vercel", "google", "codex", "grok"]);
       await session.sendKeys("Enter");
       await session.waitForPane(
         (pane) => pane.includes("oauth") && pane.includes("api-key"),
@@ -675,7 +1170,7 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
         FX_AUTO_UPGRADE: "0",
         FX_DISABLE_KEYCHAIN: "1",
         FX_NO_OPEN_BROWSER: "1",
-        FX_SKIP_ONBOARDING: "0",
+        FX_TEST_SKIP_ONBOARDING: "0",
       };
 
       session = await TmuxSession.create({ env });
@@ -684,6 +1179,19 @@ describe.skipIf(SKIP_TMUX)("tui: credential onboarding", () => {
       expect(initial).toContain("Sign in with Vercel");
       expect(initial).toContain("Add an API key");
       expect(initial).toContain("esc to set up later");
+      const choiceRows = initial
+        .split("\n")
+        .map((line) => line.replace(/^\s*›?\s*/, "").trimEnd())
+        .filter((line) => /^(Sign in with|Gemini API key|Add an API key)/.test(line))
+        .map((line) => line.replace(/\s{2,}.*$/, ""));
+      expect(choiceRows).toEqual([
+        "Sign in with Vercel",
+        "Sign in with Google (AI Ultra)",
+        "Gemini API key",
+        "Sign in with Codex",
+        "Sign in with Grok",
+        "Add an API key",
+      ]);
       expect(initial).not.toContain("Change team");
       expect(initial).not.toContain("Switch credential");
       expect(initial).not.toContain("Skip for now");
@@ -733,7 +1241,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
         VERCEL_OIDC_TOKEN: undefined,
         FX_AUTO_UPGRADE: "0",
         FX_DISABLE_KEYCHAIN: "1",
-        FX_SKIP_ONBOARDING: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
         FX_THEME: options.fxTheme,
         COLORFGBG: options.colorFgBg,
         COLORTERM: undefined,
@@ -773,7 +1281,7 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
             VERCEL_OIDC_TOKEN: undefined,
             FX_AUTO_UPGRADE: "0",
             FX_DISABLE_KEYCHAIN: "1",
-            FX_SKIP_ONBOARDING: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
             FX_THEME: "e2e-accent",
             COLORFGBG: "15;0",
             COLORTERM: undefined,
@@ -974,6 +1482,590 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           session = null;
         }
         rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe.skipIf(SKIP_TMUX)("tui: theme notifications", () => {
+  const notificationsOff = "\x1b[?2031l";
+  const notificationsOn = "\x1b[?2031h";
+
+  function notificationsOnAfterLastOff(bytes: string): boolean {
+    const off = bytes.lastIndexOf(notificationsOff);
+    return off >= 0 && bytes.indexOf(notificationsOn, off) > off;
+  }
+
+  test(
+    "turns theme notifications on again after a job-control resume",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-theme-resume-")));
+      const home = join(root, "home");
+      const stderrPath = join(root, "stderr.log");
+      const capturePath = join(root, "pane-output.bin");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(stderrPath, "");
+      writeFileSync(capturePath, "");
+      try {
+        session = await TmuxSession.create({
+          cmd: "/bin/sh -i",
+          cwd: root,
+          isolated: true,
+          remainOnExit: true,
+          width: 100,
+          height: 30,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_THEME: undefined,
+            FX_SOUND: "0",
+            PS1: "THEME_SHELL> ",
+          },
+        });
+        await session.waitForText("THEME_SHELL>", TIMEOUT);
+        session.startPaneOutputCapture(capturePath);
+        await session.sendText(`${shellQuote(FX_BIN)} 2>${shellQuote(stderrPath)}`);
+        await session.waitForComposer(10_000);
+
+        // The suspend restore turns theme notifications off, so the terminal
+        // stops reporting light and dark switches until fx turns them on again.
+        await session.sendKeys("C-z");
+        await session.waitForPane((pane) => /stopped|suspended/i.test(pane), TIMEOUT);
+        expect(readFileSync(capturePath, "latin1")).toContain(notificationsOff);
+
+        await session.sendText("fg");
+        await session.waitForComposer(10_000);
+        await session.waitForPane(
+          () => notificationsOnAfterLastOff(readFileSync(capturePath, "latin1")),
+          10_000,
+        );
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the composer", () => {
+  let gatewayToStop: { stop: () => void } | null = null;
+
+  afterEach(() => {
+    gatewayToStop?.stop();
+    gatewayToStop = null;
+  });
+
+  test(
+    "a new repository sends the launch prompt and starts profile MCP servers at once, and holds an unapproved project server",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-new-folder-prompt-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const profilePidPath = join(repo, "profile-mcp.pid");
+      const profileWireLogPath = join(repo, "profile-mcp-wire.jsonl");
+      const projectPidPath = join(repo, "project-mcp.pid");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(join(repo, ".fx", "skills", "hello"), { recursive: true });
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      writeFileSync(join(repo, "AGENTS.md"), "# Project instructions\n");
+      writeFileSync(
+        join(repo, ".fx", "skills", "hello", "SKILL.md"),
+        "---\nname: hello\ndescription: Says hello\n---\nSay hello.\n",
+      );
+      writeFileSync(
+        join(home, ".fx", "mcp.json"),
+        `${JSON.stringify({
+          mcp: {
+            profile: {
+              type: "local",
+              command: [process.execPath, MODERN_FIXTURE],
+              enabled: true,
+              environment: {
+                FX_MCP_WIRE_LOG: profileWireLogPath,
+                FX_MCP_PID_PATH: profilePidPath,
+                FX_MCP_MODE: "normal",
+              },
+            },
+          },
+        })}\n`,
+      );
+      writeFileSync(
+        join(repo, ".mcp.json"),
+        `${JSON.stringify({
+          mcpServers: {
+            project: {
+              command: process.execPath,
+              args: [MODERN_FIXTURE],
+              env: { FX_MCP_PID_PATH: projectPidPath, FX_MCP_MODE: "normal" },
+            },
+          },
+        })}\n`,
+      );
+      writeFileSync(stderrPath, "");
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("NEW_FOLDER_OK"));
+      gatewayToStop = gateway;
+      const quotedFx = shellQuote(FX_BIN);
+
+      try {
+        session = await TmuxSession.create({
+          cmd: `${quotedFx} "say hi"`,
+          cwd: repo,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "new-folder-fixture-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          stderrPath,
+          width: 100,
+          height: 30,
+        });
+
+        await session.waitForText("NEW_FOLDER_OK", 15_000);
+        expect(gateway.requestCount()).toBe(1);
+        expect(gateway.requests[0]!.body).toContain("say hi");
+        const grid = await session.capturePaneGrid();
+        expect(grid.join("\n")).not.toContain("Folder access");
+
+        await session.waitForPane(
+          () =>
+            existsSync(profilePidPath) &&
+            existsSync(profileWireLogPath) &&
+            readFileSync(profileWireLogPath, "utf8").includes("\"tools/list\""),
+          10_000,
+        );
+        expect(existsSync(projectPidPath)).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "the home folder opens straight to the composer",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-new-folder-home-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const stderrPath = join(root, "stderr.log");
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await TmuxSession.create({
+          cwd: home,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: undefined,
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+          },
+          stderrPath,
+          width: 100,
+          height: 30,
+        });
+
+        await session.waitForComposer(15_000);
+        const grid = await session.capturePaneGrid();
+        expect(grid.join("\n")).not.toContain("Folder access");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  const TRUST_LINE =
+    "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
+
+  function writeTrustRepo(repo: string, pidPath: string, wireLogPath: string): void {
+    mkdirSync(repo);
+    execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+    writeTrustMcpJson(repo, pidPath, wireLogPath);
+  }
+
+  function writeTrustMcpJson(repo: string, pidPath: string, wireLogPath: string): void {
+    writeFileSync(
+      join(repo, ".mcp.json"),
+      `${JSON.stringify({
+        mcpServers: {
+          project: {
+            command: process.execPath,
+            args: [MODERN_FIXTURE],
+            env: {
+              FX_MCP_PID_PATH: pidPath,
+              FX_MCP_WIRE_LOG: wireLogPath,
+              FX_MCP_MODE: "normal",
+            },
+          },
+        },
+      })}\n`,
+    );
+  }
+
+  function startTrustSession(repo: string, home: string, stderrPath: string): Promise<TmuxSession> {
+    return TmuxSession.create({
+      cwd: repo,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: undefined,
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+      },
+      stderrPath,
+      width: 120,
+      height: 30,
+    });
+  }
+
+  function projectServerStarted(pidPath: string, wireLogPath: string): boolean {
+    return existsSync(pidPath) &&
+      existsSync(wireLogPath) &&
+      readFileSync(wireLogPath, "utf8").includes("\"tools/list\"");
+  }
+
+  function trustSaved(settingsPath: string, repoKey: string): boolean {
+    if (!existsSync(settingsPath)) return false;
+    const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+    return settings.workspaces?.[repoKey]?.enableAllProjectMcpServers === true;
+  }
+
+  test(
+    "a repo's .mcp.json waits for /trust, which starts it and is remembered",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-remember-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const restartStderrPath = join(root, "restart-stderr.log");
+      const pidPath = join(repo, "project-mcp.pid");
+      const wireLogPath = join(repo, "project-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeTrustRepo(repo, pidPath, wireLogPath);
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+      writeFileSync(restartStderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        const pane = await session.waitForText(TRUST_LINE, 15_000);
+        expect(hasEmptyComposer(pane)).toBe(true);
+        const grid = await session.capturePaneGrid();
+        expect(grid.filter((line) => line.includes(TRUST_LINE))).toHaveLength(1);
+        expect(existsSync(pidPath)).toBe(false);
+
+        await session.sendText("/trust");
+        await session.waitForPane(
+          () => trustSaved(settingsPath, repoKey) && projectServerStarted(pidPath, wireLogPath),
+          15_000,
+        );
+        const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+        expect(settings.workspaces[repoKey].enableAllProjectMcpServers).toBe(true);
+        await session.kill();
+        session = null;
+        rmSync(pidPath, { force: true });
+        rmSync(wireLogPath, { force: true });
+
+        session = await startTrustSession(repo, home, restartStderrPath);
+        await session.waitForComposer(15_000);
+        await session.waitForPane(() => projectServerStarted(pidPath, wireLogPath), 15_000);
+        const restartGrid = await session.capturePaneGrid();
+        expect(restartGrid.join("\n")).not.toContain("This repo contains .mcp.json");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        expect(readFileSync(restartStderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust in a folder without .mcp.json servers saves nothing",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-no-servers-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(repo);
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        const grid = await session.capturePaneGrid();
+        expect(grid.join("\n")).not.toContain("This repo contains .mcp.json");
+
+        await session.sendText("/trust");
+        await session.waitForText("This folder's .mcp.json has no servers to trust.", 15_000);
+        expect(trustSaved(settingsPath, repoKey)).toBe(false);
+        if (existsSync(settingsPath)) {
+          const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+          expect(settings.workspaces?.[repoKey]?.enableAllProjectMcpServers).toBeUndefined();
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust reads a .mcp.json added after fx started",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-added-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const pidPath = join(repo, "project-mcp.pid");
+      const wireLogPath = join(repo, "project-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(repo);
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain(TRUST_LINE);
+
+        writeTrustMcpJson(repo, pidPath, wireLogPath);
+        await session.sendText("/trust");
+        await session.waitForPane(
+          () => trustSaved(settingsPath, repoKey) && projectServerStarted(pidPath, wireLogPath),
+          15_000,
+        );
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain("has no servers to trust");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust refuses when .mcp.json was deleted after fx started",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-deleted-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const pidPath = join(repo, "project-mcp.pid");
+      const wireLogPath = join(repo, "project-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeTrustRepo(repo, pidPath, wireLogPath);
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        await session.waitForText(TRUST_LINE, 15_000);
+
+        rmSync(join(repo, ".mcp.json"));
+        await session.sendText("/trust");
+        await session.waitForText("This folder's .mcp.json has no servers to trust.", 15_000);
+        expect(trustSaved(settingsPath, repoKey)).toBe(false);
+        expect(existsSync(pidPath)).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/mcp reject keeps a server off after /trust",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-reject-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      const keepPidPath = join(repo, "keep-mcp.pid");
+      const keepWireLogPath = join(repo, "keep-mcp-wire.jsonl");
+      const nopePidPath = join(repo, "nope-mcp.pid");
+      const nopeWireLogPath = join(repo, "nope-mcp-wire.jsonl");
+      const settingsPath = join(home, ".fx", "settings.json");
+      const projectServer = (pidPath: string, wireLogPath: string) => ({
+        command: process.execPath,
+        args: [MODERN_FIXTURE],
+        env: {
+          FX_MCP_PID_PATH: pidPath,
+          FX_MCP_WIRE_LOG: wireLogPath,
+          FX_MCP_MODE: "normal",
+        },
+      });
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(repo);
+      execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+      writeFileSync(
+        join(repo, ".mcp.json"),
+        `${JSON.stringify({
+          mcpServers: {
+            keep: projectServer(keepPidPath, keepWireLogPath),
+            nope: projectServer(nopePidPath, nopeWireLogPath),
+          },
+        })}\n`,
+      );
+      const repoKey = realpathSync(repo);
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        await session.waitForText(TRUST_LINE, 15_000);
+
+        await session.sendText("/mcp reject nope");
+        await session.waitForText("Rejected nope. fx won't start it in this project.", 15_000);
+
+        await session.sendText("/trust");
+        await session.waitForPane(
+          () => trustSaved(settingsPath, repoKey) && projectServerStarted(keepPidPath, keepWireLogPath),
+          15_000,
+        );
+        expect(existsSync(nopePidPath)).toBe(false);
+        const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
+        expect(settings.workspaces[repoKey].disabledMcpjsonServers).toContain("nope");
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust refuses a parent of the home folder and the profile folder",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-special-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const stderrPath = join(root, "stderr.log");
+      const settingsPath = join(home, ".fx", "settings.json");
+      const refusal = "fx doesn't trust this folder as a whole. Approve one server with /mcp approve NAME.";
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeFileSync(stderrPath, "");
+
+      try {
+        for (const folder of [realpathSync(dirname(home)), realpathSync(join(home, ".fx"))]) {
+          session = await startTrustSession(folder, home, stderrPath);
+          await session.waitForComposer(15_000);
+          await session.sendText("/trust");
+          await session.waitForText(refusal, 15_000);
+          const workspaces = existsSync(settingsPath)
+            ? JSON.parse(readFileSync(settingsPath, "utf8")).workspaces ?? {}
+            : {};
+          expect(workspaces[folder]).toBeUndefined();
+          await session.kill();
+          session = null;
+          expect(readFileSync(stderrPath, "utf8")).toBe("");
+        }
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+C exits at startup",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-ctrl-c-")));
+      const home = realpathSync(createIsolatedTestHome());
+      const repo = join(root, "repo");
+      const stderrPath = join(root, "stderr.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      writeTrustRepo(repo, join(repo, "project-mcp.pid"), join(repo, "project-mcp-wire.jsonl"));
+      writeFileSync(stderrPath, "");
+
+      try {
+        session = await startTrustSession(repo, home, stderrPath);
+        await session.waitForComposer(15_000);
+        await session.sendKeys("C-c");
+        await session.waitForText("press ctrl+c again to exit", 5_000);
+        await session.sendKeys("C-c");
+        expect(await session.waitForSessionEnd(10_000)).toBe(true);
+        expect(session.recordedExitStatus()).toBe(0);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        rmSync(root, { recursive: true, force: true });
+        cleanupIsolatedTestHome(home);
       }
     },
     TIMEOUT,

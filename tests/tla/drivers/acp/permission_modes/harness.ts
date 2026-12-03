@@ -5,6 +5,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fxChildEnv } from "../../../../evals/eval-helpers";
 
 // ------------------------------------------------------------ observation --
 
@@ -193,7 +194,7 @@ export async function loadHelpers(worktree: string): Promise<Helpers> {
 // Process overrides that would mask what the profile and ACP decide.
 const STRIPPED_ENV = [
   "VERCEL_OIDC_TOKEN", "FX_PROVIDER", "FX_MODEL", "FX_FAST", "FX_ULTRAFAST",
-  "FX_PERMISSION_MODE", "FX_DEBUG_RECORD", "FX_SESSIONS_V2",
+  "FX_PERMISSION_MODE", "FX_DEBUG_RECORD",
 ];
 
 /// An isolated fx home, workspace and fake Gateway for one run. `profile` is
@@ -234,21 +235,20 @@ export class Fixture {
 
   env(): Record<string, string> {
     const env: Record<string, string> = {};
-    for (const [key, value] of Object.entries({
-      ...process.env,
+    for (const [key, value] of Object.entries(fxChildEnv({
       NO_COLOR: "1",
       HOME: this.home,
       AI_GATEWAY_API_KEY: "acp-modes-fake-key",
       FX_DISABLE_KEYCHAIN: "1",
-      FX_SKIP_ONBOARDING: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
       FX_AUTO_UPGRADE: "0",
       FX_SOUND: "0",
       FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
       FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
-      FX_E2E_GATEWAY_MODELS_URL: `${this.gateway.baseUrl}/coding-agent/v1/models`,
-      FX_E2E_GATEWAY_CHAT_URL: this.gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${this.gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CHAT_URL: this.gateway.chatUrl,
       ...(this.traceLog ? { FX_TRACE_LOG: this.traceLog, FX_TRACE_SCOPES: "acp,permission,host_config" } : {}),
-    })) {
+    }))) {
       if (value === undefined || STRIPPED_ENV.includes(key)) continue;
       env[key] = value;
     }
@@ -323,7 +323,8 @@ export class Fixture {
   }
 
   /// Saves a mode the way another fx process would (the CLI's /permissions
-  /// or another ACP process): fx persists full access as "yolo".
+  /// or another ACP process). Older fx saved full access as "yolo", which fx
+  /// still reads.
   saveFromOtherProcess(mode: string) {
     const path = join(this.home, ".fx", "settings.json");
     const settings = JSON.parse(readFileSync(path, "utf8"));

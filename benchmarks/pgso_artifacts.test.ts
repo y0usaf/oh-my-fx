@@ -189,10 +189,10 @@ async function runCohort(inputs: Inputs, cohort: Cohort): Promise<Record<Scenari
             const result = await runCommand(argv, { cwd: workspace, env: {
               PATH: process.env.PATH ?? "", TMPDIR: fixture, LANG: "en_US.UTF-8", TZ: "UTC", HOME: home,
               AI_GATEWAY_API_KEY: "synthetic-memory-fixture", VERCEL_OIDC_TOKEN: "",
-              FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_SKIP_ONBOARDING: "1",
+              FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_TEST_SKIP_ONBOARDING: "1",
               FX_E2E_DISABLE_DOTENV: "1", FX_MODEL: FAKE_GATEWAY_MODEL,
               FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-              FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl, FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
             } });
             const requests = gateway.requests.map((request) => request.body);
             const { resources, resourceError } = cohort.kind === "memory" ? resourceOutput(resourcePath) : { resources: null, resourceError: null };
@@ -451,7 +451,7 @@ test("PGSO provenance rejects unproven manual branch heads without weakening qua
     (pair) => { pair[1].run.head_repository.full_name = "foreign/repository"; },
     (pair) => { pair[1].run.run_attempt++; },
     (pair) => { pair[1].manifest.evidence.artifacts.candidate.signature_valid = false; },
-    (pair) => { pair[1].manifest.evidence.identity.zig_version = "0.17.0"; },
+    (pair) => { pair[1].manifest.evidence.identity.zig_version = "0.0.0"; },
   ];
   for (const mutate of mutations) {
     const pair = structuredClone(valid);

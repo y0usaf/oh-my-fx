@@ -3,7 +3,9 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 
 pub const default_startup_timeout_ms: u32 = 30_000;
-pub const default_operation_timeout_ms: u32 = 60_000;
+/// How long a request may go without an answer or progress. Tools such as
+/// browser automation run for minutes without reporting progress.
+pub const default_operation_timeout_ms: u32 = 5 * 60_000;
 pub const default_elicitation_timeout_ms: u32 = 30 * 60_000;
 pub const default_restart_limit: u8 = 1;
 
@@ -104,87 +106,13 @@ pub const ProgressSink = struct {
     callback: *const fn (*anyopaque, Progress) void,
 };
 
-/// Receives a borrowed, validated JSON-RPC notification object. Implementations
-/// must return promptly and must not retain pointers into the value.
-pub const NotificationSink = struct {
-    context: *anyopaque,
-    callback: *const fn (*anyopaque, std.json.Value) void,
-};
-
-/// Observes one borrowed, validated JSON-RPC response before the transport
-/// publishes it to the requesting thread. Implementations must return promptly
-/// and must not retain pointers into the value.
-pub const ResponseObserver = struct {
-    context: *anyopaque,
-    callback: *const fn (*anyopaque, Allocator, std.json.Value) anyerror!void,
-};
-
-/// Receives one owned-lifetime JSON-RPC server request frame. Transports invoke
-/// the optional preparation callback on the reader before dispatching later
-/// frames, so it must return promptly. They invoke the main callback outside
-/// reader and state locks so it may wait for input and write the response.
-pub const ServerRequestSink = struct {
-    context: *anyopaque,
-    prepare_callback: ?*const fn (*anyopaque, Allocator, []const u8) anyerror!void = null,
-    callback: *const fn (*anyopaque, Allocator, []const u8) anyerror!void,
-};
-
-/// Acquires the final authorization guard immediately before a transport
-/// commits request bytes, then releases it as soon as commitment completes.
-pub const TransportPrecommit = struct {
-    context: *anyopaque,
-    acquire_callback: *const fn (*anyopaque) anyerror!void,
-    release_callback: *const fn (*anyopaque) void,
-    acquired: bool = false,
-
-    pub fn acquire(self: *TransportPrecommit) !void {
-        if (self.acquired) return;
-        try self.acquire_callback(self.context);
-        self.acquired = true;
-    }
-
-    pub fn release(self: *TransportPrecommit) void {
-        if (!self.acquired) return;
-        self.acquired = false;
-        self.release_callback(self.context);
-    }
-};
-
-test "transport precommit acquires and releases exactly once" {
-    const State = struct {
-        acquisitions: usize = 0,
-        releases: usize = 0,
-
-        fn acquire(raw: *anyopaque) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.acquisitions += 1;
-        }
-
-        fn release(raw: *anyopaque) void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.releases += 1;
-        }
-    };
-    var state = State{};
-    var precommit = TransportPrecommit{
-        .context = &state,
-        .acquire_callback = State.acquire,
-        .release_callback = State.release,
-    };
-    try precommit.acquire();
-    try precommit.acquire();
-    precommit.release();
-    precommit.release();
-    try std.testing.expectEqual(@as(usize, 1), state.acquisitions);
-    try std.testing.expectEqual(@as(usize, 1), state.releases);
-}
-
 pub const McpTransport = enum { stdio, http, sse };
 
 pub const ConfigSource = enum {
     profile,
     acp,
     workspace,
+    mod,
 };
 
 pub const ConfigScope = enum {
@@ -195,7 +123,7 @@ pub const ConfigScope = enum {
 
 pub fn sourceAllowsScope(source: ConfigSource, scope: ConfigScope) bool {
     return switch (source) {
-        .profile => scope == .profile,
+        .profile, .mod => scope == .profile,
         .acp => scope == .acp_session,
         .workspace => scope == .workspace,
     };
@@ -213,7 +141,7 @@ pub fn sourceAllowsWorkspaceAdmission(
 ) bool {
     return switch (source) {
         .workspace => admission != null,
-        .profile, .acp => admission == null,
+        .profile, .acp, .mod => admission == null,
     };
 }
 
@@ -234,9 +162,10 @@ pub const McpServerConfig = struct {
     name: []const u8,
     source: ConfigSource = .profile,
     scope: ConfigScope = .profile,
+    mod_name: ?[]const u8 = null,
     required: bool = false,
     /// Advertise this server's tool schemas on every model turn instead of
-    /// loading them on demand through capability search.
+    /// offering them through toolbox.
     always_loaded: bool = false,
     /// Host-issued registration for a server the host serves over its own
     /// connection. Such a server speaks modern MCP through the runtime's
@@ -255,6 +184,10 @@ pub const McpServerConfig = struct {
     auth: ?McpAuthConfig = null,
     allow_stored_credentials: bool = false,
     enabled: bool = true,
+    /// Run one copy of this stdio server for every fx session whose launch
+    /// config matches (`src/core/mcp_host/share_key.zig`); false keeps one
+    /// copy per session, as before (`tests/tla/mcp_host/SharedServers.tla`).
+    shared: bool = true,
     workspace_admission: ?WorkspaceAdmission = null,
     startup_timeout_ms: u32 = default_startup_timeout_ms,
     operation_timeout_ms: u32 = default_operation_timeout_ms,
@@ -276,6 +209,7 @@ pub const McpServerConfig = struct {
 
     pub fn deinit(self: *McpServerConfig, alloc: Allocator) void {
         alloc.free(self.name);
+        if (self.mod_name) |mod_name| alloc.free(mod_name);
         if (self.command) |command| alloc.free(command);
         freeOwnedStrings(alloc, self.args);
         if (self.cwd) |cwd| alloc.free(cwd);
@@ -333,6 +267,7 @@ test "MCP server configuration deinit owns present empty targets" {
     const alloc = std.testing.allocator;
     var config: McpServerConfig = .{
         .name = try alloc.dupe(u8, "empty-owned-targets"),
+        .mod_name = try alloc.dupe(u8, "alpha"),
         .command = try alloc.dupe(u8, ""),
         .url = try alloc.dupe(u8, ""),
     };
@@ -340,10 +275,10 @@ test "MCP server configuration deinit owns present empty targets" {
 }
 
 test "MCP configuration sources admit only their product scope" {
-    for ([_]ConfigSource{ .profile, .acp, .workspace }) |source| {
+    for ([_]ConfigSource{ .profile, .acp, .workspace, .mod }) |source| {
         for ([_]ConfigScope{ .profile, .acp_session, .workspace }) |scope| {
             const expected = switch (source) {
-                .profile => scope == .profile,
+                .profile, .mod => scope == .profile,
                 .acp => scope == .acp_session,
                 .workspace => scope == .workspace,
             };
@@ -353,7 +288,7 @@ test "MCP configuration sources admit only their product scope" {
 }
 
 test "workspace admission is present exactly for workspace source" {
-    for ([_]ConfigSource{ .profile, .acp, .workspace }) |source| {
+    for ([_]ConfigSource{ .profile, .acp, .workspace, .mod }) |source| {
         for ([_]?WorkspaceAdmission{ null, .pending, .approved, .rejected }) |admission| {
             const expected = if (source == .workspace) admission != null else admission == null;
             try std.testing.expectEqual(

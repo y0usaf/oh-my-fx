@@ -8,6 +8,7 @@ const artifact_digest = @import("artifact_digest.zig");
 const session_child_store = @import("session_child_store.zig");
 const session_codec = @import("session_codec.zig");
 const compactor = @import("../compactor/compactor.zig");
+const json_decode = @import("../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -65,86 +66,43 @@ pub const ResultReader = struct {
 
 pub fn prepare(
     alloc: Allocator,
-    result_dir: ?[]const u8,
+    result_dir: []const u8,
     tool_call_id: []const u8,
     tool_name: []const u8,
     output_bytes: usize,
     durable_output: []const u8,
     inline_cap: usize,
 ) !PreparedResult {
-    if (result_dir) |dir| {
-        if (output_bytes > large_result_threshold_bytes or
-            durable_output.len > inline_cap)
-        {
-            return prepareStoredResult(
-                alloc,
-                .{ .legacy_dir = dir },
-                tool_call_id,
-                tool_name,
-                output_bytes,
-                durable_output,
-            );
-        }
-        return prepareExternallyBackedInlineResult(
-            alloc,
-            .{ .legacy_dir = dir },
-            tool_call_id,
-            tool_name,
-            output_bytes,
-            durable_output,
-        );
-    }
-    const capped = try cappedInlineOutput(alloc, tool_name, durable_output, inline_cap);
-    return .{
-        .model_output = capped,
-        .memory = .{
-            .output_bytes = output_bytes,
-            .stored_output_bytes = durable_output.len,
-            .truncated = capped.len < durable_output.len,
-        },
-    };
+    return prepareAt(alloc, .{ .legacy_dir = result_dir }, tool_call_id, tool_name, output_bytes, durable_output, inline_cap);
 }
 
 pub fn prepareManaged(
     alloc: Allocator,
-    capability: ?*session_child_store.SessionChildCapability,
+    capability: *session_child_store.SessionChildCapability,
     tool_call_id: []const u8,
     tool_name: []const u8,
     output_bytes: usize,
     durable_output: []const u8,
     inline_cap: usize,
 ) !PreparedResult {
-    if (capability) |managed| {
-        if (output_bytes > large_result_threshold_bytes or
-            durable_output.len > inline_cap)
-        {
-            return prepareStoredResult(
-                alloc,
-                .{ .managed = managed },
-                tool_call_id,
-                tool_name,
-                output_bytes,
-                durable_output,
-            );
-        }
-        return prepareExternallyBackedInlineResult(
-            alloc,
-            .{ .managed = managed },
-            tool_call_id,
-            tool_name,
-            output_bytes,
-            durable_output,
-        );
+    return prepareAt(alloc, .{ .managed = capability }, tool_call_id, tool_name, output_bytes, durable_output, inline_cap);
+}
+
+/// A large result is stored and the model gets its preview and handle; a small one is kept inline, with the same
+/// handle beside it.
+fn prepareAt(
+    alloc: Allocator,
+    target: StorageTarget,
+    tool_call_id: []const u8,
+    tool_name: []const u8,
+    output_bytes: usize,
+    durable_output: []const u8,
+    inline_cap: usize,
+) !PreparedResult {
+    if (output_bytes > large_result_threshold_bytes or durable_output.len > inline_cap) {
+        return prepareStoredResult(alloc, target, tool_call_id, tool_name, output_bytes, durable_output);
     }
-    const capped = try cappedInlineOutput(alloc, tool_name, durable_output, inline_cap);
-    return .{
-        .model_output = capped,
-        .memory = .{
-            .output_bytes = output_bytes,
-            .stored_output_bytes = durable_output.len,
-            .truncated = capped.len < durable_output.len,
-        },
-    };
+    return prepareExternallyBackedInlineResult(alloc, target, tool_call_id, tool_name, output_bytes, durable_output);
 }
 
 fn prepareExternallyBackedInlineResult(
@@ -318,7 +276,7 @@ pub fn storeLargeResultManaged(
 /// Bound on one serialized diff content pack (previous + after snapshots of
 /// a committed file edit). Oversized packs stay inline and the enclosing
 /// record's own size guard covers them.
-pub const diff_content_max_bytes: usize = 2 * stored_text_max_bytes;
+const diff_content_max_bytes: usize = 2 * stored_text_max_bytes;
 
 /// Restored previous/after contents of a committed file presentation.
 /// The caller owns both slices; release with deinit.
@@ -347,7 +305,7 @@ fn isLowerHex(bytes: []const u8) bool {
     return true;
 }
 
-pub fn isDiffContentHandle(handle: []const u8) bool {
+fn isDiffContentHandle(handle: []const u8) bool {
     if (handle.len != diff_content_handle_bytes or
         !std.mem.startsWith(u8, handle, diff_content_handle_prefix) or
         !std.mem.endsWith(u8, handle, diff_content_handle_suffix))
@@ -363,7 +321,7 @@ pub fn isDiffContentHandle(handle: []const u8) bool {
         isLowerHex(handle[content_start..content_end]);
 }
 
-pub fn diffContentHandleMatchesCall(
+fn diffContentHandleMatchesCall(
     handle: []const u8,
     tool_call_id: []const u8,
 ) bool {
@@ -379,7 +337,7 @@ pub fn diffContentHandleMatchesCall(
     );
 }
 
-pub fn diffContentHandleMatchesContentDigest(
+fn diffContentHandleMatchesContentDigest(
     handle: []const u8,
     digest: [32]u8,
 ) bool {
@@ -391,26 +349,7 @@ pub fn diffContentHandleMatchesContentDigest(
         );
 }
 
-/// Persists one edit's previous/after snapshots as a single content-addressed
-/// artifact in the session result store and returns its handle. Keeping the
-/// snapshots out of the event log and recovery checkpoint keeps those records
-/// small; readers resolve the handle on demand.
-pub fn storeDiffContent(
-    alloc: Allocator,
-    result_dir: []const u8,
-    tool_call_id: []const u8,
-    previous_content: ?[]const u8,
-    after_content: ?[]const u8,
-) ![]u8 {
-    const pack = try encodeDiffContentPack(alloc, previous_content, after_content);
-    defer alloc.free(pack);
-    const handle = try makeDiffContentHandle(alloc, tool_call_id, pack);
-    errdefer alloc.free(handle);
-    try storeLargeResultAtHandle(alloc, result_dir, handle, pack);
-    return handle;
-}
-
-/// Loads and digest-verifies a pack written by storeDiffContent.
+/// Loads and digest-verifies a pack v1 wrote.
 pub fn loadDiffContentManaged(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -430,11 +369,13 @@ pub fn loadDiffContentManaged(
     if (!diffContentHandleMatchesContentDigest(handle, digest)) {
         return error.DiffContentArtifactChanged;
     }
+    // A file's whole contents, which can be any bytes: `std.json` writes
+    // bytes that are not UTF-8 as an array of numbers, so this reads both.
     const Wire = struct {
         previous_content: ?[]const u8 = null,
         after_content: ?[]const u8 = null,
     };
-    var parsed = std.json.parseFromSlice(Wire, alloc, bytes, .{
+    var parsed = json_decode.parseFromSlice(Wire, alloc, bytes, .{
         .allocate = .alloc_always,
         .max_value_len = diff_content_max_bytes,
     }) catch |err| switch (err) {
@@ -451,43 +392,6 @@ pub fn loadDiffContentManaged(
         pack.after_content = try alloc.dupe(u8, content);
     }
     return pack;
-}
-
-fn encodeDiffContentPack(
-    alloc: Allocator,
-    previous_content: ?[]const u8,
-    after_content: ?[]const u8,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    out.writer.writeAll("{\"previous_content\":") catch return error.OutOfMemory;
-    writeOptionalPackString(&out.writer, previous_content) catch return error.OutOfMemory;
-    out.writer.writeAll(",\"after_content\":") catch return error.OutOfMemory;
-    writeOptionalPackString(&out.writer, after_content) catch return error.OutOfMemory;
-    out.writer.writeByte('}') catch return error.OutOfMemory;
-    if (out.written().len > diff_content_max_bytes) return error.DiffContentTooLarge;
-    return try out.toOwnedSlice();
-}
-
-fn writeOptionalPackString(writer: *std.Io.Writer, value: ?[]const u8) !void {
-    if (value) |text| {
-        try std.json.Stringify.value(text, .{}, writer);
-    } else {
-        try writer.writeAll("null");
-    }
-}
-
-fn makeDiffContentHandle(alloc: Allocator, tool_call_id: []const u8, pack: []const u8) ![]u8 {
-    var content_digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(pack, &content_digest, .{});
-    const content_hex = std.fmt.bytesToHex(content_digest[0..8].*, .lower);
-    var call_digest: [32]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(tool_call_id, &call_digest, .{});
-    const call_hex = std.fmt.bytesToHex(call_digest[0..8].*, .lower);
-    return alloc.print(
-        "diff-{s}-{s}.json",
-        .{ &call_hex, &content_hex },
-    );
 }
 
 fn storeLargeResultAtHandleManaged(
@@ -511,13 +415,30 @@ fn storeLargeResultAtHandleManaged(
     entry.deinit(alloc);
 }
 
+/// What follows the preview in `formatStoredResultOutput`'s block. The handle and the notice after it are
+/// fx's own words, so the last occurrence of this is the one that ends the preview, whatever the preview holds.
+const preview_end = "\n</tool_result_preview>\n<tool_result_handle>";
+
 pub fn formatStoredResultOutput(alloc: Allocator, handle: []const u8, preview: []const u8, stored_bytes: usize) ![]u8 {
     return alloc.print(
-        "<tool_result_preview handle=\"{s}\" stored_bytes=\"{d}\">\n{s}\n</tool_result_preview>\n" ++
-            "<tool_result_handle>{s}</tool_result_handle>\n" ++
+        "<tool_result_preview handle=\"{s}\" stored_bytes=\"{d}\">\n{s}" ++ preview_end ++ "{s}</tool_result_handle>\n" ++
             "Full result is stored outside session JSON. Use read_tool_result with this handle to inspect a byte range or literal query.",
         .{ handle, stored_bytes, preview, handle },
     );
+}
+
+/// The preview that `formatStoredResultOutput` put in `output`: the first `preview_bytes` of the stored
+/// result. Null when `output` is not that block, such as a result kept in the session.
+/// (`tests/e2e/mcp-stdio.test.ts` "a project that sets max_tool_result_bytes below a refused call's error
+/// text still sees the cause")
+pub fn storedPreview(output: []const u8) ?[]const u8 {
+    const start_tag = "<tool_result_preview handle=\"";
+    if (!std.mem.startsWith(u8, output, start_tag)) return null;
+    const tag_end = std.mem.find(u8, output, "\">\n") orelse return null;
+    const start = tag_end + "\">\n".len;
+    const end = std.mem.findLast(u8, output, preview_end) orelse return null;
+    if (end < start) return null;
+    return output[start..end];
 }
 
 pub fn readByRange(alloc: Allocator, result_dir: []const u8, handle: []const u8, start_byte: usize, byte_count: usize) ![]u8 {
@@ -556,6 +477,39 @@ pub fn readByRangeManaged(
         "<tool_result handle=\"{s}\" start_byte=\"{d}\" end_byte=\"{d}\" total_bytes=\"{d}\">\n{s}\n</tool_result>",
         .{ handle, safe_start + 1, safe_end, text.len, text[safe_start..safe_end] },
     );
+}
+
+/// The whole stored text of one handle, for a review that reads it by handle.
+/// Fails with `ResultTooLarge` above `read_max_bytes`. The caller owns the text.
+pub fn readWholeManaged(
+    alloc: Allocator,
+    capability: *session_child_store.SessionChildCapability,
+    handle: []const u8,
+) ![]u8 {
+    try validateHandle(handle);
+    if (!capability.holdsBlobs()) {
+        // A file's size is checked before it is read.
+        const stat = try statManaged(capability, handle);
+        if (stat.size > read_max_bytes) return error.ResultTooLarge;
+    }
+    const text = try readStoredTextManaged(alloc, capability, handle);
+    if (text.len > read_max_bytes) {
+        alloc.free(text);
+        return error.ResultTooLarge;
+    }
+    return text;
+}
+
+/// `readWholeManaged` for a legacy tool-result folder, as `readByRange` opens one.
+pub fn readWhole(alloc: Allocator, result_dir: []const u8, handle: []const u8) ![]u8 {
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
+        alloc,
+        result_dir,
+        .tool_results,
+        .read_only,
+    );
+    defer capability.deinit();
+    return readWholeManaged(alloc, &capability, handle);
 }
 
 pub fn readForReplayManaged(
@@ -604,7 +558,7 @@ pub fn searchByQueryManaged(
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     try out.writer.print("<tool_result_query handle=\"{s}\">\nquery: ", .{handle});
-    try std.json.Stringify.value(trimmed_query, .{}, &out.writer);
+    try text_utils.writeJsonCompact(trimmed_query, &out.writer);
     try out.writer.writeAll("\n");
 
     var matches: usize = 0;
@@ -676,19 +630,6 @@ pub fn deleteManaged(
     };
 }
 
-fn cappedInlineOutput(alloc: Allocator, tool_name: []const u8, text: []const u8, max_bytes: usize) ![]u8 {
-    const marker = try alloc.print(
-        "\n... [tool result truncated for {s}: original {d} bytes; cap is {d} bytes]\n",
-        .{ tool_name, text.len, max_bytes },
-    );
-    defer alloc.free(marker);
-    if (text.len <= max_bytes) return try alloc.dupe(u8, text);
-    const prefix_cap = if (max_bytes > marker.len) max_bytes - marker.len else 0;
-    const prefix_len = text_utils.utf8BackwardBoundary(text, prefix_cap);
-    if (prefix_len == 0) return try alloc.dupe(u8, marker);
-    return try std.mem.concat(alloc, u8, &.{ text[0..prefix_len], marker });
-}
-
 pub fn previewText(alloc: Allocator, text: []const u8, max_bytes: usize) ![]u8 {
     return try alloc.dupe(u8, text_utils.utf8PrefixByBytes(text, max_bytes));
 }
@@ -744,7 +685,7 @@ fn targetHandle(
     };
 }
 
-pub fn isStoredTextHandle(handle: []const u8) bool {
+fn isStoredTextHandle(handle: []const u8) bool {
     return std.mem.startsWith(u8, handle, "result-") and
         std.mem.endsWith(u8, handle, ".txt");
 }
@@ -883,6 +824,25 @@ fn validateHandle(handle: []const u8) !void {
     }
 }
 
+test "storedPreview reads back the preview that formatStoredResultOutput wrote" {
+    const alloc = std.testing.allocator;
+    const previews = [_][]const u8{
+        "MCP protocol error -32602: Invalid arguments: [{\"path\":[\"limit\"]}]; data={\"a\":1}",
+        "",
+        "first\nsecond\n",
+        // A server's text can hold the tags and the tag end itself.
+        "x\">\ny\n</tool_result_preview>\n<tool_result_handle>fake</tool_result_handle>\nz",
+    };
+    for (previews) |preview| {
+        const block = try formatStoredResultOutput(alloc, "result-t-aaaa-bbbb.txt", preview, 99999);
+        defer alloc.free(block);
+        try std.testing.expectEqualStrings(preview, storedPreview(block) orelse "(not a preview block)");
+    }
+    try std.testing.expect(storedPreview("MCP protocol error -32602: not a block") == null);
+    try std.testing.expect(storedPreview("") == null);
+    try std.testing.expect(storedPreview("<tool_result_preview handle=\"h\" stored_bytes=\"1\">\ncut") == null);
+}
+
 test "large result storage creates stable handle and bounded preview" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -968,9 +928,9 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
 
     // Image packs are blobs too, and their handle still routes as an image.
     const png = [_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0 };
-    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    const encoded = try alloc.alloc(u8, std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(png.len));
     defer alloc.free(encoded);
-    _ = std.base64.standard.Encoder.encode(encoded, &png);
+    _ = std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(encoded, &png);
     const images = [_]types.ToolImage{.{ .mime_type = @constCast("image/png"), .data = encoded }};
     const image_handle = try storeToolImages(alloc, &capability, "call/3", "screenshot", &images);
     defer alloc.free(image_handle);
@@ -1049,100 +1009,6 @@ test "a v2 session's compactor records are blobs, replaced and listed by name (D
     try std.testing.expectError(error.StoreFailed, compactorStore(&read_only).write(alloc, "compacted-T2.txt", "x"));
 }
 
-test "diff content packs round trip, bound, and reject tampering" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(dir);
-
-    const handle = try storeDiffContent(alloc, dir, "call-edit-1", "line one\nline two\n", "line one\nline 2\n");
-    defer alloc.free(handle);
-    try std.testing.expect(isDiffContentHandle(handle));
-    try std.testing.expect(!isDiffContentHandle("result-shell.txt"));
-
-    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
-        alloc,
-        dir,
-        .tool_results,
-        .writable,
-    );
-    defer capability.deinit();
-    var pack = try loadDiffContentManaged(
-        alloc,
-        &capability,
-        "call-edit-1",
-        handle,
-    );
-    defer pack.deinit(alloc);
-    try std.testing.expectEqualStrings("line one\nline two\n", pack.previous_content.?);
-    try std.testing.expectEqualStrings("line one\nline 2\n", pack.after_content.?);
-    try std.testing.expectError(
-        error.InvalidResultHandle,
-        loadDiffContentManaged(alloc, &capability, "call-edit-2", handle),
-    );
-
-    // Null snapshots survive the round trip.
-    const partial = try storeDiffContent(alloc, dir, "call-edit-2", null, "created\n");
-    defer alloc.free(partial);
-    var partial_pack = try loadDiffContentManaged(
-        alloc,
-        &capability,
-        "call-edit-2",
-        partial,
-    );
-    defer partial_pack.deinit(alloc);
-    try std.testing.expect(partial_pack.previous_content == null);
-    try std.testing.expectEqualStrings("created\n", partial_pack.after_content.?);
-
-    // A tampered artifact fails the content digest check.
-    var rewritten = try capability.atomicReplace(alloc, .tool_results, handle, "{\"previous_content\":\"forged\",\"after_content\":null}");
-    rewritten.deinit(alloc);
-    try std.testing.expectError(
-        error.DiffContentArtifactChanged,
-        loadDiffContentManaged(alloc, &capability, "call-edit-1", handle),
-    );
-
-    // Handles from other artifact families are rejected before any read.
-    try std.testing.expectError(
-        error.InvalidResultHandle,
-        loadDiffContentManaged(
-            alloc,
-            &capability,
-            "call-edit-1",
-            "result-shell.txt",
-        ),
-    );
-}
-
-test "diff content encoding propagates every allocation failure" {
-    const backing = testing_allocator.no_resize;
-    const previous = text_utils.repeat("before\n", 800);
-    const after = text_utils.repeat("after\n", 800);
-    var probe = std.testing.FailingAllocator.init(backing, .{});
-    const encoded = try encodeDiffContentPack(
-        probe.allocator(),
-        previous,
-        after,
-    );
-    probe.allocator().free(encoded);
-    const allocation_count = probe.alloc_index;
-    try std.testing.expect(allocation_count > 1);
-
-    for (0..allocation_count) |fail_index| {
-        var failing = std.testing.FailingAllocator.init(
-            backing,
-            .{ .fail_index = fail_index },
-        );
-        try std.testing.expectError(
-            error.OutOfMemory,
-            encodeDiffContentPack(failing.allocator(), previous, after),
-        );
-        try std.testing.expect(failing.has_induced_failure);
-        try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
-    }
-}
-
 test "saved preparation externalizes small results" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1176,19 +1042,8 @@ test "saved preparation externalizes small results" {
     try std.testing.expect(std.mem.find(u8, stored, "\ndone\n") != null);
 }
 
-test "inline cap and stored preview keep complete codepoints" {
+test "a stored preview keeps complete codepoints" {
     const alloc = std.testing.allocator;
-
-    const inline_text = "x" ++ text_utils.repeat("\xc3\xa9", 300);
-    for ([_]usize{ 128, 129 }) |cap| {
-        const prepared = try prepare(alloc, null, "call/2", "grep_files", inline_text.len, inline_text, cap);
-        defer alloc.free(prepared.model_output);
-        const marker_start = std.mem.find(u8, prepared.model_output, "\n... [tool result truncated").?;
-        const prefix = prepared.model_output[0..marker_start];
-        try std.testing.expect(std.unicode.utf8ValidateSlice(prefix));
-        try std.testing.expect(std.mem.endsWith(u8, prefix, "\xc3\xa9"));
-    }
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
@@ -1418,6 +1273,83 @@ test "stored result reads support ranges and literal queries" {
     defer alloc.free(queried);
     try std.testing.expect(std.mem.find(u8, queried, "needle one") != null);
     try std.testing.expect(std.mem.find(u8, queried, "needle two") != null);
+}
+
+test "whole stored result reads return the stored bytes exactly, legacy and managed" {
+    const alloc = std.testing.allocator;
+    const text = "alpha\nneedle one\n\xc3\xa9 beta\x00\n";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const legacy_handle = try storeLargeResult(alloc, dir, "call", "grep_files", text);
+    defer alloc.free(legacy_handle);
+    const legacy = try readWhole(alloc, dir, legacy_handle);
+    defer alloc.free(legacy);
+    try std.testing.expectEqualSlices(u8, text, legacy);
+
+    var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const managed_handle = try storeLargeResultManaged(alloc, &capability, "call", "grep_files", text);
+    defer alloc.free(managed_handle);
+    const managed = try readWholeManaged(alloc, &capability, managed_handle);
+    defer alloc.free(managed);
+    try std.testing.expectEqualSlices(u8, text, managed);
+}
+
+test "whole stored result over the read cap is refused, legacy and managed" {
+    const alloc = std.testing.allocator;
+    const over = try alloc.alloc(u8, read_max_bytes + 1);
+    defer alloc.free(over);
+    @memset(over, 'x');
+    const at_cap = over[0..read_max_bytes];
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const over_handle = try storeLargeResult(alloc, dir, "over", "grep_files", over);
+    defer alloc.free(over_handle);
+    try std.testing.expectError(error.ResultTooLarge, readWhole(alloc, dir, over_handle));
+    const cap_handle = try storeLargeResult(alloc, dir, "cap", "grep_files", at_cap);
+    defer alloc.free(cap_handle);
+    const whole = try readWhole(alloc, dir, cap_handle);
+    defer alloc.free(whole);
+    try std.testing.expectEqual(read_max_bytes, whole.len);
+
+    var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const managed_handle = try storeLargeResultManaged(alloc, &capability, "over", "grep_files", over);
+    defer alloc.free(managed_handle);
+    try std.testing.expectError(error.ResultTooLarge, readWholeManaged(alloc, &capability, managed_handle));
+}
+
+test "whole stored result of an unknown handle returns ResultHandleNotFound" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    // A stored result makes the folder private, which a read requires.
+    const known = try storeLargeResult(alloc, dir, "call", "grep_files", "known");
+    defer alloc.free(known);
+    const found = try readWhole(alloc, dir, known);
+    defer alloc.free(found);
+    try std.testing.expectEqualStrings("known", found);
+    try std.testing.expectError(error.ResultHandleNotFound, readWhole(alloc, dir, "result-missing.txt"));
+
+    var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const missing = try blobHandle(alloc, "never stored");
+    defer alloc.free(missing);
+    try std.testing.expectError(error.ResultHandleNotFound, readWholeManaged(alloc, &capability, missing));
 }
 
 test "range reads snap to utf8 rune boundaries" {

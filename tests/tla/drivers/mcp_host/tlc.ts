@@ -29,6 +29,8 @@ export interface TlcRun {
   distinct?: number;
   queued?: number;
   violated?: string;
+  /** An action property, which TLC names, unlike the rest of the temporal ones. */
+  action?: string;
   temporal: boolean;
   completed: boolean;
 }
@@ -37,11 +39,14 @@ export interface TlcRun {
 export async function runTlc(opts: {
   outDir: string; label: string; module: string; cfgText: string;
   files?: Record<string, string>; extraArgs?: string[]; workers?: number; timeoutMs?: number;
+  /** The folder of the model, when it is not tests/tla/mcp_host/. */
+  specDir?: string;
 }): Promise<TlcRun> {
   const { java, jar } = tools();
   const work = join(opts.outDir, opts.label);
   mkdirSync(join(work, "tmp"), { recursive: true, mode: 0o700 });
-  for (const name of readdirSync(tlaDir)) if (/\.(tla|cfg)$/.test(name)) cpSync(join(tlaDir, name), join(work, name));
+  const specDir = opts.specDir ?? tlaDir;
+  for (const name of readdirSync(specDir)) if (/\.(tla|cfg)$/.test(name)) cpSync(join(specDir, name), join(work, name));
   for (const [name, text] of Object.entries(opts.files ?? {})) writeFileSync(join(work, name), text);
   const cfgName = `${opts.label}.run.cfg`;
   writeFileSync(join(work, cfgName), opts.cfgText);
@@ -64,6 +69,7 @@ export async function runTlc(opts: {
     label: opts.label, module: opts.module, config: cfgName, command, exit, seconds: (Date.now() - started) / 1000, log, output,
     generated: num(stats?.[1]), distinct: num(stats?.[2]), queued: num(stats?.[3]),
     violated: /Invariant (\w+) is violated/.exec(output)?.[1],
+    action: /Action property (\w+) is violated/.exec(output)?.[1],
     temporal: output.includes("Temporal properties were violated"),
     completed: output.includes("Model checking completed. No error has been found."),
   };

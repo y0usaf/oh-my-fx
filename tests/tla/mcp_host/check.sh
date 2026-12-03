@@ -1,19 +1,19 @@
 #!/bin/sh
 # Model-check the fx MCP host models (src/core/mcp_host/,
-# src/core/app/app_mcp_runtime.zig) with TLC.
+# src/core/app/app_mcp_runtime.zig, src/builtins/mcp.zig,
+# src/core/hosts/native_keychain.zig, and src/core/shared/net_connect.zig, the TCP
+# connect of the MCP host's HTTP servers) with TLC. Connect.tla sits here, and not
+# in a folder named after the module, because only the MCP CI jobs run this folder's
+# models, and the driver that runs fx's MCP HTTP connects (../drivers/mcp_host/connect.test.ts)
+# is here.
 #
 # catalog.json lists each model's smoke and stress configs, its planted bugs
 # (<Module>.mutants.json), and its findings configs: properties stated for
 # users that the model of the code is known to break. ../drivers/mcp_host/model.ts
 # runs them all and requires each verdict. Pass --model <Module> to run one.
 #
-# Credentials, SharedLogins, and parts of SignIn, ElicitationRouting, and
-# HostLifecycle describe MCP host fixes from the next MCP-v2 version, which
-# src/core/mcp_host/ does not have yet. The model checks pass either way.
-#
 # The tests that drive the real fx binary and have TLC check each trace:
 #   bun test ../drivers/mcp_host/
-#   FX_TLA_NEXT_MCP=1 bun test ../drivers/mcp_host/   # also the next-version fixes
 #
 # Needs Java 11+, Bun, and tla2tools.jar, as ../README.md describes.
 set -eu

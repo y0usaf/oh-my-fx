@@ -11,9 +11,11 @@
 
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
+const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const session_event = @import("session_event.zig");
 const session_codec = @import("session_codec.zig");
 const session_log = @import("session_log.zig");
@@ -25,6 +27,9 @@ const relationship_index_codec = @import("session_relationship_index_codec.zig")
 const result_store = @import("result_store.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const child_state = @import("../subagent/child_state.zig");
+const json_decode = @import("../shared/json_decode.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const Event = session_event.ConversationEvent;
@@ -41,8 +46,9 @@ pub const lock_wait_ms: u64 = 2000;
 /// Why a member could not be read, for the user: the file and the reason
 /// (D61), such as "events.jsonl line 812 is not valid JSON".
 pub const Problem = struct {
-    /// The longest reason kept, in bytes.
-    pub const capacity = 512;
+    /// The longest reason kept, in bytes: room for an unsafe folder's reason
+    /// without its entry name, which names an id of up to 255 bytes twice.
+    pub const capacity = 1024;
 
     buffer: [capacity]u8 = undefined,
     len: usize = 0,
@@ -54,8 +60,24 @@ pub const Problem = struct {
     /// Records the reason, cut at the buffer's size, and returns the error
     /// that carries it.
     pub fn set(problem: *Problem, comptime fmt: []const u8, args: anytype) error{InvalidSessionFormat} {
-        problem.len = if (std.mem.print(&problem.buffer, fmt, args)) |written| written.len else |_| problem.buffer.len;
+        problem.record(fmt, args);
         return error.InvalidSessionFormat;
+    }
+
+    /// Records the reason, cut at the buffer's size.
+    fn record(problem: *Problem, comptime fmt: []const u8, args: anytype) void {
+        if (!problem.tryRecord(fmt, args)) problem.len = problem.buffer.len;
+    }
+
+    /// Records the reason when it fits whole; false, recording nothing,
+    /// when it does not.
+    fn tryRecord(problem: *Problem, comptime fmt: []const u8, args: anytype) bool {
+        const written = std.mem.print(&problem.buffer, fmt, args) catch {
+            problem.len = 0;
+            return false;
+        };
+        problem.len = written.len;
+        return true;
     }
 };
 
@@ -79,7 +101,10 @@ pub fn kindOf(store: *session_store.Store, alloc: Allocator, id: []const u8) !Ki
         .bytes => |bytes| blk: {
             defer alloc.free(bytes);
             const Probe = struct { subagent_child: ?bool = null };
-            const parsed = std.json.parseFromSlice(Probe, alloc, bytes, .{ .ignore_unknown_fields = true }) catch break :blk null;
+            const parsed = json_decode.parseFromSlice(Probe, alloc, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => break :blk null,
+            };
             defer parsed.deinit();
             break :blk parsed.value.subagent_child;
         },
@@ -87,12 +112,30 @@ pub fn kindOf(store: *session_store.Store, alloc: Allocator, id: []const u8) !Ki
     return if (try child_state.isDiscoveredManagedChildSession(store.*, alloc, id, marked)) .child else .root;
 }
 
+/// `kindOf`, recording in `problem` which part of a folder others can write
+/// and how to fix it when that refuses it (D61).
+pub fn kindOfRecorded(store: *session_store.Store, alloc: Allocator, id: []const u8, problem: *Problem) !Kind {
+    return kindOf(store, alloc, id) catch |err| switch (err) {
+        error.PrivateStatePermissionsUnsupported => {
+            recordUnsafe(store, id, .root, problem);
+            return err;
+        },
+        else => err,
+    };
+}
+
 /// Why v1 cannot tell the kind of its folder `id` (`kindOf` failed with
 /// `err`), for the user (D61): what is wrong with `session.json` when that
 /// is the cause, else the child marker `err` came from. Always
 /// `error.InvalidSessionFormat`, with `problem` set.
 pub fn kindProblem(store: *session_store.Store, alloc: Allocator, id: []const u8, err: anyerror, problem: *Problem) error{InvalidSessionFormat}!void {
-    var dir = (openMemberDir(store, id) catch |open_err| return problem.set("its folder can't be opened ({s})", .{@errorName(open_err)})) orelse
+    var dir = (openMemberDir(store, id) catch |open_err| return switch (open_err) {
+        error.PrivateStatePermissionsUnsupported => {
+            recordUnsafe(store, id, .root, problem);
+            return error.InvalidSessionFormat;
+        },
+        else => problem.set("its folder can't be opened ({s})", .{@errorName(open_err)}),
+    }) orelse
         return problem.set("its folder is gone", .{});
     defer dir.close();
     const metadata = readMetadata(alloc, &dir) catch |read_err| return problem.set("session.json can't be read ({s})", .{@errorName(read_err)});
@@ -101,8 +144,12 @@ pub fn kindProblem(store: *session_store.Store, alloc: Allocator, id: []const u8
         .too_large => {},
         .bytes => |bytes| {
             defer alloc.free(bytes);
-            if (!(std.json.validate(alloc, bytes) catch false)) return problem.set("session.json is not valid JSON", .{});
-            if (isConversationMetadata(alloc, bytes)) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
+            // Running out of memory says nothing about the JSON, so it is
+            // reported as such, not as a malformed file.
+            const valid = std.json.validate(alloc, bytes) catch |check_err| return problem.set("session.json can't be checked ({s})", .{@errorName(check_err)});
+            if (!valid) return problem.set("session.json is not valid JSON", .{});
+            const conversation = isConversationMetadata(alloc, bytes) catch |check_err| return problem.set("session.json can't be checked ({s})", .{@errorName(check_err)});
+            if (conversation) return problem.set("its subagent marker can't be read ({s})", .{@errorName(err)});
         },
     }
     return problem.set("session.json can't be read in any format this fx knows ({s})", .{@errorName(err)});
@@ -126,6 +173,24 @@ const Root = struct {
 /// root. Fails only when v1's sessions folder itself cannot be listed.
 /// Caller owns the ids and the slice.
 pub fn rootIds(alloc: Allocator, home: []const u8) ![]Root {
+    var complete = true;
+    return rootIdsUntil(alloc, home, null, &complete);
+}
+
+/// Whether `stop`, null or an optional value with `context` and
+/// `requested` such as the session manager's `Stop`, says to end a scan.
+/// Only the session adapter imports the session manager, so the type is
+/// left to the caller.
+fn stopNow(stop: anytype) bool {
+    if (@TypeOf(stop) == @TypeOf(null)) return false;
+    const s = stop orelse return false;
+    return s.requested(s.context);
+}
+
+/// `rootIds`, ended early when `stop`, asked before each folder, says so; `complete` is then false and
+/// the roots are those read before it.
+pub fn rootIdsUntil(alloc: Allocator, home: []const u8, stop: anytype, complete: *bool) ![]Root {
+    complete.* = true;
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
     var roots: std.ArrayList(Root) = .empty;
@@ -137,6 +202,13 @@ pub fn rootIds(alloc: Allocator, home: []const u8) ![]Root {
     while (true) {
         try roots.ensureUnusedCapacity(alloc, 1);
         const id = (try candidates.nextId(alloc, null)) orelse break;
+        // Asked only when a folder is left, so a scan with nothing to read
+        // is complete however late it starts.
+        if (stopNow(stop)) {
+            alloc.free(id);
+            complete.* = false;
+            break;
+        }
         errdefer alloc.free(id);
         const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -157,37 +229,138 @@ pub fn rootIds(alloc: Allocator, home: []const u8) ![]Root {
     return roots.toOwnedSlice(alloc);
 }
 
-/// The session v1 remembered for `workspace` (`-c`), or null. Reads only.
-/// Caller owns it.
+/// A v1 child that no root's conversion takes (D88), and the parent it
+/// names, which is not a v1 root.
+pub const Stray = struct {
+    id: []u8,
+    /// The parent its `subagent/owner.json` or `subagent/control.json`
+    /// names; null when it names none.
+    parent: ?[]u8,
+    /// What v1 holds for that parent: nothing, a v1 child, or a folder
+    /// whose kind can't be read.
+    parent_kind: enum { absent, child, unreadable },
+
+    pub fn deinit(stray: Stray, alloc: Allocator) void {
+        alloc.free(stray.id);
+        if (stray.parent) |parent| alloc.free(parent);
+    }
+};
+
+/// Every v1 child whose parent is not a v1 root, which a conversion leaves
+/// as it is (D88): a child of an earlier subagent, or one whose parent is
+/// gone or already converted. A folder whose kind or parent cannot be read
+/// is left out; `rootIds` reports the first. Fails only when v1's sessions
+/// folder cannot be listed. Caller owns the result.
+/// Ended early when `stop`, asked before each folder, says so; `complete` is
+/// then false and the children are those found before it.
+pub fn strayChildren(alloc: Allocator, home: []const u8, stop: anytype, complete: *bool) ![]Stray {
+    complete.* = true;
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    var strays: std.ArrayList(Stray) = .empty;
+    errdefer {
+        for (strays.items) |stray| stray.deinit(alloc);
+        strays.deinit(alloc);
+    }
+    var candidates = store.readOnlyCandidates();
+    while (true) {
+        const id = (try candidates.nextId(alloc, null)) orelse break;
+        defer alloc.free(id);
+        if (stopNow(stop)) {
+            complete.* = false;
+            break;
+        }
+        const member_kind = kindOf(&store, alloc, id) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        if (member_kind != .child) continue;
+        const parent = parentOf(&store, alloc, id) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        errdefer if (parent) |value| alloc.free(value);
+        const parent_kind: ?Kind = if (parent) |value| kindOf(&store, alloc, value) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => null,
+        } else .absent;
+        if (parent_kind == .root) {
+            if (parent) |value| alloc.free(value);
+            continue;
+        }
+        try strays.ensureUnusedCapacity(alloc, 1);
+        strays.appendAssumeCapacity(.{ .id = try alloc.dupe(u8, id), .parent = parent, .parent_kind = if (parent_kind) |kind| switch (kind) {
+            .child => .child,
+            else => .absent,
+        } else .unreadable });
+    }
+    return strays.toOwnedSlice(alloc);
+}
+
+/// The parent v1's child `id` names in `subagent/owner.json`, or in
+/// schema 3's `subagent/control.json`; null when it names none. Owned.
+fn parentOf(store: *session_store.Store, alloc: Allocator, id: []const u8) !?[]u8 {
+    var dir = (try openMemberDir(store, id)) orelse return null;
+    defer dir.close();
+    var subagent = (try io_mod.openRealDirIfPresent(&dir, subagent_dir)) orelse return null;
+    defer subagent.close();
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+    for ([_][]const u8{ "owner.json", "control.json" }) |name| {
+        const bytes = (try readFileIfPresent(a, &subagent, name, child_state.max_state_bytes + 1)) orelse continue;
+        const Named = struct { parent_id: ?[]const u8 = null };
+        const named = json_decode.text_only.parseFromSliceLeaky(Named, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        if (named.parent_id) |parent| return try alloc.dupe(u8, parent);
+    }
+    return null;
+}
+
+/// The session v1 remembered for `workspace` (`-c`), or null when it
+/// remembers none. A bookmark fx cannot read is `RememberedSessionUnavailable`,
+/// so `-c` says so, as v1 did (D86). Reads only. Caller owns it.
 pub fn rememberedId(alloc: Allocator, home: []const u8, workspace: []const u8) !?[]u8 {
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, workspace);
     defer store.deinit(alloc);
     return store.readRememberedSessionId(alloc) catch |err| switch (err) {
-        error.InvalidRememberedSession => null,
-        else => err,
+        error.OutOfMemory => error.OutOfMemory,
+        else => {
+            debug_trace.logf("convert", "action=RememberedUnreadable err={s}", .{@errorName(err)});
+            return error.RememberedSessionUnavailable;
+        },
     };
 }
 
 /// v1's read-only detail of the root `id`, for `fx session {id}` (D61), or
 /// null when v1 holds no such root. It converts and writes nothing. Caller
 /// owns the result.
-pub fn readDetail(alloc: Allocator, home: []const u8, id: []const u8) !?session_store.ReadOnlyDetail {
+pub fn readDetail(alloc: Allocator, home: []const u8, id: []const u8, problem: *Problem) !?session_store.ReadOnlyDetail {
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
-    if (try kindOf(&store, alloc, id) != .root) return null;
+    if (try kindOfRecorded(&store, alloc, id, problem) != .root) return null;
     return try store.loadReadOnlyDetail(alloc, id, .{ .allow_large_legacy = true });
 }
 
-/// Every v1 root as v1's own listing shows it, but `active_id`, without
-/// refreshing v1's listing cache. A root v1 cannot read is listed too
+/// Every v1 root as v1's own listing shows it, but `active_id`, refreshing
+/// v1's listing cache with the rows it verified so the next listing need not
+/// read them again, unless `cancel` ends the scan first. A root v1 cannot read
+/// is listed too
 /// (`tests/tla/session_manager/V1Conversion.tla` Listed), with its folder's time and nothing
 /// else, so opening it can say why it is refused; so is a folder whose
 /// kind cannot be told. Caller owns the result.
-pub fn listRoots(alloc: Allocator, home: []const u8, active_id: ?[]const u8) !session_catalog_cache.ActionableSessionCatalog {
+pub fn listRoots(
+    alloc: Allocator,
+    home: []const u8,
+    active_id: ?[]const u8,
+    cancel: ?*const std.atomic.Value(bool),
+) !session_catalog_cache.ActionableSessionCatalog {
     var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
     defer store.deinit(alloc);
     const sessions = &(store.canonical_root.sessions orelse return .{});
-    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, null, null);
+    var catalog = try session_catalog_cache.listActionableCatalog(store, alloc, active_id, cancel);
     errdefer catalog.deinit(alloc);
     for (catalog.invalid_ids.items) |id| {
         const kind = kindOf(&store, alloc, id) catch |err| switch (err) {
@@ -219,11 +392,94 @@ pub fn listRoots(alloc: Allocator, home: []const u8, active_id: ?[]const u8) !se
     return catalog;
 }
 
+/// Whether v1's folder holds a session its listing could not read, which a
+/// latest resume reports as unreadable rather than absent, as v1 did (D76).
+pub fn hasUnreadable(alloc: Allocator, home: []const u8) !bool {
+    var catalog = try listRoots(alloc, home, null, null);
+    defer catalog.deinit(alloc);
+    return catalog.invalid_ids.items.len > 0;
+}
+
+/// v1's folder of `id`, or null when it has none. It is read whatever its
+/// read bits, as an old release left v1's folders readable by others, but
+/// refused with `error.PrivateStatePermissionsUnsupported` when others can
+/// write it or a file or folder directly in it, which may then not hold
+/// what fx saved (D61). `recordUnsafe` says which, and how to fix it.
 fn openMemberDir(store: *session_store.Store, id: []const u8) !?io_mod.VerifiedDir {
     const sessions = &(store.canonical_root.sessions orelse return null);
-    // Read whatever its mode: an old release left v1's folders readable by
-    // others (D61).
-    return io_mod.openRealDirIfPresent(sessions, id);
+    var dir = (try io_mod.openRealDirIfPresent(sessions, id)) orelse return null;
+    errdefer dir.close();
+    var name: WritableName = undefined;
+    if (try othersCanWriteIn(&dir, &name) != null) return error.PrivateStatePermissionsUnsupported;
+    return dir;
+}
+
+/// Holds what `othersCanWriteIn` names: `subagent/` and an entry's name.
+const WritableName = [subagent_dir.len + 1 + std.Io.Dir.max_name_bytes]u8;
+
+/// What others can write in the member folder `dir` (D61): "" for the
+/// folder itself, else a file or folder directly in it, or directly in its
+/// `subagent` folder as `subagent/<name>`, copied to `buffer`; null when
+/// nothing. The family's files (`children.json`, the relationship index,
+/// a child's markers) sit there, with no digest. Files deeper in side
+/// folders are not checked, which keeps a member's open to two folder
+/// reads; salvage checks a saved result against the digest its handle
+/// names (D74).
+fn othersCanWriteIn(dir: *io_mod.VerifiedDir, buffer: *WritableName) !?[]const u8 {
+    session_child_store.verifyOwnerWritableDirectory(dir.dir) catch |err| switch (err) {
+        error.PrivateStatePermissionsUnsupported => return "",
+        else => return err,
+    };
+    if (try writableEntry(dir.dir, "", buffer)) |name| return name;
+    var subagent = (try io_mod.openRealDirIfPresent(dir, subagent_dir)) orelse return null;
+    defer subagent.close();
+    return writableEntry(subagent.dir, subagent_dir ++ "/", buffer);
+}
+
+/// The first file or folder directly in `dir` that others can write, as
+/// `prefix` and its name in `buffer`, or null.
+fn writableEntry(dir: std.Io.Dir, comptime prefix: []const u8, buffer: *WritableName) !?[]const u8 {
+    const io = io_mod.getIo();
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.kind != .file and entry.kind != .directory) continue;
+        const stat = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => continue,
+            else => return err,
+        };
+        if (!io_mod.othersCanWrite(stat.permissions)) continue;
+        @memcpy(buffer[0..prefix.len], prefix);
+        @memcpy(buffer[prefix.len..][0..entry.name.len], entry.name);
+        return buffer[0 .. prefix.len + entry.name.len];
+    }
+    return null;
+}
+
+/// Which member of a family a refused folder is, for its reason.
+pub const MemberRole = enum { root, subagent };
+
+/// Records in `problem` that others can write `id`'s v1 folder or what is
+/// in it, and the command that makes it private (D61). The command names
+/// the folder as `~/.fx/sessions/<id>` (`"$FX_HOME"/sessions/<id>` when
+/// that is set): a session id holds only letters, digits, `.`, `-` and
+/// `_`, so it needs no quoting, and no home path makes it long. A name read from
+/// the folder is written terminal-safe, and left out when the reason would
+/// not fit whole.
+fn recordUnsafe(store: *session_store.Store, id: []const u8, role: MemberRole, problem: *Problem) void {
+    var name: WritableName = undefined;
+    const entry: []const u8 = found: {
+        const sessions = &(store.canonical_root.sessions orelse break :found "");
+        var dir = (io_mod.openRealDirIfPresent(sessions, id) catch break :found "") orelse break :found "";
+        defer dir.close();
+        break :found (othersCanWriteIn(&dir, &name) catch break :found "") orelse "";
+    };
+    const subagent: []const u8 = if (role == .subagent) "its subagent " else "";
+    const subagent_end: []const u8 = if (role == .subagent) ": " else "";
+    const shown_id = if (role == .subagent) id else "";
+    const folder: []const u8 = if (profile_paths.fxHomeActive()) "\"$FX_HOME\"" else "~/" ++ profile_paths.root_dir_name;
+    const fix = "so its files may not be the ones fx saved; make it private with `chmod -R go-w {s}/" ++ profile_paths.sessions_dir_name ++ "/{s}`";
+    if (entry.len > 0 and problem.tryRecord("{s}{s}{s}others can write {f} in its folder, " ++ fix, .{ subagent, shown_id, subagent_end, text_utils.terminalSafe(entry), folder, id })) return;
+    problem.record("{s}{s}{s}others can write {s}, " ++ fix, .{ subagent, shown_id, subagent_end, if (entry.len > 0) "something in its folder" else "its folder", folder, id });
 }
 
 /// Whether v1 has a folder named `id` in `home`'s profile. An error for
@@ -231,7 +487,7 @@ fn openMemberDir(store: *session_store.Store, id: []const u8) !?io_mod.VerifiedD
 /// not be checked (`tests/tla/session_manager/V1Conversion.tla` NoShadow).
 pub fn hasFolder(home: []const u8, id: []const u8) !bool {
     var buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const path = try std.mem.print(&buffer, "{s}/{s}/{s}/{s}", .{ home, profile_paths.root_dir_name, profile_paths.sessions_dir_name, id });
+    const path = try std.mem.print(&buffer, "{s}/{s}/{s}/{s}", .{ profile_paths.rootParent(home), profile_paths.rootName(), profile_paths.sessions_dir_name, id });
     _ = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false }) catch |err| return switch (err) {
         error.FileNotFound => false,
         else => err,
@@ -297,7 +553,7 @@ pub fn lockFamily(alloc: Allocator, store: *session_store.Store, root_id: []cons
     var family: Family = .{ .alloc = alloc, .registry = try child_state.Registry.init(alloc, root_id) };
     errdefer family.release();
     try family.members.ensureUnusedCapacity(alloc, 1);
-    family.members.appendAssumeCapacity((try lockMember(alloc, store, root_id, started, wait_ms)) orelse return error.SessionNotFound);
+    family.members.appendAssumeCapacity((try lockFamilyMember(alloc, store, root_id, .root, started, wait_ms, problem)) orelse return error.SessionNotFound);
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
     const a = arena.allocator();
@@ -310,7 +566,7 @@ pub fn lockFamily(alloc: Allocator, store: *session_store.Store, root_id: []cons
     for (child_ids.items) |child_id| {
         try family.members.ensureUnusedCapacity(alloc, 1);
         try family.absent.ensureUnusedCapacity(alloc, 1);
-        if (try lockMember(alloc, store, child_id, started, wait_ms)) |locked| {
+        if (try lockFamilyMember(alloc, store, child_id, .subagent, started, wait_ms, problem)) |locked| {
             family.members.appendAssumeCapacity(locked);
         } else family.absent.appendAssumeCapacity(try alloc.dupe(u8, child_id));
     }
@@ -325,14 +581,13 @@ fn readRegistry(alloc: Allocator, a: Allocator, root: *io_mod.VerifiedDir, root_
     const bytes = (try readFileIfPresent(a, &subagent, "children.json", child_state.max_state_bytes + 1)) orelse return null;
     return child_state.parseRegistry(alloc, bytes, root_id) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return problem.set("subagent/children.json {s}", .{describe(a, bytes, err)}),
+        else => return problem.set("subagent/children.json {s}", .{try describe(a, bytes, err)}),
     };
 }
 
 /// The children schema 3's relationship index names, read only when the
-/// root has no `children.json`, as v1's `sessionHasManagedChildren`
-/// (`session_store.zig`) reads it, with v1's own codec. That format keeps
-/// no registry beside it, so v1 itself has no child lines for them. In `a`.
+/// root has no `children.json`, with v1's own codec. That format keeps no
+/// registry beside it, so v1 itself has no child lines for them. In `a`.
 fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *std.ArrayList([]const u8), problem: *Problem) !void {
     var subagent = (try io_mod.openRealDirIfPresent(root, subagent_dir)) orelse return;
     defer subagent.close();
@@ -364,16 +619,42 @@ fn indexedChildren(a: Allocator, root: *io_mod.VerifiedDir, ids: *std.ArrayList(
 
 const subagent_dir = "subagent";
 
+/// `lockMember` for `lockFamily`: a folder others can write sets `problem`
+/// to say which and how to fix it (D61).
+fn lockFamilyMember(alloc: Allocator, store: *session_store.Store, id: []const u8, role: MemberRole, started: i64, wait_ms: u64, problem: *Problem) !?Locked {
+    return lockMember(alloc, store, id, started, wait_ms) catch |err| switch (err) {
+        error.PrivateStatePermissionsUnsupported => {
+            recordUnsafe(store, id, role, problem);
+            return err;
+        },
+        else => err,
+    };
+}
+
 /// One member's lock within what is left of the family's wait; null when
 /// its folder is gone, including when another process converted it and
 /// removed the folder while this one waited for the lock (D61).
 fn lockMember(alloc: Allocator, store: *session_store.Store, id: []const u8, started: i64, wait_ms: u64) !?Locked {
-    var dir = (try openMemberDir(store, id)) orelse return null;
+    const dir = (try openMemberDir(store, id)) orelse return null;
+    return lockOpened(alloc, store, id, dir, started, wait_ms);
+}
+
+/// `lockMember` once `opened`, the member's folder, is open; takes it.
+fn lockOpened(alloc: Allocator, store: *session_store.Store, id: []const u8, opened: io_mod.VerifiedDir, started: i64, wait_ms: u64) !?Locked {
+    var dir = opened;
     errdefer dir.close();
     const spent: u64 = @intCast(@max(io_mod.milliTimestamp() - started, 0));
-    var lock = io_mod.acquireTimedAdvisoryLock(&dir, lock_file, wait_ms -| spent) catch |err| return switch (err) {
-        error.LockBusy => error.SessionBusy,
-        else => err,
+    // An old release left v1's lock files readable by others, as it left
+    // their folders (D61).
+    var lock = io_mod.acquireTimedAdvisoryLockOnOlderFile(&dir, lock_file, wait_ms -| spent) catch |err| switch (err) {
+        error.LockBusy => return error.SessionBusy,
+        // Gone since it was opened here, so its lock file is gone too.
+        error.FileNotFound => {
+            debug_trace.logf("convert", "action=Vanished session={s}", .{id});
+            dir.close();
+            return null;
+        },
+        else => return err,
     };
     errdefer lock.release();
     if (!try stillInPlace(store, id, &dir)) {
@@ -421,7 +702,10 @@ const Step = union(enum) {
 
 const Framed = struct {
     events: []const Event,
-    /// No end piece: v1 closes it as failed on its next writable open.
+    /// Each event's seq, for a compaction's coverage.
+    seqs: []const u64,
+    /// No end piece: converted as an interrupted, failed turn, as v2's own
+    /// reopen keeps one (D1, D77). v1's next writable open discarded it.
     open: bool,
     ts_ms: u64,
 };
@@ -438,6 +722,10 @@ const Compacted = struct {
     /// The member's turn (from 0) the compaction keeps from when that turn
     /// precedes this step; null keeps the turns after it.
     keep_from: ?usize,
+    /// The steps and steering messages of the first kept turn that the
+    /// summary covers, which v1 left out of that turn (D87).
+    keep_tool_steps: usize = 0,
+    keep_steering: usize = 0,
     ts_ms: u64,
 };
 
@@ -447,12 +735,16 @@ pub const Member = struct {
     workspace: []const u8,
     created_ms: u64,
     /// The time v1's listing shows (`session_discovery.zig`), which the
-    /// converted log's newest line keeps (D20).
+    /// converted log's last settings lines keep (D20). The converted session
+    /// lists at its last turn's time, or its created time with no turn (D104).
     listed_ms: u64,
     language: types.ConversationLanguage,
     preferences: session_codec.DurableSessionPreferences,
     title: ?[]const u8,
     permissions: session_permission_state.State,
+    /// True when `permissions.json` could not be read and `permissions`
+    /// holds no rules in its place (`Rules.drop_unreadable`).
+    rules_dropped: bool,
     steps: []const Step,
     turns: usize,
     /// Results an older format kept inline, which v1's migration stores as
@@ -473,14 +765,20 @@ pub const Stored = struct {
     bytes: []const u8,
 };
 
+/// What a read does with saved permission rules it can't read: a
+/// conversion refuses the session, and a salvage copies the conversation
+/// without them (D72).
+pub const Rules = enum { required, drop_unreadable };
+
 /// Reads a locked member read-only. `error.InvalidSessionFormat` with
 /// `problem` set when v1 could not read it either.
-pub fn readMember(gpa: Allocator, store: *session_store.Store, locked: *Locked, problem: *Problem) !Member {
+pub fn readMember(gpa: Allocator, store: *session_store.Store, locked: *Locked, problem: *Problem, rules: Rules) !Member {
     var member: Member = undefined;
     member.arena = .init(gpa);
     errdefer member.arena.deinit();
     const a = member.arena.allocator();
     member.stored = &.{};
+    member.rules_dropped = false;
     member.fingerprint = fingerprintOf(a, &locked.dir) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return problem.set("its folder can't be read ({s})", .{@errorName(err)}),
@@ -494,17 +792,47 @@ pub fn readMember(gpa: Allocator, store: *session_store.Store, locked: *Locked, 
         // A legacy snapshot: v1's older reader reads it whole.
         .too_large => try readOlderFormat(a, store, locked, &member, problem),
         .bytes => |bytes| {
-            if (!(std.json.validate(a, bytes) catch false)) return problem.set("session.json is not valid JSON", .{});
-            if (isConversationMetadata(a, bytes)) {
-                try readConversation(a, locked, bytes, &member, problem);
+            // validate frees its scanner before it returns, so it uses gpa, not
+            // the member arena that keeps what the member holds.
+            if (!(try std.json.validate(gpa, bytes))) return problem.set("session.json is not valid JSON", .{});
+            if (try isConversationMetadata(a, bytes)) {
+                try readConversation(a, locked, bytes, &member, problem, rules);
             } else try readOlderFormat(a, store, locked, &member, problem);
         },
     }
+    member.turns = countTurns(member.steps);
+    return member;
+}
+
+fn countTurns(steps: []const Step) usize {
     var turns: usize = 0;
-    for (member.steps) |step| {
+    for (steps) |step| {
         if (step != .compacted) turns += 1;
     }
-    member.turns = turns;
+    return turns;
+}
+
+/// The start of a damaged root that v1's `fx session recover` keeps (D64),
+/// read by v1's own recovery from the locked folder, as a member to import
+/// under a new id. Errors as `session_store.Store.recoverableState`, and
+/// `error.InvalidSessionFormat` with `problem` set when a kept turn is one
+/// the current format cannot keep.
+pub fn readSalvage(gpa: Allocator, store: *session_store.Store, locked: *Locked, problem: *Problem) !Member {
+    var member: Member = undefined;
+    member.arena = .init(gpa);
+    errdefer member.arena.deinit();
+    const a = member.arena.allocator();
+    member.stored = &.{};
+    member.rules_dropped = false;
+    member.fingerprint = fingerprintOf(a, &locked.dir) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return problem.set("its folder can't be read ({s})", .{@errorName(err)}),
+    };
+    var recoverable = try store.recoverableState(a, &locked.dir, locked.id);
+    member.listed_ms = @intCast(@max(recoverable.state.updated_at_ms, 0));
+    member.title = recoverable.title;
+    try fromState(a, locked, &recoverable.state, "events.jsonl", &member, problem);
+    member.turns = countTurns(member.steps);
     return member;
 }
 
@@ -520,18 +848,21 @@ fn readMetadata(alloc: Allocator, dir: *io_mod.VerifiedDir) !Metadata {
     return if (bytes) |value| .{ .bytes = value } else .missing;
 }
 
-fn isConversationMetadata(a: Allocator, bytes: []const u8) bool {
+fn isConversationMetadata(a: Allocator, bytes: []const u8) Allocator.Error!bool {
     const Probe = struct { schema_version: u64 = 0 };
-    const probe = std.json.parseFromSliceLeaky(Probe, a, bytes, .{ .ignore_unknown_fields = true }) catch return false;
+    const probe = json_decode.parseFromSliceLeaky(Probe, a, bytes, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
     return probe.schema_version == session_codec.session_metadata_schema_version;
 }
 
 /// The current format: `session.json` and `events.jsonl` frames, read as
 /// v1's state load reads them.
-fn readConversation(a: Allocator, locked: *Locked, metadata_bytes: []const u8, member: *Member, problem: *Problem) !void {
+fn readConversation(a: Allocator, locked: *Locked, metadata_bytes: []const u8, member: *Member, problem: *Problem, rules: Rules) !void {
     const metadata = session_codec.decodeSessionMetadata(a, metadata_bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
-        else => return problem.set("session.json {s}", .{describe(a, metadata_bytes, err)}),
+        else => return problem.set("session.json {s}", .{try describe(a, metadata_bytes, err)}),
     };
     const value = metadata.value;
     if (!std.mem.eql(u8, value.id, locked.id)) return problem.set("session.json names another session", .{});
@@ -547,7 +878,14 @@ fn readConversation(a: Allocator, locked: *Locked, metadata_bytes: []const u8, m
         .ultrafast_mode = value.ultrafast_mode orelse false,
     };
     member.title = value.title;
-    member.permissions = try readPermissions(a, &locked.dir, problem);
+    member.permissions = readPermissions(a, &locked.dir, problem) catch |err| switch (rules) {
+        .required => return err,
+        .drop_unreadable => if (err == error.OutOfMemory) return err else dropped: {
+            problem.* = .{};
+            member.rules_dropped = true;
+            break :dropped .{};
+        },
+    };
 
     var frames: FrameReader = .{ .arena = a, .dir = &locked.dir, .id = locked.id, .problem = problem, .builder = .init(a) };
     defer frames.builder.deinit();
@@ -595,9 +933,12 @@ const FrameReader = struct {
     steps: std.ArrayList(Step) = .empty,
     /// The seq of each written turn's last frame, for compaction coverage.
     turn_last_seq: std.ArrayList(u64) = .empty,
-    /// The open turn's events, and the compactions inside it, which go
-    /// before it (`Compacted.keep_from`).
+    /// Where each written turn's step sits in `steps`.
+    turn_steps: std.ArrayList(usize) = .empty,
+    /// The open turn's events and their seqs, and the compactions inside
+    /// it, which go before it (`Compacted.keep_from`).
     open: std.ArrayList(Event) = .empty,
+    open_seqs: std.ArrayList(u64) = .empty,
     open_user_seq: ?u64 = null,
     deferred: std.ArrayList(Step) = .empty,
     compactions: usize = 0,
@@ -609,7 +950,8 @@ const FrameReader = struct {
     /// it rather than be copied.
     fn readAll(reader: *FrameReader) !void {
         const io = io_mod.getIo();
-        var file = reader.dir.dir.openFile(io, "events.jsonl", .{ .follow_symlinks = false }) catch |err| switch (err) {
+        // Never waits on a FIFO or other special file put in its place.
+        var file = io_mod.openExistingReadOnlyRegularFile(reader.dir.dir, "events.jsonl", .no_follow) catch |err| switch (err) {
             error.FileNotFound => return,
             else => return reader.problem.set("events.jsonl can't be opened ({s})", .{@errorName(err)}),
         };
@@ -638,7 +980,7 @@ const FrameReader = struct {
             error.OutOfMemory => return err,
             error.InvalidConversationFrame => return reader.problem.set("events.jsonl line {d} {s}", .{
                 reader.line,
-                if (std.json.validate(reader.arena, std.mem.trimEnd(u8, bytes, "\n")) catch false) "is not a valid event" else "is not valid JSON",
+                if (try std.json.validate(reader.arena, std.mem.trimEnd(u8, bytes, "\n"))) "is not a valid event" else "is not valid JSON",
             }),
         };
         if (envelope.seq != reader.last_seq + 1) return reader.problem.set("events.jsonl line {d} is out of order", .{reader.line});
@@ -662,28 +1004,31 @@ const FrameReader = struct {
                 reader.open_user_seq = seq;
                 var user = value;
                 user.images = try withImages(a, reader.dir, reader.id, value.images, reader.problem);
-                try reader.open.append(a, .{ .user = user });
+                try reader.keep(.{ .user = user }, seq);
             },
             .assistant => |value| {
                 try reader.requireOpen();
                 try reader.builder.appendAssistant(value);
-                try reader.open.append(a, event);
+                try reader.keep(event, seq);
             },
             .tool_call => |value| {
                 try reader.requireOpen();
                 try reader.builder.appendToolCall(value);
-                try reader.open.append(a, event);
+                try reader.keep(event, seq);
             },
             .tool_result => |value| {
                 try reader.requireOpen();
                 try reader.builder.appendToolResult(value);
-                try reader.open.append(a, event);
+                try reader.keep(event, seq);
             },
             .steering => |value| {
                 try reader.requireOpen();
                 try reader.builder.appendSteering(value.text);
-                try reader.open.append(a, event);
+                try reader.keep(event, seq);
             },
+            // v1 logs never hold a context note or runtime context; only a v2
+            // session saves them (D93, D94).
+            .context_note, .runtime_context, .toolbox_menu, .toolbox_noted, .turn_effort, .model_call => return error.InvalidConversationFrame,
             // The builder only checks the turn; its copy lives in the arena.
             .turn_completed => |value| {
                 try reader.requireOpen();
@@ -708,17 +1053,34 @@ const FrameReader = struct {
                         prior += 1;
                     } else if (keep_from == null) keep_from = index;
                 }
+                // The first kept turn can be partly covered: v1 kept its
+                // prompt and the frames after the coverage (D87).
+                const covered: types.ContextHistoryCut = if (keep_from) |index| blk: {
+                    const turn = reader.steps.items[reader.turn_steps.items[index]].framed;
+                    break :blk try coveredSteps(turn.events, turn.seqs, checkpoint.covers_through_seq);
+                } else if (reader.open_user_seq != null)
+                    try coveredSteps(reader.open.items, reader.open_seqs.items, checkpoint.covers_through_seq)
+                else
+                    .{};
                 const step: Step = .{ .compacted = .{
                     .summary = checkpoint.summary,
                     .removed_turn_count = prior,
                     .compaction_count = reader.compactions,
                     .keep_from = keep_from,
+                    .keep_tool_steps = covered.tool_steps,
+                    .keep_steering = covered.steering,
                     .ts_ms = reader.last_ts,
                 } };
-                // Inside a turn it goes before that turn, which v2 keeps whole.
+                // Inside a turn it goes before that turn.
                 if (reader.open_user_seq != null) try reader.deferred.append(a, step) else try reader.steps.append(a, step);
             },
         }
+    }
+
+    /// Adds `event` to the open turn.
+    fn keep(reader: *FrameReader, event: Event, seq: u64) !void {
+        try reader.open.append(reader.arena, event);
+        try reader.open_seqs.append(reader.arena, seq);
     }
 
     fn requireOpen(reader: *const FrameReader) error{InvalidConversationFrame}!void {
@@ -727,9 +1089,15 @@ const FrameReader = struct {
 
     /// Ends the open turn with `event`, its end piece.
     fn end(reader: *FrameReader, event: Event, seq: u64) !void {
-        try reader.open.append(reader.arena, event);
+        try reader.keep(event, seq);
         try reader.flushDeferred();
-        try reader.steps.append(reader.arena, .{ .framed = .{ .events = try reader.open.toOwnedSlice(reader.arena), .open = false, .ts_ms = reader.last_ts } });
+        try reader.turn_steps.append(reader.arena, reader.steps.items.len);
+        try reader.steps.append(reader.arena, .{ .framed = .{
+            .events = try reader.open.toOwnedSlice(reader.arena),
+            .seqs = try reader.open_seqs.toOwnedSlice(reader.arena),
+            .open = false,
+            .ts_ms = reader.last_ts,
+        } });
         try reader.turn_last_seq.append(reader.arena, seq);
         reader.open_user_seq = null;
     }
@@ -749,6 +1117,16 @@ const FrameReader = struct {
             error.OutOfMemory => return err,
             else => return reader.problem.set("recovery.json can't be read ({s})", .{@errorName(err)}),
         };
+        // v1 shows the recovery checkpoint's turn whole, in place of the open
+        // one a compaction inside it covered part of. A compaction that kept
+        // from an earlier turn still leaves out what it covered there.
+        if (checkpoint != null and reader.open_user_seq != null) for (reader.deferred.items) |*step| switch (step.*) {
+            .compacted => |*compacted| if (compacted.keep_from == null) {
+                compacted.keep_tool_steps = 0;
+                compacted.keep_steering = 0;
+            },
+            else => {},
+        };
         try reader.flushDeferred();
         if (reader.open_user_seq == null) {
             if (checkpoint != null) debug_trace.logf("convert", "action=RecoveryDropped session={s} reason=turn_not_open", .{reader.id});
@@ -764,9 +1142,31 @@ const FrameReader = struct {
             try reader.steps.append(a, .{ .whole = .{ .turn = kept.interruptedTurn(), .ts_ms = reader.last_ts } });
             return;
         }
-        try reader.steps.append(a, .{ .framed = .{ .events = try reader.open.toOwnedSlice(a), .open = true, .ts_ms = reader.last_ts } });
+        try reader.steps.append(a, .{ .framed = .{
+            .events = try reader.open.toOwnedSlice(a),
+            .seqs = try reader.open_seqs.toOwnedSlice(a),
+            .open = true,
+            .ts_ms = reader.last_ts,
+        } });
     }
 };
+
+/// How much of a turn a checkpoint summarized: its steps and steering
+/// messages through `coverage`, counted as v1's writer counted them when it
+/// chose that coverage (`session_log.ConversationProgress`).
+fn coveredSteps(events: []const Event, seqs: []const u64, coverage: u64) !types.ContextHistoryCut {
+    var progress: session_log.ConversationProgress = .{};
+    for (events, seqs) |event, seq| {
+        if (seq > coverage) break;
+        try progress.observe(seq, event, null);
+    }
+    // A coverage that ends at a reply with no tool call ends at that reply's
+    // own seq, which the progress counts only once a later frame arrives.
+    if (progress.pending_assistant) |assistant| {
+        if (assistant.seq == coverage) progress.point.tool_steps += 1;
+    }
+    return .{ .tool_steps = progress.point.tool_steps, .steering = progress.point.steering };
+}
 
 /// Schema 3 and the legacy snapshots, through v1's older reader (D61).
 fn readOlderFormat(a: Allocator, store: *session_store.Store, locked: *Locked, member: *Member, problem: *Problem) !void {
@@ -774,13 +1174,21 @@ fn readOlderFormat(a: Allocator, store: *session_store.Store, locked: *Locked, m
         error.OutOfMemory => return err,
         else => return problem.set("session.json can't be read in any format this fx knows ({s})", .{@errorName(err)}),
     };
-    const state = &detail.state;
+    member.listed_ms = @intCast(@max(detail.summary.updated_at_ms, 0));
+    member.title = detail.summary.title;
+    // Schema 3 keeps its history in its log, a legacy session in its
+    // snapshot.
+    const history_file: []const u8 = if (locked.dir.dir.statFile(io_mod.getIo(), "authority.json", .{ .follow_symlinks = false })) |_| "events.jsonl" else |_| "session.json";
+    try fromState(a, locked, &detail.state, history_file, member, problem);
+}
+
+/// Fills `member` from a v1 state as v1's migration leaves it. `history_file`
+/// names the file its turns came from, for a refusal.
+fn fromState(a: Allocator, locked: *Locked, state: *session_codec.DurableSessionState, history_file: []const u8, member: *Member, problem: *Problem) !void {
     member.workspace = state.workspace_root;
     member.created_ms = @intCast(@max(state.created_at_ms, 0));
-    member.listed_ms = @intCast(@max(detail.summary.updated_at_ms, 0));
     member.language = state.conversation_language;
     member.preferences = state.preferences;
-    member.title = detail.summary.title;
     member.permissions = state.permission_state;
     if (state.permission_state.version != session_permission_state.schema_version) {
         member.permissions = session_permission_state.migrateV1ToV2(a, state.permission_state) catch |err| switch (err) {
@@ -788,16 +1196,12 @@ fn readOlderFormat(a: Allocator, store: *session_store.Store, locked: *Locked, m
             else => return problem.set("permissions can't be migrated ({s})", .{@errorName(err)}),
         };
     }
-    // As v1's migration leaves it (`session_log.zig`
-    // `importLegacySnapshotStateWithOps`): a history-only checkpoint kept as
-    // an interrupted turn, the rest dropped; empty file evidence dropped;
-    // each result kept inline stored under v1's handle.
+    // As v1's migration of an older format left it: a history-only
+    // checkpoint kept as an interrupted turn, the rest dropped; empty file
+    // evidence dropped; each result kept inline stored under v1's handle.
     if (!try state.archive_legacy_recovery(a) and state.recovery_checkpoint != null)
         debug_trace.logf("convert", "action=RecoveryDropped session={s} reason=older_format", .{locked.id});
     _ = try session_log.discardEmptyLegacyFileEvidence(a, state.history);
-    // Schema 3 keeps its history in its log, a legacy session in its
-    // snapshot.
-    const history_file: []const u8 = if (locked.dir.dir.statFile(io_mod.getIo(), "authority.json", .{ .follow_symlinks = false })) |_| "events.jsonl" else |_| "session.json";
     var stored: std.ArrayList(Stored) = .empty;
     var steps: std.ArrayList(Step) = .empty;
     const ts_floor: u64 = member.created_ms;
@@ -879,12 +1283,19 @@ fn turnTime(turn: types.HistoryTurn) u64 {
 /// them (D44), since its v1 folder goes once the conversion lands. One
 /// whose file is gone keeps its path, as v1 shows a lost snapshot; one that
 /// cannot be read refuses the member, `problem` set, so its v1 folder
-/// stays. In `a`.
+/// stays. One the oldest format saved as only its file's path is captured
+/// from that file, or left out (D82). In `a`.
 fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []const types.ImageAttachment, problem: *Problem) ![]types.ImageAttachment {
-    const copy = try a.dupe(types.ImageAttachment, images);
-    for (copy) |*image| {
+    var kept: std.ArrayList(types.ImageAttachment) = try .initCapacity(a, images.len);
+    for (images) |source| {
+        var image = source;
+        if (image.inline_data == null and image.snapshot_path == null) {
+            if (try capturePathOnly(a, id, &image)) kept.appendAssumeCapacity(image);
+            continue;
+        }
+        defer kept.appendAssumeCapacity(image);
         if (image.inline_data != null) continue;
-        const leaf = snapshotLeaf(image.snapshot_path orelse continue, id) orelse continue;
+        const leaf = snapshotLeaf(image.snapshot_path.?, id) orelse continue;
         const bytes = blk: {
             var images_dir = (io_mod.openRealDirIfPresent(dir, "images") catch |err|
                 return problem.set("images can't be opened ({s})", .{@errorName(err)})) orelse break :blk null;
@@ -900,7 +1311,27 @@ fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []
         };
         image.snapshot_path = null;
     }
-    return copy;
+    return kept.items;
+}
+
+/// An image the oldest format saved as only its file's path, captured from
+/// that file once as v1's resume did (`repair_legacy_image_snapshots`):
+/// false when it can't be, and the prompt goes on without it, as in v1
+/// (D82). In `a`.
+fn capturePathOnly(a: Allocator, id: []const u8, image: *types.ImageAttachment) !bool {
+    const folder = try image_attachments.createTempSnapshotDir(a);
+    defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), folder) catch |err|
+        debug_trace.logf("convert", "action=ImageCaptureLeftover session={s} err={s}", .{ id, @errorName(err) });
+    image_attachments.captureImageSnapshot(a, image, folder) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => {
+            debug_trace.logf("convert", "action=ImageDropped session={s} image={d} err={s}", .{ id, image.id, @errorName(err) });
+            return false;
+        },
+    };
+    try image_attachments.inlineCapturedSnapshot(a, image);
+    image.snapshot_path = null;
+    return true;
 }
 
 const max_image_bytes = 64 * 1024 * 1024;
@@ -940,12 +1371,12 @@ pub fn fingerprintOf(a: Allocator, dir: *io_mod.VerifiedDir) ![64]u8 {
         } else false;
         if (!skip) try names.append(a, try a.dupe(u8, entry.name));
     }
-    std.mem.sort([]const u8, names.items, {}, lessThan);
+    sort_utils.sort([]const u8, names.items, {}, lessThan);
     for ([_][]const u8{ "subagent/children.json", "client/system-prompt.txt", "client/mcp-tool-identities.json" }) |name| try names.append(a, name);
     var hash = std.crypto.hash.sha2.Sha256.init(.{});
     var buffer: [64 * 1024]u8 = undefined;
     for (names.items) |name| {
-        var file = dir.dir.openFile(io, name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, name, .no_follow) catch |err| switch (err) {
             error.FileNotFound => continue,
             else => return err,
         };
@@ -1042,7 +1473,7 @@ pub fn emptyTrash(alloc: Allocator, store: *session_store.Store) void {
 // Helpers
 
 fn readFileIfPresent(a: Allocator, dir: *io_mod.VerifiedDir, name: []const u8, max_bytes: usize) !?[]u8 {
-    var file = dir.dir.openFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch |err| switch (err) {
+    var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => return err,
     };
@@ -1051,9 +1482,51 @@ fn readFileIfPresent(a: Allocator, dir: *io_mod.VerifiedDir, name: []const u8, m
 }
 
 /// The reason a file failed to decode, for `Problem`.
-fn describe(a: Allocator, bytes: []const u8, err: anyerror) []const u8 {
-    if (!(std.json.validate(a, bytes) catch false)) return "is not valid JSON";
+fn describe(a: Allocator, bytes: []const u8, err: anyerror) Allocator.Error![]const u8 {
+    if (!try std.json.validate(a, bytes)) return "is not valid JSON";
     return @errorName(err);
+}
+
+test "a checkpoint inside a turn covers that turn's steps and steering as v1's writer counted them (D87)" {
+    const result = struct {
+        fn of(id: []const u8) Event {
+            return .{ .tool_result = .{ .call_id = id, .tool_name = "shell", .status = .success, .artifact_ref = "", .stored_bytes = 0, .completeness = .complete } };
+        }
+    };
+    const events = [_]Event{
+        .{ .user = .{ .text = "go" } },
+        .{ .assistant = .{ .text = "plan" } },
+        .{ .tool_call = .{ .call_id = "c1", .tool_name = "shell", .arguments_json = "{}" } },
+        result.of("c1"),
+        .{ .steering = .{ .text = "faster" } },
+        .{ .assistant = .{ .text = "a reply with no tool call" } },
+        .{ .assistant = .{ .text = "then one more" } },
+        .{ .tool_call = .{ .call_id = "c2", .tool_name = "shell", .arguments_json = "{}" } },
+        result.of("c2"),
+    };
+    const seqs = [_]u64{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    // Each coverage v1's writer can choose: a step's last result, a
+    // steering message, and a reply with no tool call, at its own seq.
+    try std.testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 1 }, try coveredSteps(&events, &seqs, 4));
+    try std.testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 1, .steering = 1 }, try coveredSteps(&events, &seqs, 5));
+    try std.testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 2, .steering = 1 }, try coveredSteps(&events, &seqs, 6));
+    try std.testing.expectEqual(types.ContextHistoryCut{ .tool_steps = 3, .steering = 1 }, try coveredSteps(&events, &seqs, 9));
+}
+
+test "a member folder another process removes after it is opened and before it is locked is gone, not an error (D61)" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1memberid01");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    const opened = (try openMemberDir(&store, "v1memberid01")).?;
+    // The other process's conversion removes the folder.
+    try tmp.dir.deleteTree(io, ".fx/sessions/v1memberid01");
+    try std.testing.expectEqual(@as(?Locked, null), try lockOpened(alloc, &store, "v1memberid01", opened, io_mod.milliTimestamp(), 0));
 }
 
 test "an older turn the current event format cannot keep names its file, turn and cause" {
@@ -1066,4 +1539,447 @@ test "an older turn the current event format cannot keep names its file, turn an
     try std.testing.expectEqualStrings("events.jsonl turn 3 has a prompt that is not valid UTF-8, which the current format can't keep", problem.text());
     const fine: types.HistoryTurn = .{ .assistant = .{ .user = .{ .text = @constCast("fine") }, .assistant = @constCast("answer") } };
     try requireKeepable(arena.allocator(), fine, "events.jsonl", 1, &problem);
+}
+
+test "a v1 child's parent is read only from a JSON string" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const Case = struct { id: []const u8, owner: []const u8, parent: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .id = "v1textchild1", .owner = "{\"parent_id\":\"v1parent1\"}", .parent = "v1parent1" },
+        // The same id as an array of numbers, which no fx writes.
+        .{ .id = "v1textchild2", .owner = "{\"parent_id\":[118,49,112,97,114,101,110,116,49]}", .parent = null },
+    };
+    for (cases) |case| {
+        const folder = try alloc.print(".fx/sessions/{s}", .{case.id});
+        defer alloc.free(folder);
+        const subagent = try alloc.print("{s}/subagent", .{folder});
+        defer alloc.free(subagent);
+        try tmp.dir.createDirPath(io, subagent);
+        inline for (.{ .{ "session.json", "{\"subagent_child\":true}" }, .{ "subagent/owner.json", "" } }) |file| {
+            const path = try alloc.print("{s}/{s}", .{ folder, file[0] });
+            defer alloc.free(path);
+            var handle = try tmp.dir.createFile(io, path, .{});
+            defer handle.close(io);
+            try handle.writeStreamingAll(io, if (file[1].len > 0) file[1] else case.owner);
+        }
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    for (cases) |case| {
+        const parent = try parentOf(&store, alloc, case.id);
+        defer if (parent) |value| alloc.free(value);
+        if (case.parent) |want| try std.testing.expectEqualStrings(want, parent.?) else try std.testing.expect(parent == null);
+    }
+}
+
+test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory on parse OOM" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1oomchild1/subagent");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oomchild1/session.json", .{});
+        defer file.close(io);
+        // Deep nesting forces std.json.Scanner to allocate its bitstack on the heap.
+        try file.writeStreamingAll(io, "{\"subagent_child\":true,\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oomchild1/subagent/owner.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"parent_id\":\"v1parent1\",\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+
+    // kindOf must propagate OOM from parseFromSlice instead of falling back to .root.
+    var kind_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const res = kindOf(&store, failing.allocator(), "v1oomchild1");
+        if (!failing.has_induced_failure) {
+            _ = try res;
+            break;
+        }
+        if (res) |_| {
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            kind_oom = true;
+        }
+    }
+    try std.testing.expect(kind_oom);
+
+    // parentOf must propagate OOM from parseFromSliceLeaky instead of returning null.
+    var parent_oom = false;
+    fail_index = 0;
+    while (fail_index < 64) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const res = parentOf(&store, failing.allocator(), "v1oomchild1");
+        if (!failing.has_induced_failure) {
+            if (try res) |p| failing.allocator().free(p);
+            break;
+        }
+        if (res) |maybe_p| {
+            if (maybe_p) |p| failing.allocator().free(p);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            parent_oom = true;
+        }
+    }
+    try std.testing.expect(parent_oom);
+
+    var meta_failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        isConversationMetadata(
+            meta_failing.allocator(),
+            "{\"schema_version\":1,\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}",
+        ),
+    );
+    try std.testing.expect(meta_failing.has_induced_failure);
+}
+
+test "FXC-2450: readMember returns OutOfMemory when validating session.json runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1oommember1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oommember1/session.json", .{});
+        defer file.close(io);
+        // Unclosed nesting: validate's bit stack grows several times on gpa.
+        const prefix = "{\"pad\":";
+        const depth = 60_000;
+        var session: [prefix.len + depth]u8 = undefined;
+        @memcpy(session[0..prefix.len], prefix);
+        @memset(session[prefix.len..], '[');
+        try file.writeStreamingAll(io, &session);
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+    const opened = (try openMemberDir(&store, "v1oommember1")).?;
+    var locked = (try lockOpened(alloc, &store, "v1oommember1", opened, io_mod.milliTimestamp(), 0)).?;
+    defer releaseLocked(alloc, &locked);
+
+    var problem: Problem = .{};
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        const res = readMember(failing.allocator(), &store, &locked, &problem, .required);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("session.json is not valid JSON", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2589: kindProblem never blames invalid JSON when its JSON check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1oomkind1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1oomkind1/session.json", .{});
+        defer file.close(io);
+        // Closed nesting: valid JSON that no format reads, and validate's bit
+        // stack allocates on the way down.
+        const depth = 64;
+        var session: [9 + 2 * depth]u8 = undefined;
+        @memcpy(session[0..7], "{\"pad\":");
+        @memset(session[7 .. 7 + depth], '[');
+        session[7 + depth] = '1';
+        @memset(session[8 + depth .. 8 + 2 * depth], ']');
+        session[8 + 2 * depth] = '}';
+        try file.writeStreamingAll(io, &session);
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try session_store.Store.initReadOnlyFromHome(alloc, home, "/");
+    defer store.deinit(alloc);
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        // The failing allocator wraps the leak-checking one directly, so a leak
+        // in kindProblem on any path fails the test.
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
+        var problem: Problem = .{};
+        try std.testing.expectError(
+            error.InvalidSessionFormat,
+            kindProblem(&store, failing.allocator(), "v1oomkind1", error.InvalidSessionFormat, &problem),
+        );
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings("session.json can't be read in any format this fx knows (InvalidSessionFormat)", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expect(std.mem.find(u8, problem.text(), "not valid JSON") == null);
+        try std.testing.expect(std.mem.find(u8, problem.text(), "OutOfMemory") != null);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var problem: Problem = .{};
+    var dir: io_mod.VerifiedDir = undefined;
+    // Deep nesting makes std.json.validate allocate its bitstack. The line
+    // never closes, so it is not valid JSON.
+    const line = "{\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1";
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 128) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var reader = FrameReader{
+            .arena = failing.allocator(),
+            .dir = &dir,
+            .id = "v1oomframe1",
+            .problem = &problem,
+            .builder = undefined,
+            .line = 1,
+        };
+        const res = reader.frame(line);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("events.jsonl line 1 is not valid JSON", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and runs out of memory cleanly" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var problem: Problem = .{};
+    var dir: io_mod.VerifiedDir = undefined;
+    // Closed nesting of 64 arrays: valid JSON with no event fields, and std.json.validate allocates its bitstack.
+    const depth = 64;
+    var line: [9 + 2 * depth]u8 = undefined;
+    @memcpy(line[0..7], "{\"pad\":");
+    @memset(line[7 .. 7 + depth], '[');
+    line[7 + depth] = '1';
+    @memset(line[8 + depth .. 8 + 2 * depth], ']');
+    line[8 + 2 * depth] = '}';
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        var reader = FrameReader{
+            .arena = failing.allocator(),
+            .dir = &dir,
+            .id = "v1oomframe2",
+            .problem = &problem,
+            .builder = undefined,
+            .line = 1,
+        };
+        const res = reader.frame(&line);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectError(error.InvalidSessionFormat, res);
+            try std.testing.expectEqualStrings("events.jsonl line 1 is not a valid event", problem.text());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+test "FXC-2575: describe returns OutOfMemory when the JSON check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    // Closed nesting of 64 arrays: valid JSON, and std.json.validate allocates its bitstack.
+    const depth = 64;
+    var bytes: [9 + 2 * depth]u8 = undefined;
+    @memcpy(bytes[0..7], "{\"pad\":");
+    @memset(bytes[7 .. 7 + depth], '[');
+    bytes[7 + depth] = '1';
+    @memset(bytes[8 + depth .. 8 + 2 * depth], ']');
+    bytes[8 + 2 * depth] = '}';
+
+    var saw_oom = false;
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 512) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        const res: anyerror![]const u8 = describe(failing.allocator(), &bytes, error.InvalidSessionFormat);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings("InvalidSessionFormat", try res);
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, res);
+        saw_oom = true;
+    }
+    try std.testing.expect(saw_oom);
+    try std.testing.expect(saw_non_oom);
+}
+
+/// Fails only the allocation at `target`, so a later allocation cannot hide
+/// which call site swallowed the failure.
+const SingleFailAt = struct {
+    backing: Allocator,
+    target: usize,
+    calls: usize = 0,
+    induced: bool = false,
+
+    fn allocator(self: *@This()) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = allocFn, .resize = resizeFn, .remap = remapFn, .free = freeFn } };
+    }
+    fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const idx = self.calls;
+        self.calls += 1;
+        if (idx == self.target) {
+            self.induced = true;
+            return null;
+        }
+        return self.backing.rawAlloc(len, alignment, ret_addr);
+    }
+    fn resizeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.backing.rawResize(mem, alignment, new_len, ret_addr);
+    }
+    fn remapFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        return self.backing.rawRemap(mem, alignment, new_len, ret_addr);
+    }
+    fn freeFn(ctx: *anyopaque, mem: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        self.backing.rawFree(mem, alignment, ret_addr);
+    }
+};
+
+test "FXC-2254: strayChildren returns OutOfMemory when child kindOf fails with OOM" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1straykind1");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1straykind1/session.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"subagent_child\":true,\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var saw_oom = false;
+    var target: usize = 0;
+    while (target < 128) : (target += 1) {
+        var fail_at = SingleFailAt{ .backing = alloc, .target = target };
+        var complete = false;
+        const res = strayChildren(fail_at.allocator(), home, null, &complete);
+        if (!fail_at.induced) {
+            const strays = try res;
+            defer {
+                for (strays) |stray| stray.deinit(fail_at.allocator());
+                fail_at.allocator().free(strays);
+            }
+            try std.testing.expectEqual(@as(usize, 1), strays.len);
+            try std.testing.expect(complete);
+            break;
+        }
+        if (res) |strays| {
+            for (strays) |stray| stray.deinit(fail_at.allocator());
+            fail_at.allocator().free(strays);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
+}
+
+test "FXC-2254: strayChildren returns OutOfMemory when parent kindOf fails with OOM" {
+    const alloc = testing_allocator.no_resize;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1straychild2/subagent");
+    try tmp.dir.createDirPath(io, ".fx/sessions/v1strayparent2");
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1straychild2/session.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"subagent_child\":true}");
+    }
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1straychild2/subagent/owner.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"parent_id\":\"v1strayparent2\"}");
+    }
+    {
+        var file = try tmp.dir.createFile(io, ".fx/sessions/v1strayparent2/session.json", .{});
+        defer file.close(io);
+        try file.writeStreamingAll(io, "{\"pad\":[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]}");
+    }
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var saw_oom = false;
+    var target: usize = 0;
+    while (target < 128) : (target += 1) {
+        var fail_at = SingleFailAt{ .backing = alloc, .target = target };
+        var complete = false;
+        const res = strayChildren(fail_at.allocator(), home, null, &complete);
+        if (!fail_at.induced) {
+            const strays = try res;
+            defer {
+                for (strays) |stray| stray.deinit(fail_at.allocator());
+                fail_at.allocator().free(strays);
+            }
+            try std.testing.expectEqual(@as(usize, 0), strays.len);
+            try std.testing.expect(complete);
+            break;
+        }
+        if (res) |strays| {
+            for (strays) |stray| stray.deinit(fail_at.allocator());
+            fail_at.allocator().free(strays);
+            return error.TestUnexpectedResult;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            saw_oom = true;
+        }
+    }
+    try std.testing.expect(saw_oom);
 }

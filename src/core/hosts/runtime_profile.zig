@@ -1,4 +1,5 @@
 const std = @import("std");
+const host_target = @import("target.zig");
 
 pub const Profile = struct {
     cooperative_agent: bool,
@@ -7,6 +8,8 @@ pub const Profile = struct {
     native_auth: bool,
     file_index: bool,
     mcp: bool,
+    hooks: bool,
+    mods: bool,
     subagents: bool,
     auto_upgrade: bool,
     skills: bool,
@@ -37,6 +40,8 @@ pub const native = Profile{
     .native_auth = true,
     .file_index = true,
     .mcp = true,
+    .hooks = true,
+    .mods = true,
     .subagents = true,
     .auto_upgrade = true,
     .skills = true,
@@ -56,10 +61,13 @@ pub const native = Profile{
 pub const wasm = Profile{
     .cooperative_agent = true,
     .durable_sessions = false,
-    .profile_usage = false,
+    // `/usage` reads through the JS host's fetch.
+    .profile_usage = true,
     .native_auth = false,
     .file_index = false,
     .mcp = false,
+    .hooks = false,
+    .mods = false,
     .subagents = false,
     .auto_upgrade = false,
     .skills = false,
@@ -75,6 +83,8 @@ pub const wasm = Profile{
     .js_host_url_open = true,
     .js_host_workspace = true,
 };
+
+pub const host: Profile = if (host_target.is_wasm) wasm else native;
 
 test "apps without a host profile retain native capabilities" {
     const App = struct {};

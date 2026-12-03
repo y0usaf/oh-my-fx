@@ -4,12 +4,15 @@
 // smallest example of one.
 //
 //   node sdk/tests/test-durable-core.mjs [memory|local|world|queue]
+//
+// LIBFX_TEST_ONLY=<part of a name> runs only the tests whose names contain it.
 import { strict as assert } from "node:assert";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { createDurableAgentFactory, foldSessionLog, memory, wakeHandler } from "../durable.js";
+import { createDurableAgentFactory, extendLogView, foldSessionLog, handoffEntries, memory, wakeHandler } from "../durable.js";
 import { world } from "../durable/world.mjs";
+import { burstHarness, burstWord, slowChunkWrites, watchStreamWrites } from "./ui-order-fixtures.mjs";
 
 const durabilityKind = process.argv[2] || "memory";
 const { local } = durabilityKind === "local" ? await import("../durable/local.mjs") : {};
@@ -19,6 +22,9 @@ const { appWorldAt, closeAppWorlds } = durabilityKind === "world" ? await import
 // whether a worker lives, so leases are held without renewals; see
 // queue-world.mjs.
 const { queueWorldAt, closeQueueWorlds } = durabilityKind === "world" || durabilityKind === "queue" ? await import("./queue-world.mjs") : {};
+// "world" also restarts an app whose World recovers its runs at startup; see
+// restarted-world.mjs.
+const { restartedWorldAt } = durabilityKind === "world" ? await import("./restarted-world.mjs") : {};
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const dirs = [];
@@ -36,16 +42,33 @@ const stopping = new Set(["halting"]);
 // stops right after the turn's end lands.
 const doomed = "doomed";
 const stopsAfterEnd = new Set(["omega"]);
+// An input whose engine dies on each of its first two starts, then answers
+// with the crash-loop guard's error, as fx does on the third crash.
+const crashing = "crashing";
+const crashStarts = new Map();
+// How many times a harness was asked to resume a turn, and for each resume
+// its turn and whether the resume followed a deadline cut-off.
+const resumes = { count: 0, calls: [] };
+// An input whose step is cut off at the deadline each time it runs. Its
+// harness counts a crash for each resume that does not follow a cut-off, as
+// fx counts a death, and the third ends the turn with the guard's error.
+const cutting = "cutting";
+const crashedResumes = new Map();
 // An input whose engine stops each time it continues its started turn unless
 // the turn is being cancelled, one whose engine stops even then, and one
 // whose end record is still landing when its engine stops.
 const brittle = "brittle";
 const shattered = "shattered";
 const endsLate = new Set(["late"]);
-// How many engines the scripted harness opened, and how long each takes to
-// close.
+// An input whose turn ends with an error whose message is not ASCII.
+const faulting = "faulty";
+const faultMessage = "ünïcode 😀 中 failed";
+// How many engines the scripted harness opened and closed, how long each
+// takes to close, and a promise each open waits for while a test holds it.
 const opened = { count: 0 };
+const closed = { count: 0 };
 const closeDelay = { ms: 0 };
+const openHold = { until: null };
 const harnessStopped = (message) => Object.assign(new Error(message), { code: "FX_HARNESS_STOPPED" });
 // Steps that wait until a test lets them go, by text.
 const holds = new Map();
@@ -59,6 +82,7 @@ function scriptedHarness({ steps = 3 } = {}) {
   return () => ({
     async open({ store }) {
       opened.count += 1;
+      if (openHold.until) await openHold.until;
       const loaded = await store.load();
       const records = loaded.journal.map((record) => JSON.parse(decoder.decode(record.data)));
       let handedOff = false;
@@ -77,17 +101,27 @@ function scriptedHarness({ steps = 3 } = {}) {
         }
         return null;
       };
-      const run = (turnId, input, yieldAt) => scriptedTurn(async (push, signal) => {
-        try {
-          return await steps_(turnId, input, yieldAt, push, signal);
-        } catch (error) {
-          // A cancel ends the turn; a handoff, or an engine that stopped,
-          // stores nothing more.
-          if (signal.aborted && !handedOff && error?.code !== "FX_HARNESS_STOPPED") await append({ turnId, end: true }, [{ end: true }]).catch(() => {});
-          throw error;
+      const run = (turnId, input, yieldAt) => {
+        const asked = { yield: false };
+        return scriptedTurn(async (push, signal) => {
+          try {
+            return await steps_(turnId, input, yieldAt, push, signal, asked);
+          } catch (error) {
+            // A cancel ends the turn; a handoff, or an engine that stopped,
+            // stores nothing more.
+            if (signal.aborted && !handedOff && error?.code !== "FX_HARNESS_STOPPED") await append({ turnId, end: true }, [{ end: true }]).catch(() => {});
+            throw error;
+          }
+        }, () => { handedOff = true; }, () => { asked.yield = true; });
+      };
+      const steps_ = async (turnId, input, yieldAt, push, signal, asked) => {
+        if (input === crashing) {
+          const starts = (crashStarts.get(turnId) ?? 0) + 1;
+          crashStarts.set(turnId, starts);
+          if (starts <= 2) throw harnessStopped("the engine exited mid-turn");
+          await append({ turnId, end: true }, [{ end: true }]);
+          throw Object.assign(new Error("This turn crashed fx three times, so fx stopped it. Send a message to go on."), { code: "crash_loop" });
         }
-      }, () => { handedOff = true; });
-      const steps_ = async (turnId, input, yieldAt, push, signal) => {
         if (input === brittle || input === shattered) {
           // The engine dies at its next model request, which a cancel that
           // arrives first avoids, as fx's kernel does.
@@ -95,9 +129,13 @@ function scriptedHarness({ steps = 3 } = {}) {
           if (input === brittle && signal.aborted) throw new Error("aborted");
           throw harnessStopped("the engine exited mid-turn");
         }
+        if (input === faulting) {
+          await append({ turnId, end: true }, [{ end: true }]);
+          return { stopReason: "error", error: { name: "Error", message: faultMessage } };
+        }
         let first = true;
         for (let step = turnOf(turnId).length; step < steps; step += 1) {
-          if (!first && yieldAt !== undefined && Date.now() >= yieldAt) {
+          if (!first && (asked.yield || (yieldAt !== undefined && Date.now() >= yieldAt))) {
             await append({ turnId, yield: true }, [{ yield: true }]);
             return { stopReason: "yielded" };
           }
@@ -143,8 +181,19 @@ function scriptedHarness({ steps = 3 } = {}) {
           const started = append({ turnId, start: true, input }, [{ start: turnId }]);
           return chain(started, () => run(turnId, input, yieldAt));
         },
-        resume({ yieldAt } = {}) {
+        resume({ yieldAt, afterCutoff, rerun } = {}) {
+          resumes.count += 1;
           const open = openTurn();
+          resumes.calls.push({ turnId: open.id, afterCutoff: afterCutoff === true });
+          if (open.input === cutting && afterCutoff !== true) crashedResumes.set(open.id, (crashedResumes.get(open.id) ?? 0) + 1);
+          if ((crashedResumes.get(open.id) ?? 0) >= 3) return crashLoopTurn(open.id, append);
+          // Cut off three times in a row, the turn's step is not run again: it ends cancelled.
+          if (open.input === cutting && rerun === false) {
+            return scriptedTurn(async () => {
+              await append({ turnId: open.id, end: true }, [{ end: true }]);
+              return { stopReason: "cancelled" };
+            }, () => {});
+          }
           return run(open.id, open.input, yieldAt);
         },
         get openTurn() {
@@ -159,15 +208,24 @@ function scriptedHarness({ steps = 3 } = {}) {
         close: async () => {
           await Promise.allSettled([...landing]);
           if (closeDelay.ms > 0) await sleep(closeDelay.ms);
+          closed.count += 1;
         },
       };
     },
   });
 }
 
+// A turn that ends with the crash-loop guard's error, as the engine answers it.
+function crashLoopTurn(turnId, append) {
+  return scriptedTurn(async () => {
+    await append({ turnId, end: true }, [{ end: true }]);
+    throw Object.assign(new Error("This turn crashed fx three times, so fx stopped it. Send a message to go on."), { code: "crash_loop" });
+  }, () => {});
+}
+
 // A turn: its events as an async iterable, its `result`, and `cancel()`; a
 // handoff stops it and stores nothing more.
-function scriptedTurn(body, onHandoff) {
+function scriptedTurn(body, onHandoff, onYield = () => {}) {
   const queue = [];
   let wake = null;
   let finished = false;
@@ -176,7 +234,7 @@ function scriptedTurn(body, onHandoff) {
   const result = body((event) => { queue.push(event); wake?.(); }, controller.signal)
     .catch((error) => {
       // A stopped harness is not a turn's outcome; it reaches the core as is.
-      if (error?.code === "FX_HARNESS_STOPPED") throw error;
+      if (error?.code === "FX_HARNESS_STOPPED" || error?.code === "crash_loop") throw error;
       return cancelled ? { stopReason: "cancelled" } : { stopReason: "error", error: { name: "Error", message: String(error?.message ?? error) } };
     })
     .finally(() => { finished = true; wake?.(); });
@@ -184,6 +242,7 @@ function scriptedTurn(body, onHandoff) {
   return {
     result,
     steer: async () => {},
+    yield: async () => { onYield(); },
     cancel(options = {}) {
       if (options.reason === "handoff") onHandoff();
       cancelled = true;
@@ -210,6 +269,7 @@ function chain(before, next) {
   return {
     result,
     steer: async (...args) => (await ready).steer(...args),
+    yield: () => ready.then((value) => value.yield?.(), () => {}),
     // A turn whose start was refused has nothing to cancel.
     cancel: (options) => { ready.then((value) => value.cancel(options), () => {}); },
     async *[Symbol.asyncIterator]() { yield* await ready; },
@@ -234,6 +294,12 @@ async function durabilityFor(options = {}) {
   if (durabilityKind === "memory") return memory(options);
   const dir = await mkdtemp(join(tmpdir(), "libfx-core-"));
   dirs.push(dir);
+  return durabilityAt(dir, options);
+}
+
+// A durability of this run's kind on `dir`: each call is another server on
+// the same store.
+async function durabilityAt(dir, options = {}) {
   // A queue-held lease needs a deadline: a function's, ten minutes away.
   if (durabilityKind === "queue") return (await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000, ...options })).durability;
   return durabilityKind === "world" ? appWorldAt(dir, options) : local({ dir, ...options });
@@ -247,6 +313,7 @@ async function textOf(turn) {
 
 async function readLines(stream, count, quietMs = 300) {
   const reader = stream.getReader();
+  const streamDecoder = new TextDecoder();
   let buffered = "";
   const lines = [];
   while (lines.length < count) {
@@ -255,7 +322,7 @@ async function readLines(stream, count, quietMs = 300) {
     const { value, done } = await Promise.race([reader.read(), quiet]);
     clearTimeout(timer);
     if (done) break;
-    buffered += decoder.decode(value, { stream: true });
+    buffered += streamDecoder.decode(value, { stream: true });
     for (let index = buffered.indexOf("\n"); index >= 0; index = buffered.indexOf("\n")) {
       lines.push(JSON.parse(buffered.slice(0, index)));
       buffered = buffered.slice(index + 1);
@@ -296,6 +363,41 @@ test("a turn longer than the time limit continues in the next delivery, each ste
   await agent.close();
 });
 
+test("a duration must be one a timer can wait", async () => {
+  // setTimeout and setInterval run a longer delay at once: each step would be
+  // cut off as it starts, and a worker would poll or renew without pause.
+  const longest = 2 ** 31 - 1;
+  assert.throws(() => memory({ maxDurationMs: longest + 1 }), { name: "TypeError", message: `memory() maxDurationMs must be at most ${longest}` });
+  for (const key of ["maxDurationMs", "pollMs", "leaseMs"]) {
+    assert.throws(() => world(() => ({}), { [key]: longest + 1 }), { name: "TypeError", message: `world() ${key} must be at most ${longest}` }, key);
+    assert.doesNotThrow(() => world(() => ({}), { [key]: longest }), key);
+  }
+  const deadlines = [];
+  const agent = createAgent({ durability: await durabilityFor({ maxDurationMs: longest }), onEvent: (event) => { if (event.type === "session.deadline") deadlines.push(event); } });
+  const { text, result } = await textOf(agent.session().prompt("zenith", { messageId: "turn-zenith" }));
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(text, "zenith-0 zenith-1 zenith-2");
+  assert.deepEqual(deadlines, [], "the longest time limit cuts no step off");
+  await agent.close();
+});
+
+if (durabilityKind === "world" || durabilityKind === "queue") {
+  test("a World deadline further off than a timer can wait cuts no step off", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-core-"));
+    dirs.push(dir);
+    const durability = await durabilityAt(dir);
+    const thirtyDaysMs = 30 * 24 * 60 * 60 * 1000;
+    durability.world().getRuntimeDeadline = async () => new Date(Date.now() + thirtyDaysMs);
+    const deadlines = [];
+    const agent = createAgent({ durability, onEvent: (event) => { if (event.type === "session.deadline") deadlines.push(event); } });
+    const { text, result } = await textOf(agent.session().prompt("nadir", { messageId: "turn-nadir" }));
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "nadir-0 nadir-1 nadir-2");
+    assert.deepEqual(deadlines, [], "a deadline 30 days off cuts no step off");
+    await agent.close();
+  });
+}
+
 test("a step cut off at the deadline continues in the next delivery", async () => {
   const agent = createAgent({ durability: await durabilityFor() });
   const session = agent.session();
@@ -312,6 +414,161 @@ test("a step cut off at the deadline continues in the next delivery", async () =
   assert.equal(result.stopReason, "end_turn");
   assert.equal(text, "gamma-0 gamma-1 gamma-2");
   assert.deepEqual(ran.slice(before), ["turn-g:0", "turn-g:1", "turn-g:2"], "the cut-off step ran once, in the next delivery");
+  await agent.close();
+});
+
+// local() keeps each World's queue in its process, so a message that comes back
+// stays with the agent that handed off; a resume continues the turn there (next test).
+if (durabilityKind !== "local") {
+  test("a hand-off stops a turn at its next step, and another agent continues it, each step once", async () => {
+    const durability = await durabilityFor();
+    const events = [];
+    const onEvent = (event) => { if (event.type === "session.handoff" || event.type === "session.deadline") events.push(event.type); };
+    const first = createAgent({ durability, onEvent });
+    const second = createAgent({ durability, onEvent });
+    const session = first.session();
+    let started;
+    let release;
+    const holding = new Promise((resolve) => { started = resolve; });
+    holds.set("kappa-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    const before = ran.length;
+    // An agent joins its process's queue once used.
+    await second.newSessionId();
+    const turn = session.prompt("kappa", { messageId: "turn-k" });
+    await holding;
+    const handedOff = first.handOff();
+    release();
+    await handedOff;
+    holds.delete("kappa-1");
+    const { text, result } = await textOf(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "kappa-0 kappa-1 kappa-2");
+    assert.deepEqual(ran.slice(before), ["turn-k:0", "turn-k:1", "turn-k:2"], "each step ran once");
+    const lines = await readLines(session.stream(0), 16);
+    assert.equal(lines.filter((line) => line.type === "turn_yield").length, 1);
+    const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    const releases = (await log.read()).map(({ entry }) => entry).filter((entry) => entry?.k === "release");
+    assert.ok(releases.length > 0);
+    assert.ok(releases.every((entry) => entry.cutoff === undefined), "a yield is not a cut-off");
+    assert.deepEqual(events, [], "nothing was cut off");
+    await first.close();
+    await second.close();
+  });
+
+  test("a hand-off cuts off a step that outlasts its bound, as the deadline does, and the next delivery runs it once", async () => {
+    const durability = await durabilityFor();
+    const events = [];
+    const first = createAgent({ durability, onEvent: (event) => { if (event.type === "session.handoff" || event.type === "session.deadline") events.push(event.type); } });
+    const second = createAgent({ durability });
+    const session = first.session();
+    let started;
+    const holding = new Promise((resolve) => { started = resolve; });
+    holds.set("lambda-1", { started: () => started(), released: new Promise(() => {}) });
+    const before = ran.length;
+    // An agent joins its process's queue once used.
+    await second.newSessionId();
+    const turn = session.prompt("lambda", { messageId: "turn-l" });
+    await holding;
+    holds.delete("lambda-1");
+    await first.handOff({ within: 20 });
+    assert.deepEqual(events, ["session.handoff"]);
+    const { text, result } = await textOf(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "lambda-0 lambda-1 lambda-2");
+    assert.deepEqual(ran.slice(before), ["turn-l:0", "turn-l:1", "turn-l:2"], "the cut-off step ran once, in the next delivery");
+    const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    const cutoffs = (await log.read()).map(({ entry }) => entry).filter((entry) => entry?.k === "release" && entry.cutoff !== undefined);
+    assert.deepEqual(cutoffs.map((entry) => entry.cutoff), ["turn-l"], "the bound's release names the turn it cut off");
+    await first.close();
+    await second.close();
+  });
+
+  test("a later hand-off's bound cuts off a step that an earlier hand-off without one left running", async () => {
+    const durability = await durabilityFor();
+    const events = [];
+    const first = createAgent({ durability, onEvent: (event) => { if (event.type === "session.handoff" || event.type === "session.deadline") events.push(event.type); } });
+    const second = createAgent({ durability });
+    const session = first.session();
+    let started;
+    const holding = new Promise((resolve) => { started = resolve; });
+    holds.set("phi2-1", { started: () => started(), released: new Promise(() => {}) });
+    const before = ran.length;
+    // An agent joins its process's queue once used.
+    await second.newSessionId();
+    const turn = session.prompt("phi2", { messageId: "turn-phi2" });
+    await holding;
+    holds.delete("phi2-1");
+    // Without a bound, the first hand-off waits on a step that never returns;
+    // the second one's bound cuts it off, as SIGTERM's does after a deploy's,
+    // and a third, longer bound leaves that cut-off where it is.
+    const unbounded = first.handOff();
+    const bounded = first.handOff({ within: 20 });
+    const longer = first.handOff({ within: 600_000 });
+    await Promise.all([unbounded, bounded, longer]);
+    assert.deepEqual(events, ["session.handoff"]);
+    const { text, result } = await textOf(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "phi2-0 phi2-1 phi2-2");
+    assert.deepEqual(ran.slice(before), ["turn-phi2:0", "turn-phi2:1", "turn-phi2:2"], "the cut-off step ran once, in the next delivery");
+    await first.close();
+    await second.close();
+  });
+}
+
+if (durabilityKind === "local") {
+  test("on local(), a hand-off's turn continues at the next resume, each step once", async () => {
+    const durability = await durabilityFor();
+    const first = createAgent({ durability });
+    const second = createAgent({ durability });
+    const session = first.session();
+    let started;
+    let release;
+    const holding = new Promise((resolve) => { started = resolve; });
+    holds.set("nu-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    const before = ran.length;
+    const turn = session.prompt("nu", { messageId: "turn-n" });
+    await holding;
+    const handedOff = first.handOff();
+    release();
+    await handedOff;
+    holds.delete("nu-1");
+    void second.session(session.id).resume().result.catch(() => {});
+    const { text, result } = await textOf(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "nu-0 nu-1 nu-2");
+    assert.deepEqual(ran.slice(before), ["turn-n:0", "turn-n:1", "turn-n:2"], "each step ran once");
+    const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    const releases = (await log.read()).map(({ entry }) => entry).filter((entry) => entry?.k === "release");
+    assert.ok(releases.every((entry) => entry.cutoff === undefined), "a yield is not a cut-off");
+    await first.close();
+    await second.close();
+  });
+}
+
+test("an agent that took a hand-off sends each delivery back to the queue unread", async () => {
+  const durability = await durabilityFor();
+  const agent = createAgent({ durability });
+  // A delivery names its session by id, so the id is minted first.
+  const sessionId = await agent.newSessionId();
+  // With nothing running, the hand-off ends at once.
+  await agent.handOff();
+  const opens = opened.count;
+  const result = await agent[Symbol.for("libfx.durableInternals")].deliver(
+    { type: "prompt", sessionId, messageId: "turn-m", agent: agent.name },
+    { messageId: "delivery-m", attempt: 0 },
+  );
+  assert.deepEqual(result, { timeoutSeconds: 2 }, "the queue delivers it again later, to another process");
+  assert.equal(opened.count, opens, "no engine opened");
+  await agent.close();
+});
+
+test("a hand-off's bound must be a number of milliseconds a timer can wait", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  await assert.rejects(agent.handOff({ within: -1 }), TypeError);
+  await assert.rejects(agent.handOff({ within: "5" }), TypeError);
+  // setTimeout runs a longer delay at once, which would cut every turn off.
+  await assert.rejects(agent.handOff({ within: 2 ** 31 }), TypeError);
+  await agent.handOff({ within: 2 ** 31 - 1 });
   await agent.close();
 });
 
@@ -392,6 +649,106 @@ if (durabilityKind === "local") {
     assert.deepEqual(openersOf(theirs.id), ["coding"]);
     await support.close();
     await coding.close();
+  });
+
+  // `durability`, with each World's start run through `wrap(start, world)`.
+  const wrappingWorldStart = (durability, wrap) => ({
+    ...durability,
+    async world() {
+      const instance = await durability.world();
+      const start = instance.start.bind(instance);
+      instance.start = () => wrap(start, instance);
+      return instance;
+    },
+  });
+
+  // `durability`, with each World's start counted, and taking a while, so
+  // starts that overlap show.
+  const countingWorldStarts = (durability, starts) => wrappingWorldStart(durability, async (start) => {
+    starts.count += 1;
+    starts.running += 1;
+    starts.most = Math.max(starts.most, starts.running);
+    try {
+      await sleep(20);
+      return await start();
+    } finally {
+      starts.running -= 1;
+    }
+  });
+
+  // world-local fails a start that reads its data folder's version file
+  // while another start is writing it.
+  test("agents that start their Worlds on one store at once start them one at a time", async () => {
+    const starts = { count: 0, running: 0, most: 0 };
+    const durability = countingWorldStarts(await durabilityFor(), starts);
+    const names = ["support", "coding", "billing", "ops"];
+    const agents = names.map((name) => createTaggedAgent({ durability, name, tag: name }));
+    const results = await Promise.all(agents.map((agent, index) => textOf(agent.session().prompt(`w${index}`))));
+    results.forEach(({ text }, index) => assert.equal(text, `w${index}-0 w${index}-1 w${index}-2`));
+    assert.deepEqual([starts.count, starts.most], [names.length, 1], "each agent started its World, one at a time");
+    for (const agent of agents) await agent.close();
+  });
+
+  test("Worlds on one folder named through a symlink start one at a time", async () => {
+    const real = await mkdtemp(join(tmpdir(), "libfx-core-real-"));
+    const link = `${real}-link`;
+    await symlink(real, link);
+    dirs.push(real, link);
+    // The folder itself does not exist yet: the first start creates it.
+    const starts = { count: 0, running: 0, most: 0 };
+    const agents = [join(real, "sessions"), join(link, "sessions")].map((dir, index) => createTaggedAgent({
+      durability: countingWorldStarts(local({ dir }), starts),
+      name: `folder-${index}`,
+      tag: `folder-${index}`,
+    }));
+    const results = await Promise.all(agents.map((agent, index) => textOf(agent.session().prompt(`f${index}`))));
+    results.forEach(({ text }, index) => assert.equal(text, `f${index}-0 f${index}-1 f${index}-2`));
+    assert.deepEqual([starts.count, starts.most], [2, 1], "the two Worlds of one folder started one at a time");
+    for (const agent of agents) await agent.close();
+  });
+
+  // A World an app creates through world() may connect to a service at its
+  // start, with no time limit.
+  test("a World whose durability names no start turn starts while another start on its store hangs", async () => {
+    // local()'s own Worlds start in turn; this one is local() without that.
+    const { startTurnKey: _, ...durability } = await durabilityFor();
+    const hung = [];
+    const hanging = wrappingWorldStart(durability, (start, instance) => {
+      if (hung.length > 0) return start();
+      hung.push(instance);
+      return new Promise(() => {});
+    });
+    const agents = ["support", "coding"].map((name) => createTaggedAgent({ durability: hanging, name, tag: name }));
+    const ids = agents.map((agent) => agent.newSessionId());
+    const first = await Promise.race([Promise.any(ids.map((id, index) => id.then(() => index))), sleep(3000).then(() => null)]);
+    assert.notEqual(first, null, "an agent started its World within 3 s");
+    const { text } = await textOf(agents[first].session().prompt("after"));
+    assert.equal(text, "after-0 after-1 after-2");
+    await agents[first].close();
+    // The other agent's World never starts, so its close never ends.
+    void agents[1 - first].close();
+  });
+
+  test("a World that fails to start leaves the next World on its store free to start", async () => {
+    const failed = [];
+    const durability = wrappingWorldStart(await durabilityFor(), async (start, instance) => {
+      if (failed.length === 0) {
+        failed.push(instance);
+        throw new Error("the data folder is full");
+      }
+      return start();
+    });
+    const agents = ["support", "coding"].map((name) => createTaggedAgent({ durability, name, tag: name }));
+    const results = await Promise.allSettled(agents.map((agent) => agent.newSessionId()));
+    assert.deepEqual(results.map((result) => result.status).sort(), ["fulfilled", "rejected"]);
+    assert.match(results.find((result) => result.status === "rejected").reason.message, /the data folder is full/);
+    const started = agents[results.findIndex((result) => result.status === "fulfilled")];
+    const { text } = await textOf(started.session().prompt("after"));
+    assert.equal(text, "after-0 after-1 after-2");
+    for (const agent of agents) await agent.close();
+    // No agent holds the World that failed to start. Closing it is best
+    // effort, as libfx's is: under Bun its HTTP agent cannot close.
+    for (const instance of failed) await instance.close().catch(() => {});
   });
 }
 
@@ -607,6 +964,43 @@ test("a turn whose engine stops after its end landed still ends for its viewers"
   await agent.close();
 });
 
+test("a turn whose engine crashes three times ends with crash_loop, and is not resumed again", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  const session = agent.session();
+  const before = resumes.count;
+  const ended = await session.prompt(crashing, { messageId: "turn-crash" }).result;
+  assert.equal(ended.stopReason, "error");
+  assert.equal(ended.error?.code, "crash_loop");
+  assert.equal(resumes.count - before, 2, "the turn was resumed after each of its first two stops");
+  assert.equal((await session.prompt("after", { messageId: "turn-after" }).result).stopReason, "end_turn");
+  assert.equal(resumes.count - before, 2, "the ended turn is not resumed again");
+  await agent.close();
+});
+
+test("a turn cut off at the deadline three times ends cancelled, as durable's cut-off policy says, and not as a crash loop", async () => {
+  const agent = createAgent({ durability: await durabilityFor() });
+  const session = agent.session();
+  const entered = { count: 0 };
+  holds.set(`${cutting}-1`, { started: () => { entered.count += 1; }, released: new Promise(() => {}) });
+  const durable = agent[Symbol.for("libfx.durableInternals")];
+  const callsBefore = resumes.calls.length;
+  const turn = textOf(session.prompt(cutting, { messageId: "turn-cutting" })).then((value) => value, (error) => ({ error }));
+  for (let cut = 1; cut <= 3; cut += 1) {
+    for (let waited = 0; entered.count < cut && waited < 4000; waited += 1) await sleep(5);
+    assert.equal(entered.count, cut, `the held step was reached for cut-off ${cut}`);
+    durable.stopAtDeadline(session.id);
+  }
+  holds.delete(`${cutting}-1`);
+  const { text, result, error } = await turn;
+  assert.equal(error, undefined, `the turn was stopped as an error: ${error?.message}`);
+  assert.equal(result.stopReason, "cancelled");
+  assert.equal(text, "cutting-0");
+  const flags = resumes.calls.slice(callsBefore).filter((call) => call.turnId === "turn-cutting").map((call) => call.afterCutoff);
+  assert.deepEqual(flags, [true, true, true], "each resume follows a cut-off");
+  assert.deepEqual(ran.filter((step) => step.startsWith("turn-cutting:")), ["turn-cutting:0"], "the cut-off step never ran");
+  await agent.close();
+});
+
 test("a started turn whose engine keeps stopping is cancelled, and the prompts behind it run", async () => {
   const agent = createAgent({ durability: await durabilityFor() });
   const session = agent.session();
@@ -622,7 +1016,8 @@ test("a started turn whose engine keeps stopping is cancelled, and the prompts b
 });
 
 // An agent whose first `works` engines open and whose later ones cannot,
-// or, given a function, whose engines open when `opens(n)` says so.
+// or, given a function, whose engines open when `opens(n)` says so, after
+// the function's promise settles if it returns one.
 function agentWhoseEnginesFailAfter(works, durability) {
   const scripted = scriptedHarness();
   const counts = { opens: 0 };
@@ -632,7 +1027,7 @@ function agentWhoseEnginesFailAfter(works, durability) {
       const base = scripted(options);
       return { open: async (args) => {
         counts.opens += 1;
-        if (!opens(counts.opens)) throw new Error("no engine");
+        if (!(await opens(counts.opens))) throw new Error("no engine");
         return base.open(args);
       } };
     },
@@ -691,26 +1086,32 @@ test("a cancel for a turn whose engine cannot open is not retried forever", asyn
   await agent.close();
 });
 
-// Engines that open, except during a 1.5 s outage that starts once engine
-// `after` has opened.
+// Engines that open, except for an outage that starts once engine `after` has
+// opened and lasts until the test calls `end()`. The clock never ends it: the
+// engine the outage must refuse is opened by a retry libfx schedules, and a
+// runner that stalls past any fixed window would open it after the window,
+// so the open turn would be cancelled instead of failed. The first engine the
+// outage refuses opens 2 s late, as it does on such a runner, so that an
+// outage ended by the clock fails these tests every time, not now and then.
 function outageAfter(after) {
-  const outage = { until: Infinity };
-  const opens = (n) => {
-    if (n === after) outage.until = Date.now() + 1500;
-    return n <= after || Date.now() >= outage.until;
+  const outage = { over: false };
+  const opens = async (n) => {
+    if (n === after + 1) await sleep(2000);
+    return n <= after || outage.over;
   };
-  return { opens, over: () => sleep(Math.max(0, outage.until - Date.now()) + 50) };
+  return { opens, end: () => { outage.over = true; } };
 }
 
 test("an outage while a stuck turn is cancelled does not halt the session", async () => {
-  // Three engines stop under the turn; the next ones cannot open for a while.
+  // Three engines stop under the turn; the next ones cannot open until the
+  // test ends the outage.
   const outage = outageAfter(3);
   const { agent } = agentWhoseEnginesFailAfter(outage.opens, await durabilityFor());
   const session = agent.session();
   const stuck = await session.prompt(brittle, { messageId: "turn-outage" }).result;
   assert.equal(stuck.stopReason, "error");
   assert.match(stuck.error?.message ?? "", /no engine/);
-  await outage.over();
+  outage.end();
   // The next prompt's engine cancels the open turn, then runs the prompt.
   assert.equal((await session.prompt("kappa2").result).stopReason, "end_turn");
   assert.equal((await session.prompt("lambda2").result).stopReason, "end_turn");
@@ -718,14 +1119,15 @@ test("an outage while a stuck turn is cancelled does not halt the session", asyn
 });
 
 test("an outage while a cancel waits does not halt the session", async () => {
-  // The first engine stops under the turn; the next ones cannot open for a while.
+  // The first engine stops under the turn; the next ones cannot open until
+  // the test ends the outage.
   const outage = outageAfter(1);
   const { agent } = agentWhoseEnginesFailAfter(outage.opens, await durabilityFor());
   const session = agent.session();
   const ended = await session.prompt(brittle, { messageId: "turn-blip" }).result;
   assert.equal(ended.stopReason, "error");
   await session.cancel();
-  await outage.over();
+  outage.end();
   assert.equal((await session.prompt("mu2").result).stopReason, "end_turn");
   assert.equal((await session.prompt("nu2").result).stopReason, "end_turn");
   await agent.close();
@@ -964,6 +1366,48 @@ if (durabilityKind === "queue") {
       await agent.close();
     }
   });
+
+  test("an image prompt run in the request reads its image from the store, and no queued copy holds it", async () => {
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    for (const maxDurationMs of [60_000, 300]) {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-in-request-image-"));
+      dirs.push(dir);
+      const waited = [];
+      const { durability, broker } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs, reserveMs: 100, waitUntil: (work) => waited.push(work) });
+      const { agent, seen } = recordingAgent(durability);
+      const session = agent.session();
+      // With the short deadline, a step outlasts the request.
+      if (maxDurationMs < 1000) {
+        const slow = holdStep("image-1");
+        void slow.holding.then(() => setTimeout(slow.release, 600));
+      }
+      const messageId = `turn-image-${maxDurationMs}`;
+      const turn = session.prompt([{ type: "text", text: "look" }, image], { messageId });
+      assert.equal((await turn.result).stopReason, "end_turn");
+      assert.equal(waited.length, 1, "the request ran the turn");
+      assert.deepEqual(seen, [[{ type: "text", text: "look" }, image]], "with its image, read once");
+      const sent = broker.sent.filter((message) => message.payload?.input?.messageId === messageId);
+      assert.equal(sent[0].attempt, 0, "the backstop waited");
+      if (maxDurationMs < 1000) assert.ok(sent.length > 1, "a turn longer than the request went on in a fresh message");
+      for (const message of sent) {
+        const payload = JSON.stringify(message.payload);
+        assert.ok(!payload.includes(png), "a queued copy holds none of the image");
+      }
+      await waited[0];
+      for (let tries = 0; internals(agent).liveWorkers() > 0; tries += 1) {
+        assert.ok(tries < 200, "the request's worker never let go");
+        await sleep(10);
+      }
+      // The backstop, delivered at last, runs nothing.
+      broker.lapse(sent[0]);
+      for (let tries = 0; broker.held(() => true).some((message) => message.id === sent[0].id); tries += 1) {
+        assert.ok(tries < 200, "the backstop was never acknowledged");
+        await sleep(10);
+      }
+      assert.equal(seen.length, 1, "the backstop ran nothing");
+      await agent.close();
+    }
+  });
 }
 
 test("a reconnect reads the stream from its cursor's line, not its start", async () => {
@@ -1050,6 +1494,567 @@ test("each prompt's turn runs with its session object's settings, resumed or not
   assert.throws(() => strict.session(undefined, { model: "nope" }), /^TypeError: no such model$/);
   await strict.close();
   await agent.close();
+});
+
+// A real 1x1 PNG, as a caller would send it.
+const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=";
+const pngBytes = Uint8Array.from(atob(png), (char) => char.charCodeAt(0));
+const image = { type: "image", data: png, mimeType: "image/png" };
+// An image block of its own: the PNG with byte `n` after it, so its name is
+// new and storing it writes it.
+const imageOf = (n) => ({ type: "image", data: Buffer.from([...pngBytes, n]).toString("base64"), mimeType: "image/png" });
+// An agent whose harness records each prompt input it is handed, and runs an
+// image prompt as the word "image"; with `refuseFirst`, its first prompt
+// throws, as a harness that cannot run a turn does.
+function recordingAgent(durability, { refuseFirst = false } = {}) {
+  const seen = [];
+  let refusals = refuseFirst ? 1 : 0;
+  const agent = createDurableAgentFactory({
+    harness: () => {
+      const base = scriptedHarness()();
+      return {
+        open: async (options) => {
+          const session = await base.open(options);
+          return {
+            ...session,
+            prompt: (input, opts) => {
+              seen.push(input);
+              if (refusals > 0) {
+                refusals -= 1;
+                throw new Error("the harness stopped");
+              }
+              return session.prompt(typeof input === "string" ? input : "image", opts);
+            },
+            get openTurn() { return session.openTurn; },
+          };
+        },
+      };
+    },
+    defaultDurability: async () => memory(),
+  })({ durability });
+  return { agent, seen };
+}
+const kinds = (seen) => seen.map((input) => (typeof input === "string" ? input : "image"));
+
+test("a durable prompt carries image data as base64: bytes and files throw from prompt(), and nothing is queued", async () => {
+  const { agent, seen } = recordingAgent(await durabilityFor());
+  const session = agent.session();
+  const refused = [
+    { type: "image", data: 42, mimeType: "image/png" },
+    { type: "image", data: new Uint8Array(pngBytes), mimeType: "image/png" },
+    { type: "image", data: new Uint8Array(pngBytes).buffer, mimeType: "image/png" },
+    { type: "image", data: new Blob([pngBytes], { type: "image/png" }) },
+    { type: "image", data: new File([pngBytes], "shot.png", { type: "image/png" }) },
+  ];
+  for (const block of refused) {
+    assert.throws(
+      () => session.prompt([{ type: "text", text: "look" }, block]),
+      (error) => error instanceof TypeError && /^a durable prompt carries image data as a base64 string$/.test(error.message),
+    );
+  }
+  const turn = session.prompt([{ type: "text", text: "look" }, image, { ...image, sourceRef: "uploads:shot" }]);
+  assert.equal((await turn.result).stopReason, "end_turn");
+  assert.deepEqual(seen, [[{ type: "text", text: "look" }, image, { ...image, sourceRef: "uploads:shot" }]], "base64 passes as given");
+  await agent.close();
+});
+
+test("a prompt storing its image is stored before the prompts made after it, and a failed image write stores nothing", async () => {
+  const fault = { writeMs: 150 };
+  const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), fault));
+  const session = agent.session();
+  const first = session.prompt([imageOf(1)]);
+  const second = session.prompt("second");
+  assert.deepEqual([(await first.result).stopReason, (await second.result).stopReason], ["end_turn", "end_turn"]);
+  assert.deepEqual(kinds(seen), ["image", "second"]);
+  fault.failWrites = 1;
+  const failing = session.prompt([imageOf(2)]);
+  const after = session.prompt("after");
+  await assert.rejects(failing.accepted, /^Error: the store is full$/);
+  await assert.rejects(failing.result, /^Error: the store is full$/);
+  assert.equal((await after.result).stopReason, "end_turn");
+  assert.deepEqual(kinds(seen), ["image", "second", "after"], "the failed write stored no turn, and the prompt behind it ran");
+  await agent.close();
+});
+
+test("a prompt's signal or the agent closing while its image is stored keeps its turn from running", async () => {
+  const fault = { writeMs: 400 };
+  const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), fault));
+  const session = agent.session();
+  const controller = new AbortController();
+  const cancelled = session.prompt([imageOf(3)], { messageId: "turn-store", signal: controller.signal });
+  await sleep(20);
+  const aborted = Date.now();
+  controller.abort();
+  await cancelled.accepted;
+  assert.equal((await cancelled.result).stopReason, "cancelled");
+  assert.ok(Date.now() - aborted < 300, "the prompt stopped waiting for its image write at once");
+  // Neither the prompt nor a cancel naming it was stored: its id runs anew.
+  assert.equal((await session.prompt("after", { messageId: "turn-store" }).result).stopReason, "end_turn");
+  assert.deepEqual(kinds(seen), ["after"]);
+  fault.writeMs = 150;
+  const closing = session.prompt([imageOf(4)]);
+  await agent.close();
+  await assert.rejects(closing.accepted, /agent is closed/);
+  await assert.rejects(closing.result, /agent is closed/);
+  assert.deepEqual(kinds(seen), ["after"]);
+});
+
+test("a prompt withdrawn while it waits keeps the prompts behind it waiting for the ones before it", async () => {
+  const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), { writeMs: 300 }));
+  const session = agent.session();
+  const first = session.prompt([imageOf(5)], { messageId: "turn-first" });
+  const controller = new AbortController();
+  const second = session.prompt([imageOf(6)], { messageId: "turn-second", signal: controller.signal });
+  const third = session.prompt("third", { messageId: "turn-third" });
+  await sleep(20);
+  controller.abort();
+  assert.equal((await second.result).stopReason, "cancelled");
+  assert.equal((await first.result).stopReason, "end_turn");
+  assert.equal((await third.result).stopReason, "end_turn");
+  assert.deepEqual(kinds(seen), ["image", "third"], "the prompt behind the withdrawn one still came after the one before it");
+  await agent.close();
+});
+
+test("an image prompt its first worker could not start runs from the log with the same base64, once", async () => {
+  const { agent, seen } = recordingAgent(await durabilityFor(), { refuseFirst: true });
+  const session = agent.session();
+  const shot = { ...image, sourceRef: "uploads:shot" };
+  assert.equal((await session.prompt([shot], { messageId: "turn-img" }).result).stopReason, "end_turn");
+  assert.deepEqual(seen, [[shot], [shot]]);
+  const again = await agent.session(session.id).prompt([shot], { messageId: "turn-img" }).result;
+  assert.equal(again.repeated, true);
+  assert.equal(seen.length, 2, "the retry ran nothing");
+  await agent.close();
+});
+
+test("an image block is read once, so the log holds what was checked", async () => {
+  const { agent, seen } = recordingAgent(await durabilityFor());
+  const session = agent.session();
+  // Accessors that answer one way when checked and another way after.
+  let dataReads = 0;
+  let mimeReads = 0;
+  const shifting = {
+    type: "image",
+    get data() { dataReads += 1; return dataReads === 1 ? png : new Uint8Array([1, 2, 3]); },
+    mimeType: "image/png",
+    sourceRef: "uploads:shifting",
+  };
+  const relabelled = {
+    type: "image",
+    data: png,
+    get mimeType() { mimeReads += 1; return mimeReads === 1 ? "image/png" : undefined; },
+  };
+  assert.equal((await session.prompt([{ type: "text", text: "look" }, shifting, relabelled]).result).stopReason, "end_turn");
+  assert.deepEqual(seen.at(-1), [{ type: "text", text: "look" }, { ...image, sourceRef: "uploads:shifting" }, image]);
+  assert.deepEqual([dataReads, mimeReads], [1, 1]);
+  // An Array subclass whose map() returns something else still stores its blocks.
+  class Remapped extends Array { map() { return "not the caller's blocks"; } }
+  const blocks = Remapped.from([{ type: "text", text: "remapped" }, image]);
+  assert.equal((await session.prompt(blocks).result).stopReason, "end_turn");
+  assert.deepEqual(seen.at(-1), [{ type: "text", text: "remapped" }, image]);
+  await agent.close();
+});
+
+const pngName = Buffer.from(await crypto.subtle.digest("SHA-256", pngBytes)).toString("hex");
+// Every image stream's name holds this: "_user_", then the base64url of the
+// namespace "libfx-image-".
+const imageStreamTag = `_user_${Buffer.from("libfx-image-").toString("base64url")}`;
+
+// The durability with a faulty image store: with `fault.lose`, every image
+// reads back as missing; with `fault.corrupt`, every image reads back with
+// its last byte changed; `fault.failWrites` fails that many image writes;
+// `fault.writeMs` makes each image write wait that long first. The test may
+// change `fault` as it goes. A World's faults are in its streams, under the
+// code that names images.
+function faultyImages(durability, fault = {}) {
+  fault.failWrites ??= 0;
+  const slowly = async () => { if (fault.writeMs) await sleep(fault.writeMs); };
+  const refuse = () => {
+    fault.failWrites -= 1;
+    throw new Error("the store is full");
+  };
+  const flipped = (bytes) => {
+    if (!(bytes instanceof Uint8Array) || bytes.byteLength === 0) return bytes;
+    const copy = bytes.slice();
+    copy[copy.length - 1] ^= 0xff;
+    return copy;
+  };
+  if (typeof durability.create === "function") {
+    return {
+      ...durability,
+      create() {
+        const backend = durability.create();
+        return {
+          ...backend,
+          async session(id) {
+            const log = await backend.session(id);
+            return {
+              ...log,
+              images: {
+                put: async (name, bytes) => {
+                  await slowly();
+                  return fault.failWrites > 0 ? refuse() : log.images.put(name, bytes);
+                },
+                get: async (name) => {
+                  if (fault.lose) return undefined;
+                  const bytes = await log.images.get(name);
+                  return fault.corrupt ? flipped(bytes) : bytes;
+                },
+              },
+            };
+          },
+        };
+      },
+    };
+  }
+  const isImage = (name) => String(name).includes(imageStreamTag);
+  const bound = (target, value) => (typeof value === "function" ? value.bind(target) : value);
+  return {
+    ...durability,
+    async world() {
+      const world = await durability.world();
+      const streams = new Proxy(world.streams, {
+        get(target, prop) {
+          const value = Reflect.get(target, prop);
+          if (prop === "write") {
+            return async (runId, name, chunk) => {
+              if (!isImage(name)) return value.call(target, runId, name, chunk);
+              await slowly();
+              return fault.failWrites > 0 ? refuse() : value.call(target, runId, name, chunk);
+            };
+          }
+          if (prop === "getChunks") {
+            return async (runId, name, options) => {
+              if (fault.lose && isImage(name)) return { data: [], cursor: null, hasMore: false, done: false };
+              const result = await value.call(target, runId, name, options);
+              if (!fault.corrupt || !isImage(name) || !Array.isArray(result?.data)) return result;
+              return { ...result, data: result.data.map((chunk) => ({ ...chunk, data: flipped(chunk?.data) })) };
+            };
+          }
+          return bound(target, value);
+        },
+      });
+      return new Proxy(world, { get: (target, prop) => (prop === "streams" ? streams : bound(target, Reflect.get(target, prop))) });
+    },
+  };
+}
+
+// Every file under a World's folder, for checking what it stored. A lock or
+// temporary file gone by the time it is read is skipped.
+async function filesUnder(dir) {
+  const files = [];
+  for (const entry of await readdir(dir, { withFileTypes: true, recursive: true })) {
+    if (!entry.isFile()) continue;
+    try {
+      files.push(await readFile(join(entry.parentPath ?? entry.path, entry.name)));
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+  return files;
+}
+
+test("a durable prompt stores each image once in the session's image store, and the log only names it", async () => {
+  const durability = await durabilityFor();
+  const { agent, seen } = recordingAgent(durability);
+  const session = agent.session();
+  const turn = session.prompt([
+    { type: "text", text: "look" },
+    image,
+    { ...image, sourceRef: "uploads:shot" },
+    image,
+  ]);
+  assert.equal((await turn.result).stopReason, "end_turn");
+  assert.deepEqual(seen, [[{ type: "text", text: "look" }, image, { ...image, sourceRef: "uploads:shot" }, image]]);
+  if (typeof durability.create === "function") {
+    const log = await durability.create().session(session.id);
+    const entries = (await log.readSince("0")).map(({ entry }) => entry);
+    assert.deepEqual(entries.find((entry) => entry.k === "input")?.input, [
+      { type: "text", text: "look" },
+      { type: "image", mimeType: "image/png", data: { sha256: pngName } },
+      { type: "image", mimeType: "image/png", sourceRef: "uploads:shot", data: { sha256: pngName } },
+      { type: "image", mimeType: "image/png", data: { sha256: pngName } },
+    ]);
+    assert.ok(!JSON.stringify(entries).includes(png), "no entry holds the image's base64");
+    assert.deepEqual(await log.images.get(pngName), pngBytes);
+  }
+  await agent.close();
+  if (typeof durability.create !== "function") {
+    // On disk: the image's bytes once, in its stream, and its base64 nowhere.
+    const files = await filesUnder(dirs.at(-1));
+    assert.ok(!files.some((bytes) => bytes.includes(Buffer.from(png))), "no file holds the image's base64");
+    assert.equal(files.filter((bytes) => bytes.includes(Buffer.from(pngBytes))).length, 1, "one file holds the image's bytes");
+  }
+});
+
+test("an image the session's store no longer holds fails its turn, naming it", async () => {
+  const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), { lose: true }));
+  const session = agent.session();
+  const result = await session.prompt([{ type: "text", text: "look" }, image]).result;
+  assert.equal(result.stopReason, "error");
+  assert.match(result.error.message, new RegExp(`does not hold image ${pngName}`));
+  assert.deepEqual(seen, [], "the harness never ran it");
+  assert.equal((await session.prompt("after").result).stopReason, "end_turn");
+  await agent.close();
+});
+
+test("an image whose stored bytes changed fails its turn, naming it", async () => {
+  const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), { corrupt: true }));
+  const session = agent.session();
+  const result = await session.prompt([{ type: "text", text: "look" }, image]).result;
+  assert.equal(result.stopReason, "error");
+  // A World's read skips bytes that don't match the name, so to it the image
+  // is missing; a store that returns them fails the check after the read.
+  assert.match(result.error.message, new RegExp(`(holds other bytes under|does not hold) image ${pngName}`));
+  assert.deepEqual(seen, [], "the harness never ran it");
+  assert.equal((await session.prompt("after").result).stopReason, "end_turn");
+  await agent.close();
+});
+
+test("a World whose streams lack getChunks refuses an image prompt before storing it, and text still runs", async () => {
+  const durability = await durabilityFor();
+  // memory() keeps images itself; the others keep them in World streams.
+  if (typeof durability.world !== "function") return;
+  const bound = (target, value) => (typeof value === "function" ? value.bind(target) : value);
+  const withoutGetChunks = {
+    ...durability,
+    async world() {
+      const world = await durability.world();
+      const streams = new Proxy(world.streams, { get: (target, prop) => (prop === "getChunks" ? undefined : bound(target, Reflect.get(target, prop))) });
+      return new Proxy(world, { get: (target, prop) => (prop === "streams" ? streams : bound(target, Reflect.get(target, prop))) });
+    },
+  };
+  const { agent, seen } = recordingAgent(withoutGetChunks);
+  const session = agent.session();
+  const refused = session.prompt([{ type: "text", text: "look" }, image]);
+  await assert.rejects(refused.accepted, (error) => error instanceof TypeError && /getChunks/.test(error.message));
+  await assert.rejects(refused.result);
+  assert.equal((await session.prompt("text only").result).stopReason, "end_turn");
+  assert.deepEqual(kinds(seen), ["text only"]);
+  await agent.close();
+});
+
+test("a failed image write rejects the prompt before anything is stored", async () => {
+  const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), { failWrites: 1 }));
+  const session = agent.session();
+  const refused = session.prompt([{ type: "text", text: "look" }, image], { messageId: "refused-img" });
+  // The store's own error.
+  const storeFailed = (error) => error.message === "the store is full";
+  await assert.rejects(refused.accepted, storeFailed);
+  await assert.rejects(refused.result, storeFailed);
+  assert.equal((await session.prompt([{ type: "text", text: "again" }, image]).result).stopReason, "end_turn");
+  assert.deepEqual(kinds(seen), ["image"], "only the second prompt was stored and ran");
+  // The refused prompt was never stored, so its retry is a new turn.
+  const retried = await session.prompt([{ type: "text", text: "look" }, image], { messageId: "refused-img" }).result;
+  assert.equal(retried.stopReason, "end_turn");
+  assert.notEqual(retried.repeated, true);
+  assert.deepEqual(kinds(seen), ["image", "image"]);
+  await agent.close();
+});
+
+test("a failed image write rejects a steer before it is sent", async () => {
+  const fault = {};
+  const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), fault));
+  const session = agent.session();
+  assert.equal((await session.prompt("first").result).stopReason, "end_turn");
+  fault.failWrites = 1;
+  // The store's own error.
+  await assert.rejects(session.steer([{ type: "text", text: "look" }, image]), (error) => error.message === "the store is full");
+  // The steer was never sent, so no turn ran for it before the next prompt.
+  assert.equal((await session.prompt("after").result).stopReason, "end_turn");
+  assert.deepEqual(kinds(seen), ["first", "after"]);
+  await agent.close();
+});
+
+if (durabilityKind === "memory") {
+  const steerText = "keep it short";
+
+  // An agent on memory() whose log reads a test can fail, and whose turns
+  // record the steers they take, as fx's engine takes them. With
+  // `faults.holdNext`, the next read waits for `faults.failHeld()` and then
+  // fails; with `faults.failAll`, every read fails.
+  const agentWithFailingReads = (steerId) => {
+    const reads = [];
+    const steers = [];
+    const faults = { holdNext: false, failAll: false };
+    const failing = new Promise((resolve) => { faults.failHeld = resolve; });
+    const base = memory();
+    const durability = {
+      ...base,
+      create() {
+        const backend = base.create();
+        return {
+          ...backend,
+          async session(id) {
+            const log = await backend.session(id);
+            return {
+              ...log,
+              async readSince(cursor) {
+                const read = { failed: false, foundSteer: false };
+                reads.push(read);
+                if (faults.failAll) {
+                  // Fails after a turn of the event loop, as I/O does, so a
+                  // read loop that never stops still lets the test time out.
+                  await new Promise((resolve) => setImmediate(resolve));
+                  read.failed = true;
+                  throw new Error("the log is unreachable");
+                }
+                if (faults.holdNext) {
+                  faults.holdNext = false;
+                  await failing;
+                  read.failed = true;
+                  throw new Error("the log is unreachable");
+                }
+                const entries = await log.readSince(cursor);
+                read.foundSteer = entries.some(({ entry }) => entry.k === "input" && entry.messageId === steerId);
+                return entries;
+              },
+            };
+          },
+        };
+      },
+    };
+    const create = createDurableAgentFactory({
+      harness: () => ({
+        async open(args) {
+          const engine = await scriptedHarness()().open(args);
+          return {
+            ...engine,
+            prompt(input, options) {
+              const turn = engine.prompt(input, options);
+              return {
+                ...turn,
+                async steer(text, id) {
+                  steers.push(text);
+                  await args.store.append({ idempotencyKey: `steer:${id}`, data: encoder.encode("{}"), marks: [{ accepted: id }, { placed: id }] });
+                },
+              };
+            },
+          };
+        },
+      }),
+      defaultDurability: async () => memory(),
+    });
+    return { agent: create({ durability }), store: base.create().store, reads, steers, faults };
+  };
+
+  // The steer readers of the turns running for `session` in this process.
+  const runningSteerReaders = (store, session) => globalThis[Symbol.for("libfx.runningSteerReaders")].get(JSON.stringify([store, session.id]));
+
+  test("a steer joins the running turn when the log read in flight as it is stored fails", async () => {
+    const steerId = "steer-during-failed-read";
+    const { agent, store, reads, steers, faults } = agentWithFailingReads(steerId);
+    const session = agent.session();
+    const mark = prompted.length;
+    const held = holdStep("steady-0");
+    const turn = session.prompt("steady", { messageId: "steady" });
+    const failAfterTurnReader = async () => { faults.failHeld(); };
+    let readers;
+    try {
+      await held.holding;
+      readers = runningSteerReaders(store, session);
+      assert.equal(readers?.size, 1, "the running turn has one steer reader");
+      // A read through the turn's own reader ends every read in flight, so
+      // the next read is the one the steer starts.
+      const [turnReader] = readers;
+      await turnReader();
+      // steer() calls this right after the turn's reader, which has asked
+      // for one more read by then; the read in flight then fails.
+      readers.add(failAfterTurnReader);
+      faults.holdNext = true;
+      const readsBefore = reads.length;
+      await session.steer(steerText, { messageId: steerId });
+      assert.deepEqual(steers, [steerText], "the steer missed the running turn");
+      const readsSinceSteer = reads.slice(readsBefore);
+      assert.equal(readsSinceSteer[0]?.failed, true, "the read the steer started failed");
+      assert.ok(readsSinceSteer.slice(1).some((read) => read.foundSteer), "a read after the failed one applied the steer");
+      held.release();
+      assert.equal((await turn.result).stopReason, "end_turn");
+      await untilIdle(agent);
+      assert.deepEqual(prompted.slice(mark), ["steady"], "the steer ran as no turn of its own");
+    } finally {
+      readers?.delete(failAfterTurnReader);
+      held.release();
+      await agent.close();
+    }
+  });
+
+  test("a steer whose log reads all fail still resolves, and the next read that works gives it to the turn", async () => {
+    const steerId = "steer-while-reads-fail";
+    const { agent, store, reads, steers, faults } = agentWithFailingReads(steerId);
+    const session = agent.session();
+    const mark = prompted.length;
+    const held = holdStep("stalled-0");
+    const turn = session.prompt("stalled", { messageId: "stalled" });
+    try {
+      await held.holding;
+      const [turnReader] = runningSteerReaders(store, session);
+      await turnReader();
+      faults.failAll = true;
+      const readsBefore = reads.length;
+      // A read loop that kept going after its reads failed would never let
+      // steer() resolve.
+      await session.steer(steerText, { messageId: steerId });
+      const readsSinceSteer = reads.slice(readsBefore);
+      assert.ok(readsSinceSteer.length > 0 && readsSinceSteer.every((read) => read.failed), "every read since the steer failed");
+      assert.deepEqual(steers, [], "no read gave the turn the steer");
+      faults.failAll = false;
+      await turnReader();
+      assert.deepEqual(steers, [steerText], "the steer stayed in the log for the next read");
+      held.release();
+      assert.equal((await turn.result).stopReason, "end_turn");
+      await untilIdle(agent);
+      assert.deepEqual(prompted.slice(mark), ["stalled"], "the steer ran as no turn of its own");
+    } finally {
+      held.release();
+      await agent.close();
+    }
+  });
+}
+
+test("a retried image prompt the log already holds is answered without writing its images again", async () => {
+  const fault = {};
+  const { agent, seen } = recordingAgent(faultyImages(await durabilityFor(), fault));
+  const session = agent.session();
+  assert.equal((await session.prompt([{ type: "text", text: "look" }, image], { messageId: "img-once" }).result).stopReason, "end_turn");
+  // From now on every image write fails, so a retry that wrote again would fail.
+  fault.failWrites = Infinity;
+  const again = await agent.session(session.id).prompt([{ type: "text", text: "look" }, image], { messageId: "img-once" }).result;
+  assert.equal(again.repeated, true);
+  assert.equal(again.stopReason, "end_turn");
+  assert.deepEqual(kinds(seen), ["image"], "the retry ran nothing");
+  await agent.close();
+});
+
+test("base64 is the same with and without the runtime's own encoder and decoder", async () => {
+  const reference = (bytes) => btoa(String.fromCharCode(...bytes));
+  const inputs = [...Array.from({ length: 9 }, (_, n) => pngBytes.subarray(0, n + 1)), Uint8Array.from({ length: 3000 }, (_, i) => (i * 131) & 255)];
+  const run = async () => {
+    const { agent, seen } = recordingAgent(await durabilityFor());
+    const session = agent.session();
+    // Each image is decoded to be stored, and encoded again for the harness.
+    for (const bytes of inputs) assert.equal((await session.prompt([{ type: "image", data: reference(bytes), mimeType: "image/png" }]).result).stopReason, "end_turn");
+    // Each turn's records went through the log as base64 and back.
+    const words = JSON.parse(decoder.decode(await session.checkpoint()));
+    await agent.close();
+    return { seen, words };
+  };
+  const native = await run();
+  const encode = Uint8Array.prototype.toBase64;
+  const decode = Uint8Array.fromBase64;
+  delete Uint8Array.prototype.toBase64;
+  delete Uint8Array.fromBase64;
+  let fallback;
+  try {
+    fallback = await run();
+  } finally {
+    if (encode) Uint8Array.prototype.toBase64 = encode;
+    if (decode) Uint8Array.fromBase64 = decode;
+  }
+  for (const result of [native, fallback]) {
+    assert.deepEqual(result.seen.map((input) => input[0].data), inputs.map(reference));
+    assert.equal(result.words.length, inputs.length * 3);
+  }
 });
 
 test("a worker lives only while a delivery runs it", async () => {
@@ -1168,6 +2173,75 @@ if (durabilityKind === "world") {
     assert.equal((await first.session().prompt("three", { messageId: "turn-3" }).result).stopReason, "end_turn");
     await first.close();
   });
+
+  // An app that shares its World with the Workflow SDK restarts, and the
+  // World recovers its runs as it starts: a run that recorded no queue
+  // namespace goes to the Workflow SDK's queue, which fails a run whose
+  // workflow it lacks (`tests/tla/sdk/QueueRecovery.tla` LibfxRunsNotFailed).
+  // A recovery message carries no prompt, so libfx acks it at once, whatever
+  // its agents are named (RecoveryAckedFirstTime).
+  for (const name of ["default", "ops"]) {
+    test(`a World that recovers its runs at startup hands ${name === "default" ? "an agent with no name" : "a named agent"} its session back, acks it once, and the session goes on`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-core-recovery-"));
+      dirs.push(dir);
+      const named = name === "default" ? {} : { name };
+      const before = createAgent({ durability: await durabilityAt(dir), ...named });
+      const session = before.session();
+      assert.equal((await session.prompt("alpha", { messageId: "turn-a" }).result).stopReason, "end_turn");
+      await before.close();
+      const restarted = await restartedWorldAt(dir);
+      try {
+        const after = createAgent({ durability: restarted.durability, ...named });
+        // It takes the World's deliveries before the World starts.
+        await after.newSessionId();
+        await restarted.start();
+        const ofSession = () => restarted.deliveries.filter((delivery) => delivery.runId === session.id);
+        for (let waited = 0; ofSession().length === 0 && waited < 5000; waited += 20) await sleep(20);
+        assert.deepEqual(await restarted.run(session.id), { status: "running", namespace: "libfx" }, "the session's run is not failed");
+        // world-local delivers a refused message again 5 s later.
+        assert.deepEqual(ofSession().map(({ consumer, attempt, status }) => ({ consumer, attempt, status })), [{ consumer: "libfx", attempt: 1, status: 200 }], "libfx's route took the session's run and acked it");
+        const { text, result } = await textOf(after.session(session.id).prompt("beta", { messageId: "turn-b" }));
+        assert.equal(result.stopReason, "end_turn");
+        assert.equal(text, "beta-0 beta-1 beta-2");
+        assert.deepEqual(JSON.parse(decoder.decode(await after.session(session.id).checkpoint())), ["alpha-0", "alpha-1", "alpha-2", "beta-0", "beta-1", "beta-2"]);
+        await after.close();
+      } finally {
+        await restarted.close();
+      }
+    });
+  }
+
+  // The same for a World that delivers over HTTP, to the route the app
+  // mounts: Workflow's Postgres World recovers its runs too.
+  test("a route acks a recovery message, which carries no prompt, at once, whatever its agents are named", async () => {
+    const { createWorld } = await import(new URL("../durable/node_modules/@workflow/world-local/dist/index.js", import.meta.url).href);
+    const dir = await mkdtemp(join(tmpdir(), "libfx-core-recovery-route-"));
+    dirs.push(dir);
+    const stored = createWorld({ dataDir: dir, recoverActiveRuns: false });
+    await stored.start();
+    const instance = {
+      ...stored,
+      registerHandler: undefined,
+      queue: async () => ({ messageId: "msg_route" }),
+      createQueueHandler: (_prefix, handler) => async (request) => {
+        try {
+          await handler(await request.json(), { queueName: "__libfx_wkf_workflow_libfx/session", messageId: "msg_recovery", attempt: 1 });
+          return new Response("ok");
+        } catch (error) {
+          return Response.json({ code: error?.code }, { status: 500 });
+        }
+      },
+    };
+    const ops = createAgent({ durability: world(instance, { name: "route", queueDurable: true }), name: "ops" });
+    try {
+      await ops.newSessionId();
+      const response = await ops.wakeHandler()(new Request("https://app.example/wake", { method: "POST", body: JSON.stringify({ runId: await ops.newSessionId() }) }));
+      assert.equal(response.status, 200, `the route acked the message: ${await response.clone().text()}`);
+    } finally {
+      await ops.close();
+      await stored.close();
+    }
+  });
 }
 
 // A World durability whose session stream reads are counted.
@@ -1215,6 +2289,75 @@ if (durabilityKind !== "memory") {
     assert.equal(text, "alpha-0 alpha-1 alpha-2", "a reader that comes later sees the whole turn");
     assert.ok(counts.reads > 0, "reading the view read the stream");
     await agent.close();
+  });
+}
+
+// Runs one burst turn on `durability`, with the chunk write of each word in
+// `slowWords` taking `delayMs` more, and returns what a reader open from the
+// start, the turn's own events, a reader that came after, and a reconnect
+// from the middle of the stream saw, and each write libfx made to the World.
+async function runBurst({ durability, waves, gapMs = 0, slowWords = [], delayMs = 400 }) {
+  const markers = slowWords.map((index) => `"delta":"${burstWord(index)} "`);
+  const slow = slowChunkWrites((text) => (markers.some((marker) => text.includes(marker)) ? delayMs : 0));
+  const writes = [];
+  const createBurstAgent = createDurableAgentFactory({ harness: burstHarness({ waves, gapMs }), defaultDurability: async () => memory(), name: "createBurstAgent" });
+  const agent = createBurstAgent({ durability: watchStreamWrites(durability, (event) => writes.push(event)) });
+  try {
+    const session = agent.session();
+    const turn = session.prompt("go", { messageId: "turn-burst" });
+    const count = waves.reduce((sum, words) => sum + words, 0) + 2;
+    const live = readLines(session.stream(0), count, 3000);
+    const events = [];
+    for await (const event of turn) if (event.type === "text_delta") events.push(event.delta);
+    await turn.result;
+    const liveLines = await live;
+    slow.restore();
+    const replay = await readLines(session.stream(0), count, 3000);
+    const cursor = replay[Math.floor(replay.length / 2)].cursor;
+    const reconnect = await readLines(session.stream(cursor), count, 1000);
+    return { events, liveLines, replay, cursor, reconnect, writes, delayed: slow.delayed };
+  } finally {
+    slow.restore();
+    await agent.close();
+  }
+}
+
+const deltasOf = (lines) => lines.filter((line) => line.type === "text_delta").map((line) => line.delta);
+const burstWords = (count) => Array.from({ length: count }, (_, index) => `${burstWord(index)} `);
+
+if (durabilityKind === "local") {
+  // world-local 5.1.1 writes a batch's chunk files in parallel, and a live
+  // reader shows any chunk file it finds, so a chunk that lands late shows
+  // after the ones behind it. local() writes its UI lines one at a time.
+  for (const [name, plan] of [
+    ["the first chunk of a batch lands late", { waves: [12], slowWords: [1] }],
+    ["a chunk in the middle of a batch lands late", { waves: [12], slowWords: [6] }],
+    ["the last chunk of a batch lands late", { waves: [12], slowWords: [11] }],
+    ["the first and a middle chunk of a batch land late", { waves: [12], slowWords: [1, 6] }],
+    ["a batch of two lands with its first chunk late", { waves: [3], slowWords: [1] }],
+    ["the one line of a turn lands late", { waves: [1], slowWords: [0] }],
+    ["the first batch is slow and a second wave of lines comes while it is written", { waves: [4, 4], gapMs: 100, slowWords: [1] }],
+  ]) {
+    test(`local() shows a turn's lines in order when ${name}`, async () => {
+      const ran = await runBurst({ durability: await durabilityFor(), ...plan });
+      const words = burstWords(plan.waves.reduce((sum, count) => sum + count, 0));
+      assert.equal(ran.delayed.length, plan.slowWords.length, "every slow write was applied once");
+      assert.deepEqual(deltasOf(ran.liveLines), words, "a reader that was open from the start shows the words in order");
+      assert.deepEqual(ran.events, words, "the turn's own events show the words in order");
+      assert.deepEqual(deltasOf(ran.replay), words, "a reader that came after shows them in order");
+      assert.deepEqual(ran.reconnect, ran.replay.filter((line) => line.cursor > ran.cursor), "a reconnect from the middle shows the lines after its cursor");
+      assert.deepEqual(ran.liveLines.map((line) => line.type), ran.replay.map((line) => line.type), "the live reader and the later one see the same lines");
+      assert.ok(ran.writes.filter((write) => write.op === "issue").every((write) => write.chunks.length === 1), "libfx gives local() one chunk per call");
+    });
+  }
+}
+
+if (durabilityKind === "world" || durabilityKind === "queue") {
+  test("a World that is not local() gets a batch of lines in one writeMulti call", async () => {
+    const ran = await runBurst({ durability: await durabilityFor(), waves: [12] });
+    assert.deepEqual([...deltasOf(ran.replay)].sort(), burstWords(12), "every word is in the stream");
+    const batches = ran.writes.filter((write) => write.op === "issue" && write.call === "writeMulti");
+    assert.ok(batches.length > 0 && batches.every((write) => write.chunks.length > 1), JSON.stringify(ran.writes));
   });
 }
 
@@ -1665,8 +2808,2115 @@ if (durabilityKind === "queue") {
   });
 }
 
+// A log of `count` slots as a World holds one: inputs, a chain of leases,
+// records and releases, and checkpoints whose `through` only moves forward.
+function randomLog(seed, count) {
+  let state = seed;
+  const next = () => (state = (state * 1103515245 + 12345) % 2147483648) / 2147483648;
+  const log = [];
+  let through = null;
+  for (let slot = 1; slot <= count; slot += 1) {
+    const roll = next();
+    let entry;
+    if (roll < 0.15 && slot > 2) {
+      through = String(Math.max(Number(through ?? 0), Math.floor(1 + next() * (slot - 1))));
+      entry = { k: "checkpoint", through, data: `c${slot}` };
+    } else if (roll < 0.35) entry = { k: "input", key: `prompt:p${slot}`, type: "prompt", messageId: `p${slot}` };
+    else entry = { k: ["lease", "record", "release"][Math.floor(next() * 3)], a: null, n: slot };
+    log.push({ cursor: String(slot), entry });
+  }
+  return log;
+}
+
+// The log as a whole read returns it: every entry after the newest
+// checkpoint's `through`, which is 0 without one.
+function wholeRead(log) {
+  let through = 0;
+  for (const { entry } of log) if (entry.k === "checkpoint") through = entry.through === null ? 0 : Number(entry.through);
+  return { entries: log.filter(({ cursor }) => Number(cursor) > through), through };
+}
+
+test("a log view extended by the entries after it reads as the whole log does, wherever it was cut", () => {
+  for (let seed = 1; seed <= 200; seed += 1) {
+    const log = randomLog(seed, 1 + (seed % 40));
+    const whole = wholeRead(log);
+    const chained = [...whole.entries].reverse().find(({ entry }) => ["lease", "record", "release"].includes(entry.k));
+    for (let cut = 0; cut <= log.length; cut += 1) {
+      const next = extendLogView(wholeRead(log.slice(0, cut)), log.slice(cut));
+      assert.ok(next, `seed ${seed} cut ${cut} kept a view`);
+      assert.deepEqual(next.entries, whole.entries, `seed ${seed} cut ${cut}`);
+      assert.equal(next.through, whole.through);
+      assert.equal(next.head, chained?.cursor ?? (whole.through ? String(whole.through) : "null"));
+    }
+  }
+  // A checkpoint covering less than the view starts after cannot stand for
+  // the view; only a whole read can answer it.
+  const view = { entries: [{ cursor: "12", entry: { k: "record", a: "11" } }], through: 10 };
+  assert.equal(extendLogView(view, [{ cursor: "13", entry: { k: "checkpoint", through: "5" } }]), null);
+});
+
+test("a worker starts from its sender's read only when the sender's entries took the very next slots", () => {
+  const read = [{ cursor: "7", entry: { k: "release" } }];
+  const input = (cursor) => ({ cursor, entry: { k: "input", messageId: "m" } });
+  assert.deepEqual(handoffEntries(read, 9, [input("10")]), [...read, input("10")]);
+  assert.deepEqual(handoffEntries(read, 9, [input("10"), input("11")]), [...read, input("10"), input("11")]);
+  // Another server's write landed between the read and the input.
+  assert.equal(handoffEntries(read, 9, [input("11")]), null);
+  assert.equal(handoffEntries(read, 9, [input("10"), input("12")]), null);
+  // Nothing written, or a log that cannot say what it has seen.
+  assert.equal(handoffEntries(read, 9, []), null);
+  assert.equal(handoffEntries(read, undefined, [input("10")]), null);
+  assert.equal(handoffEntries(read, null, [input("10")]), null);
+  // The worker gets what the World stored, not the sender's own objects.
+  const written = [input("10")];
+  handoffEntries(read, 9, written)[1].entry.changed = true;
+  assert.equal(written[0].entry.changed, undefined);
+});
+
+// A World durability that tells `onList(params)` of each log listing and
+// `onCreate(kind)` of each entry written.
+function watchingLog(base, { onList = () => {}, onCreate = () => {} } = {}) {
+  return {
+    ...base,
+    world: async () => {
+      const world = await base.world();
+      const list = world.events.list.bind(world.events);
+      const create = world.events.create.bind(world.events);
+      const events = Object.assign(Object.create(world.events), {
+        list(params, ...rest) {
+          onList(params);
+          return list(params, ...rest);
+        },
+        create(runId, event, ...rest) {
+          if (event?.eventType === "step_created") {
+            try { onCreate(JSON.parse(decoder.decode(event.eventData.input)).k); } catch {}
+          }
+          return create(runId, event, ...rest);
+        },
+      });
+      return Object.assign(Object.create(world), { events });
+    },
+  };
+}
+
+async function untilIdle(agent) {
+  const internals = agent[Symbol.for("libfx.durableInternals")];
+  for (let tries = 0; internals.liveWorkers() > 0; tries += 1) {
+    assert.ok(tries < 200, "the worker never let go");
+    await sleep(10);
+  }
+}
+
+if (durabilityKind !== "memory") {
+  test("a server reads again only what landed in a session's log since it last read it, and sees what a fresh server sees", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-log-view-"));
+    dirs.push(dir);
+    const lists = [];
+    const agent = createAgent({ durability: watchingLog(await durabilityAt(dir), { onList: (params) => lists.push(params) }) });
+    const session = agent.session();
+    for (const input of ["rho", "sigma", "tau", "chi"]) assert.equal((await textOf(session.prompt(input))).result.stopReason, "end_turn");
+    await untilIdle(agent);
+    const ours = await agent[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    // More entries than a read's first page, so a whole read lists two.
+    const first = await ours.read();
+    assert.ok(first.length > 10);
+    // A caller that changes what a read returned changes nothing stored.
+    for (const item of first) item.entry.changedByCaller = true;
+    const other = createAgent({ durability: await durabilityAt(dir) });
+    const theirs = await other[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    const fresh = async () => {
+      const reader = createAgent({ durability: await durabilityAt(dir) });
+      const entries = await (await reader[Symbol.for("libfx.durableInternals")].openLog(session.id)).read();
+      await reader.close();
+      return entries;
+    };
+    // Another server adds an input.
+    await theirs.append({ k: "input", key: "cancel:cnl_elsewhere", type: "cancel", messageId: "cnl_elsewhere" });
+    lists.length = 0;
+    const cached = await ours.read();
+    assert.equal(lists.length, 1, "one short page lists what landed since");
+    assert.equal(lists[0].pagination.cursor, undefined);
+    assert.deepEqual(cached, await fresh());
+    // Then a checkpoint that covers the chain: only the entries after its
+    // head are read, the input written after the head and the checkpoint.
+    const { head } = foldSessionLog(await theirs.read());
+    await theirs.append({ k: "checkpoint", through: head, data: "", pending: [], recent: [] });
+    const after = await ours.read();
+    assert.deepEqual(after, await fresh());
+    assert.deepEqual(after.map(({ entry }) => entry.k), ["input", "checkpoint"]);
+    // A view many entries behind reads only back to the newest checkpoint
+    // among them, not every entry since the view.
+    let last;
+    for (let index = 0; index < 15; index += 1) {
+      last = await theirs.append({ k: "input", key: `cancel:cnl_burst${index}`, type: "cancel", messageId: `cnl_burst${index}` });
+    }
+    await theirs.append({ k: "checkpoint", through: last, data: "", pending: [], recent: [] });
+    lists.length = 0;
+    const behind = await ours.read();
+    assert.equal(lists.length, 1, "the read stops at the checkpoint on its first page");
+    assert.deepEqual(behind, await fresh());
+    assert.deepEqual(behind.map(({ entry }) => entry.k), ["checkpoint"]);
+    for (const closing of [agent, other]) await closing.close();
+  });
+
+  test("a server whose listing skips a slot keeps no view past it, and reads the entry once the World shows it", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-log-gap-"));
+    dirs.push(dir);
+    // Slots the World's listings leave out, as a World can list a newer
+    // write before an earlier one has landed.
+    const hidden = new Set();
+    const hiding = async () => {
+      const base = await durabilityAt(dir);
+      return {
+        ...base,
+        world: async () => {
+          const world = await base.world();
+          const list = world.events.list.bind(world.events);
+          const events = Object.assign(Object.create(world.events), {
+            async list(...args) {
+              const page = await list(...args);
+              const slot = (event) => Number(/_(\d{26})$/.exec(String(event.eventId))?.[1]);
+              return { ...page, data: page.data.filter((event) => !hidden.has(slot(event))) };
+            },
+          });
+          return Object.assign(Object.create(world), { events });
+        },
+      };
+    };
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    const agent = createAgent({ durability: await hiding() });
+    const session = agent.session();
+    for (const input of ["omicron", "psi"]) assert.equal((await textOf(session.prompt(input))).result.stopReason, "end_turn");
+    await untilIdle(agent);
+    const ours = await internals(agent).openLog(session.id);
+    await ours.read();
+    assert.ok(Number.isSafeInteger(ours.newest()));
+    const other = createAgent({ durability: await durabilityAt(dir) });
+    const theirs = await internals(other).openLog(session.id);
+    // Another server writes three inputs, and the middle one does not list yet.
+    await theirs.append({ k: "input", key: "cancel:cnl_first", type: "cancel", messageId: "cnl_first" });
+    hidden.add(Number(await theirs.append({ k: "input", key: "cancel:cnl_late", type: "cancel", messageId: "cnl_late" })));
+    await theirs.append({ k: "input", key: "cancel:cnl_next", type: "cancel", messageId: "cnl_next" });
+    const ids = (entries) => entries.map(({ entry }) => entry.messageId);
+    const gapped = await ours.read();
+    assert.ok(ids(gapped).includes("cnl_first") && ids(gapped).includes("cnl_next") && !ids(gapped).includes("cnl_late"));
+    assert.equal(ours.newest(), null, "a read that skipped a slot hands no worker its view");
+    // A server's first, whole read keeps no view past the gap either.
+    const late = createAgent({ durability: await hiding() });
+    const latecomer = await internals(late).openLog(session.id);
+    assert.ok(!ids(await latecomer.read()).includes("cnl_late"));
+    assert.equal(latecomer.newest(), null);
+    hidden.clear();
+    // Nor does a whole read that did not reach the run's first event.
+    hidden.add(1);
+    const bottom = createAgent({ durability: await hiding() });
+    const unreached = await internals(bottom).openLog(session.id);
+    await unreached.read();
+    assert.equal(unreached.newest(), null, "a whole read that missed the first slot keeps no view");
+    hidden.clear();
+    const fresh = createAgent({ durability: await durabilityAt(dir) });
+    const whole = await (await internals(fresh).openLog(session.id)).read();
+    assert.ok(ids(whole).includes("cnl_late"));
+    for (const log of [ours, latecomer, unreached]) {
+      assert.deepEqual(await log.read(), whole, "the entry is read once the World lists it");
+      assert.ok(Number.isSafeInteger(log.newest()));
+    }
+    // The lowest of the newer writes lists late: the newer listing does not
+    // reach the view, so the read is whole and keeps no view.
+    hidden.add(Number(await theirs.append({ k: "input", key: "cancel:cnl_low", type: "cancel", messageId: "cnl_low" })));
+    await theirs.append({ k: "input", key: "cancel:cnl_high", type: "cancel", messageId: "cnl_high" });
+    assert.ok(!ids(await ours.read()).includes("cnl_low"));
+    assert.equal(ours.newest(), null, "a newer listing that does not reach the view hands no worker its view");
+    hidden.clear();
+    assert.ok(ids(await ours.read()).includes("cnl_low"));
+    // A whole read that stops at a checkpoint keeps a view, but only when its
+    // listing reached that checkpoint's through.
+    const through = await theirs.append({ k: "input", key: "cancel:cnl_covered", type: "cancel", messageId: "cnl_covered" });
+    await theirs.append({ k: "input", key: "cancel:cnl_after", type: "cancel", messageId: "cnl_after" });
+    await theirs.append({ k: "checkpoint", through, data: "", pending: [], recent: [] });
+    for (let slot = 1; slot <= Number(through) + 1; slot += 1) hidden.add(slot);
+    const short = createAgent({ durability: await hiding() });
+    const shortLog = await internals(short).openLog(session.id);
+    assert.ok(!ids(await shortLog.read()).includes("cnl_after"));
+    assert.equal(shortLog.newest(), null, "a listing that ended above the checkpoint's through keeps no view");
+    hidden.clear();
+    const cold = createAgent({ durability: await hiding() });
+    const coldLog = await internals(cold).openLog(session.id);
+    const coldRead = await coldLog.read();
+    assert.deepEqual(coldRead.map(({ entry }) => entry.k), ["input", "checkpoint"]);
+    assert.ok(Number.isSafeInteger(coldLog.newest()), "a whole read that stopped at a checkpoint keeps a view");
+    assert.deepEqual(await shortLog.read(), coldRead);
+    for (const closing of [agent, other, late, bottom, fresh, short, cold]) await closing.close();
+  });
+
+  test("a write a log makes while its own read lists shows in its next read", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-log-own-write-"));
+    dirs.push(dir);
+    // Runs once inside the next listing, after the World answered it.
+    let during = null;
+    const base = await durabilityAt(dir);
+    const durability = {
+      ...base,
+      world: async () => {
+        const world = await base.world();
+        const list = world.events.list.bind(world.events);
+        const events = Object.assign(Object.create(world.events), {
+          async list(...args) {
+            const page = await list(...args);
+            const write = during;
+            during = null;
+            await write?.();
+            return page;
+          },
+        });
+        return Object.assign(Object.create(world), { events });
+      },
+    };
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    for (const input of ["iota", "kappa"]) assert.equal((await textOf(session.prompt(input))).result.stopReason, "end_turn");
+    await untilIdle(agent);
+    const ours = await internals(agent).openLog(session.id);
+    await ours.read();
+    let written;
+    during = async () => { written = await ours.append({ k: "note", n: 1 }); };
+    const listed = await ours.read();
+    assert.ok(written && !listed.some(({ cursor }) => cursor === written), "the listing was answered before the write");
+    const next = await ours.read();
+    assert.ok(next.some(({ cursor }) => cursor === written));
+    const fresh = createAgent({ durability: await durabilityAt(dir) });
+    assert.deepEqual(next, await (await internals(fresh).openLog(session.id)).read());
+    for (const closing of [agent, fresh]) await closing.close();
+  });
+}
+
+if (durabilityKind === "queue") {
+  test("a prompt the request runs itself starts its worker from the sender's read, without reading the log again", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-handoff-"));
+    dirs.push(dir);
+    const ops = [];
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const agent = createAgent({ durability: watchingLog(base, { onList: () => ops.push("list"), onCreate: (kind) => ops.push(kind) }) });
+    const session = agent.session();
+    assert.equal((await textOf(session.prompt("upsilon"))).result.stopReason, "end_turn");
+    await untilIdle(agent);
+    ops.length = 0;
+    assert.equal((await textOf(session.prompt("phi"))).result.stopReason, "end_turn");
+    const input = ops.indexOf("input");
+    const lease = ops.indexOf("lease", input);
+    assert.ok(input >= 0 && lease > input, JSON.stringify(ops));
+    assert.deepEqual(ops.slice(input + 1, lease), [], "nothing read or written between the input and the worker's lease");
+    await agent.close();
+  });
+
+  test("a new session's first prompt the request runs itself starts its worker from the sender's read", async () => {
+    for (const inBandFence of [false, true]) {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-handoff-new-"));
+      dirs.push(dir);
+      const ops = [];
+      const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000, inBandFence });
+      const agent = createAgent({ durability: watchingLog(base, { onList: () => ops.push("list"), onCreate: (kind) => ops.push(kind) }) });
+      const session = agent.session();
+      assert.equal((await textOf(session.prompt("chi"))).result.stopReason, "end_turn");
+      const input = ops.indexOf("input");
+      const lease = ops.indexOf("lease", input);
+      assert.ok(input >= 0 && lease > input, JSON.stringify(ops));
+      assert.deepEqual(ops.slice(input + 1, lease), [], `nothing read or written between the input and the worker's lease (inBandFence ${inBandFence})`);
+      await untilIdle(agent);
+      // The session goes on from the log the first turn left.
+      assert.equal((await textOf(session.prompt("psi"))).result.stopReason, "end_turn");
+      await agent.close();
+    }
+  });
+
+  test("a worker reads the log itself when another writer creates the new session's run first", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-handoff-race-"));
+    dirs.push(dir);
+    const ops = [];
+    // Runs once, just before this agent creates the run.
+    let before = null;
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const watched = watchingLog(base, { onList: () => ops.push("list"), onCreate: (kind) => ops.push(kind) });
+    const durability = {
+      ...watched,
+      world: async () => {
+        const world = await watched.world();
+        const create = world.events.create.bind(world.events);
+        const events = Object.assign(Object.create(world.events), {
+          async create(runId, event, ...rest) {
+            if (before && event?.eventType === "run_created") {
+              const write = before;
+              before = null;
+              await write(runId);
+            }
+            return create(runId, event, ...rest);
+          },
+        });
+        return Object.assign(Object.create(world), { events });
+      },
+    };
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    const agent = createAgent({ durability });
+    const other = createAgent({ durability: await durabilityAt(dir) });
+    before = async (runId) => (await internals(other).openLog(runId)).append({ k: "note", n: 1 });
+    // An id this agent did not mint, so its sender reads the log before it
+    // tries to create the run, as a first prompt from another server does.
+    const session = agent.session(await other.newSessionId());
+    assert.equal((await textOf(session.prompt("tau"))).result.stopReason, "end_turn");
+    assert.equal(before, null, "the other writer created the run");
+    const input = ops.indexOf("input");
+    const lease = ops.indexOf("lease", input);
+    assert.ok(input >= 0 && lease > input, JSON.stringify(ops));
+    assert.ok(ops.slice(input + 1, lease).includes("list"), "the worker read the log before its lease");
+    for (const closing of [agent, other]) await closing.close();
+  });
+
+  test("a first prompt on an id another server minted starts its worker from the sender's read once its sender creates the run", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-handoff-unminted-"));
+    dirs.push(dir);
+    const ops = [];
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const agent = createAgent({ durability: watchingLog(base, { onList: () => ops.push("list"), onCreate: (kind) => ops.push(kind) }) });
+    const other = createAgent({ durability: await durabilityAt(dir) });
+    // Not minted here: the sender reads the missing run first, then creates it.
+    const session = agent.session(await other.newSessionId());
+    assert.equal((await textOf(session.prompt("upsilon"))).result.stopReason, "end_turn");
+    const input = ops.indexOf("input");
+    const lease = ops.indexOf("lease", input);
+    assert.ok(input >= 0 && ops.indexOf("list") < input && lease > input, JSON.stringify(ops));
+    assert.deepEqual(ops.slice(input + 1, lease), [], "the worker took the sender's read of the run it created");
+    for (const closing of [agent, other]) await closing.close();
+  });
+
+  test("a new chat's first lease is written in-band where the World fences in-band writes", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-fresh-inband-"));
+    dirs.push(dir);
+    const leases = [];
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000, inBandFence: true });
+    const durability = {
+      ...base,
+      world: async () => {
+        const world = await base.world();
+        const create = world.events.create.bind(world.events);
+        const events = Object.assign(Object.create(world.events), {
+          create(runId, event, params, ...rest) {
+            if (event?.eventType === "step_created") {
+              try { if (JSON.parse(decoder.decode(event.eventData.input)).k === "lease") leases.push(params?.inBand === true); } catch {}
+            }
+            return create(runId, event, params, ...rest);
+          },
+        });
+        return Object.assign(Object.create(world), { events });
+      },
+    };
+    const agent = createAgent({ durability });
+    assert.equal((await textOf(agent.session().prompt("phi"))).result.stopReason, "end_turn");
+    assert.ok(leases.length > 0, "the turn took a lease");
+    assert.equal(leases[0], true, "the first lease was written in-band");
+    await agent.close();
+  });
+
+  test("a creation event that does not land at the very next slot leaves the worker to read the log itself", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-handoff-skip-"));
+    dirs.push(dir);
+    const ops = [];
+    let raced = false;
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    const other = createAgent({ durability: await durabilityAt(dir) });
+    const id = await other.newSessionId();
+    const otherLog = await internals(other).openLog(id);
+    const watched = watchingLog(base, { onList: () => ops.push("list"), onCreate: (kind) => ops.push(kind) });
+    const durability = {
+      ...watched,
+      world: async () => {
+        const world = await watched.world();
+        const create = world.events.create.bind(world.events);
+        const events = Object.assign(Object.create(world.events), {
+          async create(runId, event, ...rest) {
+            if (!raced && runId === id && event?.eventType === "run_started") {
+              raced = true;
+              // Another server's entries land after the run is created, then
+              // the World answers this run_started with an event two slots on,
+              // past them.
+              await create(runId, event, ...rest).catch(() => {});
+              await otherLog.append({ k: "note", n: 1 });
+              await otherLog.append({ k: "note", n: 2 });
+              const listed = (await world.events.list({ runId, pagination: { limit: 100 } })).data;
+              const newest = Math.max(...listed.map((event) => Number(/(\d{26})$/.exec(event.eventId)[1])));
+              return { event: { eventId: `evnt_${String(newest).padStart(26, "0")}` } };
+            }
+            return create(runId, event, ...rest);
+          },
+        });
+        return Object.assign(Object.create(world), { events });
+      },
+    };
+    const agent = createAgent({ durability });
+    assert.equal((await textOf(agent.session(id).prompt("omicron"))).result.stopReason, "end_turn");
+    assert.ok(raced, "the run_started answer was replaced");
+    const input = ops.indexOf("input");
+    const lease = ops.indexOf("lease", input);
+    assert.ok(input >= 0 && lease > input, JSON.stringify(ops));
+    assert.ok(ops.slice(input + 1, lease).includes("list"), "the worker read the log before its lease");
+    for (const closing of [agent, other]) await closing.close();
+  });
+
+  test("a worker reads the log itself when another write lands between its sender's read and the input", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-handoff-gap-"));
+    dirs.push(dir);
+    const ops = [];
+    // Runs once, just before the next input is written.
+    let before = null;
+    const kindOf = (event) => {
+      try { return JSON.parse(decoder.decode(event.eventData.input)).k; } catch { return null; }
+    };
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const watched = watchingLog(base, { onList: () => ops.push("list"), onCreate: (kind) => ops.push(kind) });
+    const durability = {
+      ...watched,
+      world: async () => {
+        const world = await watched.world();
+        const create = world.events.create.bind(world.events);
+        const events = Object.assign(Object.create(world.events), {
+          async create(runId, event, ...rest) {
+            if (before && event?.eventType === "step_created" && kindOf(event) === "input") {
+              const write = before;
+              before = null;
+              await write();
+            }
+            return create(runId, event, ...rest);
+          },
+        });
+        return Object.assign(Object.create(world), { events });
+      },
+    };
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    assert.equal((await textOf(session.prompt("lambda"))).result.stopReason, "end_turn");
+    await untilIdle(agent);
+    const other = createAgent({ durability: await durabilityAt(dir) });
+    const theirs = await internals(other).openLog(session.id);
+    ops.length = 0;
+    before = () => theirs.append({ k: "note", n: 1 });
+    assert.equal((await textOf(session.prompt("mu"))).result.stopReason, "end_turn");
+    const input = ops.indexOf("input");
+    const lease = ops.indexOf("lease", input);
+    assert.ok(input >= 0 && lease > input, JSON.stringify(ops));
+    assert.ok(ops.slice(input + 1, lease).includes("list"), "the worker read the log before its lease");
+    for (const closing of [agent, other]) await closing.close();
+  });
+
+  const entryOfEvent = (event) => {
+    try { return event?.eventType === "step_created" ? JSON.parse(decoder.decode(event.eventData.input)) : null; } catch { return null; }
+  };
+  // A World with hooks: before(entry) runs before a write, after(entry) once
+  // it landed, onList() at each listing, onQueue(payload, options) before a send.
+  const hookedWorld = (base, hooks) => ({
+    ...base,
+    world: async () => {
+      const world = await base.world();
+      const list = world.events.list.bind(world.events);
+      const create = world.events.create.bind(world.events);
+      const queue = world.queue.bind(world);
+      const events = Object.assign(Object.create(world.events), {
+        async list(...args) {
+          await hooks.onList?.(args[0]);
+          return list(...args);
+        },
+        async create(runId, event, ...rest) {
+          const entry = entryOfEvent(event);
+          if (entry) await hooks.before?.(entry);
+          const result = await create(runId, event, ...rest);
+          if (entry) await hooks.after?.(entry);
+          return result;
+        },
+      });
+      return Object.assign(Object.create(world), {
+        events,
+        async queue(name, payload, options = {}) {
+          await hooks.onQueue?.(payload, options);
+          return queue(name, payload, options);
+        },
+      });
+    },
+  });
+  const internalsOf = (agent) => agent[Symbol.for("libfx.durableInternals")];
+
+  test("a prompt's worker reads the log again when a turn ran here after its sender's read, so the prompt starts once", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-handoff-stale-"));
+    dirs.push(dir);
+    // Runs once, at the first listing after a's release: a's worker reading
+    // the log again, once it stopped running. Then the next release, b's,
+    // resolves `bReleased`.
+    let onRelease = null;
+    let beforeList = null;
+    let ranB;
+    const bReleased = new Promise((resolve) => { ranB = resolve; });
+    let bStored;
+    const stored = new Promise((resolve) => { bStored = resolve; });
+    // Resolves at the next listing, once armed.
+    let listed = null;
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const durability = hookedWorld(base, {
+      onList: async () => {
+        const wake = listed;
+        listed = null;
+        wake?.();
+        const run = beforeList;
+        beforeList = null;
+        await run?.();
+      },
+      // b's sender goes on from its write, to its backstop and its worker,
+      // once the turn before b ran b here and its worker read the log
+      // again, with nothing running.
+      after: async (entry) => {
+        if (entry.k === "release") {
+          if (onRelease) [beforeList, onRelease] = [onRelease, null];
+          else ranB();
+        }
+        if (entry.k === "input" && entry.messageId === "stale-b") {
+          bStored();
+          await bReleased;
+          await new Promise((resolve) => { listed = resolve; });
+        }
+      },
+    });
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    // a's turn ends before its release lands.
+    let sent;
+    const second = new Promise((resolve) => { sent = resolve; });
+    // b's sender reads the log after a's worker stopped and stores b before
+    // that worker reads the log again, so a's worker runs b first.
+    onRelease = async () => {
+      sent(textOf(session.prompt("nu", { messageId: "stale-b" })));
+      await stored;
+    };
+    assert.equal((await textOf(session.prompt("xi", { messageId: "stale-a" }))).result.stopReason, "end_turn");
+    const { text, result } = await second;
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "nu-0 nu-1 nu-2");
+    await untilIdle(agent);
+    assert.deepEqual(prompted.filter((id) => id === "stale-b"), ["stale-b"], "b's turn started once");
+    await agent.close();
+  });
+
+
+  test("a sender that reads while a claim's lease is still landing does not start a turn twice", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-lease-landing-"));
+    dirs.push(dir);
+    let onLease = null;
+    let bStored;
+    const stored = new Promise((resolve) => { bStored = resolve; });
+    let armedRelease = false;
+    let ranB;
+    const bReleased = new Promise((resolve) => { ranB = resolve; });
+    let listed = null;
+    const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+    const durability = hookedWorld(base, {
+      onList: () => { const wake = listed; listed = null; wake?.(); },
+      before: async (entry) => {
+        if (entry.k === "lease" && onLease) { const run = onLease; onLease = null; await run(); }
+      },
+      after: (entry) => {
+        if (entry.k === "input" && entry.messageId === "m2-b") bStored();
+        if (entry.k === "release" && armedRelease) { armedRelease = false; ranB(); }
+      },
+      onQueue: async (payload, options) => {
+        if (payload?.input?.messageId === "m2-b" && options.delaySeconds > 0) {
+          await bReleased;
+          await new Promise((resolve) => { listed = resolve; });
+        }
+      },
+    });
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    assert.equal((await textOf(session.prompt("warm", { messageId: "m2-w" }))).result.stopReason, "end_turn");
+    await untilIdle(agent);
+    let sent;
+    const second = new Promise((resolve) => { sent = resolve; });
+    // a's claim is running, its lease not yet in the log, when b's sender
+    // marks and reads; b lands before the lease does.
+    onLease = async () => {
+      armedRelease = true;
+      sent(textOf(session.prompt("nu", { messageId: "m2-b" })));
+      await stored;
+    };
+    const first = await textOf(session.prompt("xi", { messageId: "m2-a" }));
+    assert.equal(first.result.stopReason, "end_turn");
+    const { text, result } = await second;
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "nu-0 nu-1 nu-2");
+    await untilIdle(agent);
+    assert.deepEqual(prompted.filter((id) => id.startsWith("m2-")), ["m2-w", "m2-a", "m2-b"], "each turn started once");
+    await agent.close();
+  });
+
+  test("a prompt whose turn another sender's worker ran before its own worker started starts once", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-other-sender-"));
+    dirs.push(dir);
+    let onBStored = null;
+    const pending = [];
+    const { durability: base } = await queueWorldAt(dir, {
+      queueLeases: true, runInRequest: true, maxDurationMs: 60_000,
+      waitUntil: (work) => pending.push(work),
+    });
+    const durability = hookedWorld(base, {
+      // b's sender goes on from its write, to its backstop and its worker,
+      // once c's worker ran b and relinquished the worker.
+      after: async (entry) => {
+        if (entry.k === "input" && entry.messageId === "bc-b" && onBStored) {
+          const run = onBStored;
+          onBStored = null;
+          run();
+          await cTurn;
+          // The turn can finish before receive()'s finally. Only warm and c
+          // have waitUntil work here: b is still held at its input write.
+          await Promise.all(pending);
+        }
+      },
+    });
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    assert.equal((await textOf(session.prompt("warm", { messageId: "bc-w" }))).result.stopReason, "end_turn");
+    await Promise.all(pending);
+    let cTurn;
+    onBStored = () => { cTurn = textOf(session.prompt("chi", { messageId: "bc-c" })); };
+    const b = await textOf(session.prompt("nu", { messageId: "bc-b" }));
+    const c = await cTurn;
+    assert.equal(b.text, "nu-0 nu-1 nu-2");
+    assert.equal(c.text, "chi-0 chi-1 chi-2");
+    await Promise.all(pending);
+    assert.deepEqual(prompted.filter((id) => id.startsWith("bc-")), ["bc-w", "bc-b", "bc-c"], "each turn started once");
+    await agent.close();
+  });
+
+  for (const [how, what] of [["backstop", "a backstop send"], ["input", "an input write"]]) {
+    test(`${what} that fails leaves no worker held`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-held-fail-"));
+      dirs.push(dir);
+      const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+      const durability = hookedWorld(base, {
+        before: (entry) => { if (how === "input" && entry.k === "input" && entry.messageId === "f-b") throw new Error("input write failed"); },
+        onQueue: (payload, options) => { if (how === "backstop" && payload?.input?.messageId === "f-b" && options.delaySeconds > 0) throw new Error("backstop failed"); },
+      });
+      const agent = createAgent({ durability });
+      const session = agent.session();
+      assert.equal((await textOf(session.prompt("warm", { messageId: "f-w" }))).result.stopReason, "end_turn");
+      await untilIdle(agent);
+      await assert.rejects(textOf(session.prompt("nu", { messageId: "f-b" })));
+      assert.equal(internalsOf(agent).liveWorkers(), 0, "no worker is left held");
+      await agent.close();
+    });
+  }
+}
+
+// A durability whose World records each call it takes, as `[name, runId]`
+// with `name` `list`, `getInfo`, `create:<eventType>`, `create:<entry
+// kind>` or `queue`, and fails a call once where `faults` names it:
+// `faults.add("create:input")`.
+function countingWorld(base, calls, faults = new Set()) {
+  const failOnce = (name, runId) => {
+    calls.push([name, runId]);
+    if (!faults.delete(name)) return;
+    throw Object.assign(new Error("injected failure"), { status: 503, call: name });
+  };
+  return {
+    ...base,
+    world: async () => {
+      const world = await base.world();
+      const list = world.events.list.bind(world.events);
+      const create = world.events.create.bind(world.events);
+      const getInfo = world.streams.getInfo.bind(world.streams);
+      const queue = world.queue.bind(world);
+      const events = Object.assign(Object.create(world.events), {
+        list(...args) {
+          calls.push(["list", args[0]?.runId]);
+          return list(...args);
+        },
+        async create(runId, event, ...rest) {
+          let name = `create:${event?.eventType}`;
+          if (event?.eventType === "step_created") {
+            try { name = `create:${JSON.parse(decoder.decode(event.eventData.input)).k}`; } catch {}
+          }
+          failOnce(name, runId);
+          return create(runId, event, ...rest);
+        },
+      });
+      const streams = Object.assign(Object.create(world.streams), {
+        getInfo(...args) {
+          calls.push(["getInfo", args[0]]);
+          return getInfo(...args);
+        },
+      });
+      return Object.assign(Object.create(world), {
+        events,
+        streams,
+        async queue(...args) {
+          failOnce("queue", args[1]?.runId);
+          return queue(...args);
+        },
+      });
+    },
+  };
+}
+
+// The calls for session `id`, and those up to its first queue send.
+const callsOf = (calls, id) => calls.filter(([, runId]) => runId === id).map(([name]) => name);
+const admission = (calls, id) => {
+  const mine = callsOf(calls, id);
+  return mine.slice(0, mine.indexOf("queue") + 1);
+};
+const reads = (names) => names.filter((name) => name === "list" || name === "getInfo").length;
+
+if (durabilityKind !== "memory") {
+  test("a new chat's first prompt, on an id this process minted, reads nothing before it is stored, retried or not", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-fresh-"));
+    dirs.push(dir);
+    const calls = [];
+    const agent = createAgent({ durability: countingWorld(await durabilityAt(dir), calls) });
+    const id = await agent.newSessionId();
+    const first = agent.session(id).prompt("alpha", { messageId: "turn-fresh" });
+    assert.equal((await first.accepted).sessionId, id);
+    assert.deepEqual(admission(calls, id), ["create:run_created", "create:run_started", "create:input", "queue"]);
+    assert.equal((await first.result).stopReason, "end_turn");
+    await untilIdle(agent);
+    // A retry of it reads the session as before, and runs nothing again.
+    const ranBefore = ran.length;
+    calls.length = 0;
+    const again = await agent.session(id).prompt("alpha", { messageId: "turn-fresh" }).result;
+    assert.equal(again.repeated, true);
+    assert.deepEqual(ran.slice(ranBefore).filter((step) => step.startsWith("turn-fresh:")), [], "the retry ran nothing");
+    assert.ok(reads(callsOf(calls, id)) > 0, "the retry read the session");
+    // A session the agent names itself is new as well.
+    calls.length = 0;
+    const own = agent.session();
+    const turn = own.prompt("beta");
+    await turn.accepted;
+    assert.deepEqual(admission(calls, own.id), ["create:run_created", "create:run_started", "create:input", "queue"]);
+    assert.equal((await turn.result).stopReason, "end_turn");
+    assert.deepEqual(JSON.parse(decoder.decode(await agent.session(id).checkpoint())), ["alpha-0", "alpha-1", "alpha-2"]);
+    await agent.close();
+  });
+
+  test("a prompt aborted while its run is being created stores and queues nothing, and its same-id retry runs once", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-fresh-abort-"));
+    dirs.push(dir);
+    const calls = [];
+    const counted = countingWorld(await durabilityAt(dir), calls);
+    let started;
+    let release;
+    const holding = new Promise((resolve) => { started = resolve; });
+    const released = new Promise((resolve) => { release = resolve; });
+    let id;
+    const durability = {
+      ...counted,
+      world: async () => {
+        const world = await counted.world();
+        const create = world.events.create.bind(world.events);
+        const events = Object.assign(Object.create(world.events), {
+          async create(runId, event, ...rest) {
+            if (runId === id && event?.eventType === "run_created") {
+              started();
+              await released;
+            }
+            return create(runId, event, ...rest);
+          },
+        });
+        return Object.assign(Object.create(world), { events });
+      },
+    };
+    const agent = createAgent({ durability });
+    try {
+      id = await agent.newSessionId();
+      const messageId = "turn-abort-create";
+      const before = ran.length;
+      const promptedBefore = prompted.length;
+      const controller = new AbortController();
+      const turn = agent.session(id).prompt("omicron", { messageId, signal: controller.signal });
+      await holding;
+      controller.abort();
+      release();
+      assert.equal((await turn.accepted).sessionId, id);
+      assert.equal((await turn.result).stopReason, "cancelled");
+      await untilIdle(agent);
+      assert.deepEqual(callsOf(calls, id), ["create:run_created", "create:run_started"], "the aborted prompt wrote only the run's creation, with no input or queue send");
+      assert.deepEqual(prompted.slice(promptedBefore), [], "the aborted prompt started no turn");
+      assert.deepEqual(ran.slice(before), [], "the aborted prompt ran no steps");
+      calls.length = 0;
+      const retry = agent.session(id).prompt("omicron", { messageId });
+      await retry.accepted;
+      assert.ok(reads(admission(calls, id)) > 0, "the retry read the run the aborted prompt created");
+      const result = await retry.result;
+      assert.equal(result.stopReason, "end_turn");
+      assert.notEqual(result.repeated, true, "the aborted prompt did not run the turn");
+      await untilIdle(agent);
+      assert.equal(callsOf(calls, id).filter((name) => name === "create:input").length, 1, "the retry stored the input once");
+      assert.equal(callsOf(calls, id).filter((name) => name === "queue").length, 1, "the retry queued the input once");
+      assert.deepEqual(prompted.slice(promptedBefore), [messageId], "the retry started the turn once");
+      assert.deepEqual(ran.slice(before), [0, 1, 2].map((step) => `${messageId}:${step}`), "the retry ran each step once");
+      assert.deepEqual(JSON.parse(decoder.decode(await agent.session(id).checkpoint())), ["omicron-0", "omicron-1", "omicron-2"]);
+    } finally {
+      release();
+      await agent.close();
+    }
+  });
+
+  test("a minted id another server prompted first is read as before, and its turn runs once", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-fresh-other-"));
+    dirs.push(dir);
+    const calls = [];
+    const agent = createAgent({ durability: countingWorld(await durabilityAt(dir), calls) });
+    const other = createAgent({ durability: await durabilityAt(dir) });
+    // Sequential: the other server ran the turn before this one's first prompt.
+    const id = await agent.newSessionId();
+    const ranBefore = ran.length;
+    assert.equal((await other.session(id).prompt("gamma", { messageId: "turn-g" }).result).stopReason, "end_turn");
+    await untilIdle(other);
+    const mine = await agent.session(id).prompt("gamma", { messageId: "turn-g" }).result;
+    assert.equal(mine.repeated, true, "the run existed, so the turn is answered from it");
+    assert.ok(reads(admission(calls, id)) > 0, "the run existed, so the session was read");
+    assert.deepEqual(ran.slice(ranBefore).filter((step) => step.startsWith("turn-g:")), ["turn-g:0", "turn-g:1", "turn-g:2"]);
+    // Concurrent: both servers send one first prompt together.
+    const both = await agent.newSessionId();
+    const ranThen = ran.length;
+    const results = await Promise.all([agent, other].map((each) => each.session(both).prompt("delta", { messageId: "turn-d" }).result));
+    for (const result of results) assert.equal(result.stopReason, "end_turn");
+    await untilIdle(agent);
+    await untilIdle(other);
+    assert.deepEqual(ran.slice(ranThen).filter((step) => step.startsWith("turn-d:")).sort(), ["turn-d:0", "turn-d:1", "turn-d:2"], "the turn ran once");
+    assert.deepEqual(JSON.parse(decoder.decode(await agent.session(both).checkpoint())), ["delta-0", "delta-1", "delta-2"]);
+    for (const closing of [agent, other]) await closing.close();
+  });
+
+  test("a run_created that lands past the first slot does not count as creating the run", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-fresh-late-"));
+    dirs.push(dir);
+    const calls = [];
+    const counted = countingWorld(await durabilityAt(dir), calls);
+    let id = null;
+    // A World that answers run_created on an existing run with success, at a
+    // later slot, instead of refusing it.
+    const durability = {
+      ...counted,
+      world: async () => {
+        const world = await counted.world();
+        const create = world.events.create.bind(world.events);
+        const events = Object.assign(Object.create(world.events), {
+          async create(runId, event, ...rest) {
+            if (runId === id && event?.eventType === "run_created") {
+              await create(runId, event, ...rest).catch(() => {});
+              return { event: { eventId: `evnt_${String(7).padStart(26, "0")}` } };
+            }
+            return create(runId, event, ...rest);
+          },
+        });
+        return Object.assign(Object.create(world), { events });
+      },
+    };
+    const agent = createAgent({ durability });
+    const other = createAgent({ durability: await durabilityAt(dir) });
+    id = await agent.newSessionId();
+    const ranBefore = ran.length;
+    assert.equal((await other.session(id).prompt("zeta", { messageId: "turn-z" }).result).stopReason, "end_turn");
+    await untilIdle(other);
+    const mine = await agent.session(id).prompt("zeta", { messageId: "turn-z" }).result;
+    assert.equal(mine.repeated, true, "the run existed, so the turn is answered from it");
+    assert.ok(reads(admission(calls, id)) > 0, "the session was read");
+    assert.deepEqual(ran.slice(ranBefore).filter((step) => step.startsWith("turn-z:")), ["turn-z:0", "turn-z:1", "turn-z:2"], "the turn ran once");
+    for (const closing of [agent, other]) await closing.close();
+  });
+
+  test("a new chat's first prompt whose write fails is stored by its retry once, and queued", async () => {
+    for (const fault of ["create:run_started", "create:input", "queue"]) {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-fresh-fail-"));
+      dirs.push(dir);
+      const calls = [];
+      const faults = new Set([fault]);
+      const base = durabilityKind === "queue"
+        ? (await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000, reserveMs: 100 })).durability
+        : await durabilityAt(dir);
+      const agent = createAgent({ durability: countingWorld(base, calls, faults) });
+      const id = await agent.newSessionId();
+      const messageId = `turn-${fault.replace(/[^a-z]/g, "")}`;
+      await assert.rejects(agent.session(id).prompt("eps", { messageId }).accepted, { message: "injected failure", status: 503, call: fault }, fault);
+      const writes = ["create:run_created", "create:run_started", "create:input", "queue"];
+      assert.deepEqual(callsOf(calls, id), writes.slice(0, writes.indexOf(fault) + 1), `${fault}: only the writes through the failed call were attempted`);
+      const ranBefore = ran.length;
+      calls.length = 0;
+      const retry = agent.session(id).prompt("eps", { messageId });
+      await retry.accepted;
+      assert.ok(reads(admission(calls, id)) > 0, `${fault}: the retry read the session`);
+      assert.equal(callsOf(calls, id).filter((name) => name === "queue").length, 1, `${fault}: the retry queued its message once`);
+      const result = await retry.result;
+      assert.equal(result.stopReason, "end_turn", fault);
+      assert.notEqual(result.repeated, true, `${fault}: no earlier attempt ran it`);
+      await untilIdle(agent);
+      assert.deepEqual(ran.slice(ranBefore).filter((step) => step.startsWith(`${messageId}:`)), [0, 1, 2].map((step) => `${messageId}:${step}`), `${fault}: it ran once`);
+      const inputs = callsOf(calls, id).filter((name) => name === "create:input").length;
+      assert.equal(inputs, fault === "queue" ? 0 : 1, `${fault}: the input is stored once`);
+      await agent.close();
+    }
+  });
+}
+
+if (durabilityKind === "queue") {
+  // A durability whose World holds the backstop of each prompt a request
+  // runs itself, the delayed send keyed by the prompt alone, until the test
+  // lets it go or fails it.
+  // It records `queued` in `calls` once the queue took the backstop, and
+  // `stream` for each stream write.
+  const holdingBackstops = (base, calls) => {
+    const held = [];
+    const cancelStored = barrier();
+    let waiting = null;
+    const durability = {
+      ...base,
+      world: async () => {
+        const world = await base.world();
+        const queue = world.queue.bind(world);
+        const write = world.streams.write.bind(world.streams);
+        const create = world.events.create.bind(world.events);
+        const events = Object.assign(Object.create(world.events), {
+          async create(...args) {
+            const result = await create(...args);
+            const event = args[1];
+            const entry = event?.eventType === "step_created" ? JSON.parse(decoder.decode(event.eventData.input)) : null;
+            if (entry?.k === "input" && entry.type === "cancel") cancelStored.resolve();
+            return result;
+          },
+        });
+        const streams = Object.assign(Object.create(world.streams), {
+          write(runId, ...rest) {
+            calls.push(["stream", runId]);
+            return write(runId, ...rest);
+          },
+          writeMulti: undefined,
+        });
+        return Object.assign(Object.create(world), {
+          events,
+          streams,
+          async queue(name, payload, options) {
+            const backstop = options?.delaySeconds > 0 && options.idempotencyKey === `${payload.runId}:prompt:${payload.input?.messageId}`;
+            if (!backstop) return queue(name, payload, options);
+            await new Promise((resolve, reject) => {
+              held.push({ release: resolve, fail: reject });
+              waiting?.();
+            });
+            const sent = await queue(name, payload, options);
+            calls.push(["queued", payload.runId]);
+            return sent;
+          },
+        });
+      },
+    };
+    const next = async () => {
+      while (held.length === 0) await new Promise((resolve) => { waiting = resolve; });
+      return held.shift();
+    };
+    return { durability, next, cancelStored: cancelStored.promise };
+  };
+  const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+  const until = async (done, what) => {
+    for (let tries = 0; !(await done()); tries += 1) {
+      assert.ok(tries < 300, what);
+      await sleep(10);
+    }
+  };
+  // What `calls` shows the session's own World calls wrote since `mark`.
+  const writesSince = (calls, mark, id) => callsOf(calls.slice(mark), id).filter((name) => name.startsWith("create:") || name === "stream");
+  const inRequestAgent = async (dir, options = {}) => {
+    const calls = [];
+    const { durability: base, broker } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000, ...options });
+    const backstops = holdingBackstops(base, calls);
+    const durability = countingWorld(backstops.durability, calls);
+    return { calls, broker, backstops, durability };
+  };
+  const backstopOf = (broker, messageId) => broker.sent.filter((message) => message.payload?.input?.messageId === messageId);
+
+  const barrier = () => {
+    let resolve;
+    const promise = new Promise((done) => { resolve = done; });
+    return { promise, resolve };
+  };
+  const bounded = async (promise, what) => {
+    let timer;
+    try {
+      return await Promise.race([promise, new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(what)), 1000);
+      })]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  for (const [outcome, slowOpen] of [["success", true], ["failure", true], ["success", false], ["failure", false]]) {
+    test(`same-session concurrency: a backed second prompt finishes before the first backstop's ${outcome} (${slowOpen ? "opening" : "opened"} engine)`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-pending-first-"));
+      dirs.push(dir);
+      const { calls, broker, backstops, durability } = await inRequestAgent(dir);
+      const opening = barrier();
+      const releaseOpen = barrier();
+      const releaseClose = barrier();
+      const lateClosed = barrier();
+      let opens = 0;
+      let lateCloses = 0;
+      const models = [];
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          async open(args) {
+            const first = opens++ === 0;
+            if (first && slowOpen) {
+              opening.resolve();
+              await releaseOpen.promise;
+            }
+            const engine = await scriptedHarness()().open(args);
+            if (first && !slowOpen) opening.resolve();
+            return {
+              ...engine,
+              prompt(input, options) {
+                models.push(options.turnId);
+                return engine.prompt(input, options);
+              },
+              async close() {
+                if (first) await releaseClose.promise;
+                await engine.close();
+                if (first) { lateCloses += 1; lateClosed.resolve(); }
+              },
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      const agent = create({ durability });
+      const session = agent.session();
+      const first = session.prompt("pending-first", { messageId: "pending-first" });
+      let firstSettled = false;
+      void first.accepted.then(() => { firstSettled = true; }, () => { firstSettled = true; });
+      const firstSend = await backstops.next();
+      let secondSend;
+      try {
+        await bounded(opening.promise, "first engine did not begin opening");
+        const mark = calls.length;
+        const second = session.prompt("ready-second", { messageId: "ready-second" });
+        secondSend = await bounded(backstops.next(), "second backstop did not start");
+        assert.deepEqual(writesSince(calls, mark, session.id), ["create:input"], "only second input stored before its own backstop");
+        assert.deepEqual(models, [], "neither prompt reached a model before its own backstop");
+        secondSend.release();
+        await bounded(second.accepted, "second prompt not accepted");
+        assert.equal((await bounded(second.result, "second prompt waited for first backstop")).stopReason, "end_turn");
+        assert.deepEqual(models, ["pending-first", "ready-second"], "the backed contender drained stored inputs in canonical log order");
+        assert.equal(firstSettled, false, "first acceptance still waits for its own backstop");
+        assert.equal(broker.sent.length, 1, "no artificial queue retry for second prompt");
+        if (outcome === "failure") {
+          firstSend.fail(new Error("first backstop failed"));
+          await assert.rejects(first.accepted, /first backstop failed/);
+          await assert.rejects(first.result, /first backstop failed/);
+        } else {
+          firstSend.release();
+          await bounded(first.accepted, "first prompt not accepted");
+          assert.equal((await bounded(first.result, "first prompt did not resume after its backstop")).stopReason, "end_turn");
+        }
+        releaseOpen.resolve();
+        releaseClose.resolve();
+        await bounded(lateClosed.promise, "displaced early opener did not close");
+        assert.equal(lateCloses, 1, "displaced engine closed exactly once");
+        await bounded(agent.close(), "workers did not stop");
+        assert.deepEqual(models, ["pending-first", "ready-second"], "late opener never ran a duplicate");
+        assert.equal(lateCloses, 1, "agent close did not close the displaced engine twice");
+        const entries = await logEntries(durability, session.id);
+        const [contender] = backstopOf(broker, "ready-second");
+        assert.deepEqual(entries.find((entry) => entry.k === "lease").delivery, { messageId: contender.id, attempt: 0 }, "the contender's own backstop holds the lease that drained the log");
+        for (const id of models) assert.equal(entries.filter((entry) => entry.k === "record" && entry.marks?.some((mark) => mark.start === id)).length, 1, `${id}: one durable start`);
+        assert.equal(internals(agent).liveWorkers(), 0, "no held workers");
+      } finally {
+        firstSend.release();
+        secondSend?.release();
+        releaseOpen.resolve();
+        releaseClose.resolve();
+        await agent.close();
+      }
+    });
+  }
+
+  test("same-session concurrency: a failing concurrent duplicate cannot revoke the original prompt's successful backstop", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-backed-duplicate-"));
+    dirs.push(dir);
+    const { backstops, durability } = await inRequestAgent(dir);
+    const opening = barrier();
+    const releaseOpen = barrier();
+    const create = createDurableAgentFactory({
+      harness: () => ({
+        async open(args) {
+          opening.resolve();
+          await releaseOpen.promise;
+          return scriptedHarness()().open(args);
+        },
+      }),
+      defaultDurability: async () => memory(),
+    });
+    const agent = create({ durability });
+    const session = agent.session();
+    const mark = prompted.length;
+    const first = session.prompt("backed-original", { messageId: "backed-original" });
+    const firstSend = await backstops.next();
+    let duplicateSend;
+    try {
+      await bounded(opening.promise, "first engine did not begin opening");
+      firstSend.release();
+      await bounded(first.accepted, "first backstop did not succeed");
+      const duplicate = session.prompt("backed-original", { messageId: "backed-original" });
+      duplicateSend = await bounded(backstops.next(), "duplicate backstop did not start");
+      duplicateSend.fail(new Error("duplicate backstop failed"));
+      await assert.rejects(duplicate.accepted, /duplicate backstop failed/);
+      await assert.rejects(duplicate.result, /duplicate backstop failed/);
+      releaseOpen.resolve();
+      assert.equal((await bounded(first.result, "duplicate failure revoked the backed original")).stopReason, "end_turn");
+      await bounded(agent.close(), "duplicate left held work");
+      assert.deepEqual(prompted.slice(mark), ["backed-original"], "original started once");
+      assert.equal(internals(agent).liveWorkers(), 0);
+    } finally {
+      firstSend.release();
+      duplicateSend?.release();
+      releaseOpen.resolve();
+      await agent.close();
+    }
+  });
+
+  // An opener's backstop can succeed in the same turn of the event loop as a
+  // backed contender stops it: claim()'s race has then settled on the
+  // backstop before stop() rejects giveWay. The opener must give way all the
+  // same, or the contender waits out the opener's whole claim, the live claim
+  // consume() must never await. Giving way, its engine asks the model
+  // nothing, and the next claim, the contender's or the opener's own
+  // delivery's, opens another to run both turns. Here the queue takes each
+  // backstop before the test holds its answer, so the answers come back over
+  // promises alone, the contender's first and the opener's `ticks`
+  // microtasks later.
+  for (const ticks of [0, 1, 2, 3]) {
+    test(`same-session concurrency: an opener whose backstop succeeds as a backed contender stops it still gives way (${ticks} ticks apart)`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-displaced-race-"));
+      dirs.push(dir);
+      const { durability: base } = await queueWorldAt(dir, { queueLeases: true, runInRequest: true, maxDurationMs: 60_000 });
+      const answers = [];
+      let waiting = null;
+      const durability = {
+        ...base,
+        world: async () => {
+          const world = await base.world();
+          const queue = world.queue.bind(world);
+          return Object.assign(Object.create(world), {
+            async queue(name, payload, options) {
+              const sent = await queue(name, payload, options);
+              if (options?.delaySeconds > 0 && options.idempotencyKey === `${payload.runId}:prompt:${payload.input?.messageId}`) {
+                await new Promise((resolve) => {
+                  answers.push(resolve);
+                  waiting?.();
+                });
+              }
+              return sent;
+            },
+          });
+        },
+      };
+      const nextAnswer = async () => {
+        while (answers.length === 0) await new Promise((resolve) => { waiting = resolve; });
+        return answers.shift();
+      };
+      const opening = barrier();
+      // Each engine opened, in order: the turns it asked the model for, and
+      // how many times it closed.
+      const engines = [];
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          async open(args) {
+            const record = { asked: [], closed: 0 };
+            engines.push(record);
+            opening.resolve();
+            const engine = await scriptedHarness()().open(args);
+            return {
+              ...engine,
+              prompt(input, options) {
+                record.asked.push(options.turnId);
+                return engine.prompt(input, options);
+              },
+              async close() {
+                await engine.close();
+                record.closed += 1;
+              },
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      const agent = create({ durability });
+      const session = agent.session();
+      const first = session.prompt("racing-opener", { messageId: "racing-opener" });
+      const answerFirst = await nextAnswer();
+      let answerSecond;
+      try {
+        await bounded(opening.promise, "the opener did not begin opening its engine");
+        const second = session.prompt("racing-contender", { messageId: "racing-contender" });
+        answerSecond = await bounded(nextAnswer(), "the contender's backstop was not sent");
+        // The contender's handoff holds the log its send read, so it reaches
+        // the wait for its own backstop over resolved promises alone.
+        await sleep(0);
+        answerSecond();
+        for (let tick = 0; tick < ticks; tick += 1) await null;
+        answerFirst();
+        assert.equal((await bounded(second.result, "the contender's prompt did not end")).stopReason, "end_turn");
+        assert.equal((await bounded(first.result, "the opener's prompt did not end")).stopReason, "end_turn");
+        await bounded(agent.close(), "workers did not stop");
+        assert.deepEqual(engines.flatMap((engine) => engine.asked), ["racing-opener", "racing-contender"], "each turn started once, in log order");
+        assert.deepEqual(engines[0].asked, [], "the opener gave way: the engine it opened asked the model nothing");
+        assert.equal(engines[0].closed, 1, "the opener's engine closed once");
+        assert.equal(internals(agent).liveWorkers(), 0, "no held workers");
+      } finally {
+        answerFirst();
+        answerSecond?.();
+        await agent.close();
+      }
+    });
+  }
+
+  test("same-session concurrency: a backed later prompt recovers a failed sender's stored input in log order", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-unbacked-retry-"));
+    dirs.push(dir);
+    const { backstops, durability } = await inRequestAgent(dir);
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    const mark = prompted.length;
+    const first = session.prompt("retry-first", { messageId: "retry-first" });
+    const firstSend = await backstops.next();
+    let secondSend;
+    let retrySend;
+    try {
+      firstSend.fail(new Error("first backstop failed"));
+      await assert.rejects(first.accepted, /first backstop failed/);
+      await assert.rejects(first.result, /first backstop failed/);
+      assert.equal(internals(agent).liveWorkers(), 0, "failure holds no worker");
+      const second = session.prompt("retry-second", { messageId: "retry-second" });
+      secondSend = await bounded(backstops.next(), "second backstop did not start");
+      secondSend.release();
+      assert.equal((await bounded(second.result, "second prompt did not finish")).stopReason, "end_turn");
+      assert.deepEqual(prompted.slice(mark), ["retry-first", "retry-second"], "later backed delivery recovered the earlier stored input");
+      const retry = session.prompt("retry-first", { messageId: "retry-first" });
+      retrySend = await bounded(backstops.next(), "retry backstop did not start");
+      retrySend.release();
+      assert.equal((await bounded(retry.result, "retry did not finish")).stopReason, "end_turn");
+      await bounded(agent.close(), "retry left held work");
+      assert.deepEqual(prompted.slice(mark), ["retry-first", "retry-second"], "retry did not repeat a recovered input");
+      assert.equal(internals(agent).liveWorkers(), 0);
+      const entries = await logEntries(durability, session.id);
+      assert.equal(entries.filter((entry) => entry.k === "input" && entry.messageId === "retry-first").length, 1, "retry reused the stored input");
+    } finally {
+      firstSend.release();
+      secondSend?.release();
+      retrySend?.release();
+      await agent.close();
+    }
+  });
+
+  test("same-session concurrency: an accepted steer recovers a stored prompt after its first send failed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-failed-steer-"));
+    dirs.push(dir);
+    const { backstops, durability } = await inRequestAgent(dir);
+    const steered = barrier();
+    const joins = [];
+    const create = createDurableAgentFactory({
+      harness: () => ({
+        async open(args) {
+          const engine = await scriptedHarness()().open(args);
+          return {
+            ...engine,
+            prompt(input, options) {
+              const turn = engine.prompt(input, options);
+              return {
+                ...turn,
+                async steer(text, id) {
+                  joins.push([options.turnId, id, text]);
+                  await args.store.append({ idempotencyKey: `steer:${id}`, data: encoder.encode("{}"), marks: [{ accepted: id }, { placed: id }] });
+                  steered.resolve();
+                },
+              };
+            },
+          };
+        },
+      }),
+      defaultDurability: async () => memory(),
+    });
+    const agent = create({ durability });
+    const session = agent.session();
+    const mark = prompted.length;
+    const held = holdStep("failed-steer-0");
+    const first = session.prompt("failed-steer", { messageId: "failed-steer" });
+    const firstSend = await backstops.next();
+    try {
+      firstSend.fail(new Error("first backstop failed"));
+      await assert.rejects(first.accepted, /first backstop failed/);
+      await assert.rejects(first.result, /first backstop failed/);
+      assert.equal(internals(agent).liveWorkers(), 0, "failed send holds no worker");
+      await session.steer("guidance", { messageId: "recovery-steer" });
+      await bounded(steered.promise, "accepted steer was stranded behind a failed sender");
+      held.release();
+      await bounded(untilIdle(agent), "steer delivery did not finish");
+      assert.deepEqual(prompted.slice(mark), ["failed-steer"]);
+      assert.deepEqual(joins, [["failed-steer", "recovery-steer", "guidance"]]);
+      const entries = await logEntries(durability, session.id);
+      assert.equal(entries.filter((entry) => entry.k === "record" && entry.marks?.some((mark) => mark.start === "failed-steer")).length, 1, "recovered prompt started once");
+      assert.equal(entries.filter((entry) => entry.k === "record" && entry.marks?.some((mark) => mark.end === true)).length, 1, "recovered prompt finished");
+      assert.equal(entries.filter((entry) => entry.k === "record" && entry.marks?.some((mark) => mark.placed === "recovery-steer")).length, 1, "steer placed once");
+    } finally {
+      firstSend.release();
+      held.release();
+      await agent.close();
+    }
+  });
+
+  test("same-session concurrency: local resume discovers a successful remote retry without its matching delivery", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-remote-retry-"));
+    dirs.push(dir);
+    const { backstops, durability } = await inRequestAgent(dir);
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    const mark = prompted.length;
+    const first = session.prompt("remote-retry", { messageId: "remote-retry" });
+    const firstSend = await backstops.next();
+    const { durability: base, broker } = await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 60_000 });
+    // Enqueue-only retry elsewhere. Its queue accepted it, but its matching
+    // delivery cannot clear process-local state before this process resumes.
+    const remote = createAgent({ durability: {
+      ...base,
+      world: async () => {
+        const instance = await base.world();
+        return Object.assign(Object.create(instance), {
+          queue: (name, payload, options) => instance.queue(name, payload, { ...options, delaySeconds: 60 }),
+        });
+      },
+    } });
+    try {
+      firstSend.fail(new Error("first backstop failed"));
+      await assert.rejects(first.accepted, /first backstop failed/);
+      await assert.rejects(first.result, /first backstop failed/);
+      assert.equal(internals(agent).liveWorkers(), 0);
+      const retry = remote.session(session.id).prompt("remote-retry", { messageId: "remote-retry" });
+      await bounded(retry.accepted, "remote retry was not queued");
+      assert.deepEqual(prompted.slice(mark), [], "remote retry has not been delivered");
+      const resume = session.resume();
+      assert.equal((await bounded(resume.result, "local resume excluded the successful remote retry")).stopReason, "end_turn");
+      assert.equal((await bounded(retry.result, "remote retry did not observe recovery")).stopReason, "end_turn");
+      await bounded(untilIdle(agent), "resume worker did not stop");
+      const [delivery] = broker.sent;
+      await bounded(internals(agent).deliver(delivery.payload.input, { messageId: delivery.id, attempt: 1 }), "matching retry delivery did not settle");
+      assert.deepEqual(prompted.slice(mark), ["remote-retry"], "late matching delivery did not repeat recovery");
+      const entries = await logEntries(durability, session.id);
+      assert.equal(entries.filter((entry) => entry.k === "input" && entry.messageId === "remote-retry").length, 1);
+      assert.equal(entries.filter((entry) => entry.k === "record" && entry.marks?.some((mark) => mark.start === "remote-retry")).length, 1);
+    } finally {
+      firstSend.release();
+      await agent.close();
+      await remote.close();
+    }
+  });
+
+  for (const outcome of ["success", "failure", "abort"]) {
+    test(`same-session concurrency: three prompts make progress in log order, with first ${outcome} and concurrent duplicates`, async () => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-ready-order-"));
+      dirs.push(dir);
+      const { broker, backstops, durability } = await inRequestAgent(dir);
+      const opening = barrier();
+      const models = [];
+      let activeModels = 0;
+      let concurrentModels = 0;
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          async open(args) {
+            const engine = await scriptedHarness()().open(args);
+            opening.resolve();
+            return {
+              ...engine,
+              prompt(input, options) {
+                assert.ok(backstopOf(broker, "order-third").length > 0, "the contender's successful backstop holds the claim that drains the log");
+                models.push(options.turnId);
+                activeModels += 1;
+                if (activeModels > 1) concurrentModels += 1;
+                const turn = engine.prompt(input, options);
+                const result = turn.result.finally(() => { activeModels -= 1; });
+                void result.catch(() => {});
+                return { ...turn, result };
+              },
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      const agent = create({ durability });
+      const session = agent.session();
+      const controller = new AbortController();
+      const first = session.prompt("order-first", { messageId: "order-first", signal: controller.signal });
+      const firstSend = await backstops.next();
+      const thirdStep = holdStep("order-third-0");
+      let secondSend;
+      let thirdSend;
+      try {
+        await bounded(opening.promise, "first engine did not open");
+        const second = session.prompt("order-second", { messageId: "order-second" });
+        secondSend = await bounded(backstops.next(), "second send did not start");
+        const third = session.prompt("order-third", { messageId: "order-third" });
+        thirdSend = await bounded(backstops.next(), "third send did not start");
+        if (outcome === "abort") {
+          controller.abort();
+          await bounded(backstops.cancelStored, "targeted cancel was not stored");
+        }
+        thirdSend.release();
+        await bounded(thirdStep.holding, "third prompt waited for an unbacked predecessor");
+        const expected = outcome === "abort" ? ["order-second", "order-third"] : ["order-first", "order-second", "order-third"];
+        assert.deepEqual(models, expected, "stored inputs ran in canonical log order, skipping only the cancelled input");
+        const [delivery] = backstopOf(broker, "order-third");
+        const duplicates = await bounded(Promise.all(Array.from({ length: 3 }, () => internals(agent).deliver({ type: "prompt", sessionId: session.id, messageId: "order-third", agent: agent.name }, { messageId: delivery.id, attempt: 0 }))), "duplicate deliveries waited on the running turn");
+        assert.ok(duplicates.every((result) => result?.timeoutSeconds > 0), "active claims still answer without awaiting their run/turn/steer dependencies");
+        thirdStep.release();
+        assert.equal((await bounded(third.result, "third prompt did not finish")).stopReason, "end_turn");
+        secondSend.release();
+        assert.equal((await bounded(second.result, "second prompt starved behind first")).stopReason, "end_turn");
+        assert.deepEqual(models, expected, "second sender settling did not repeat work");
+        if (outcome === "failure") {
+          firstSend.fail(new Error("first backstop failed"));
+          await assert.rejects(first.accepted, /first backstop failed/);
+          await assert.rejects(first.result, /first backstop failed/);
+        } else {
+          firstSend.release();
+          await bounded(first.accepted, "first prompt not accepted");
+          assert.equal((await bounded(first.result, "first prompt starved after its backstop")).stopReason, outcome === "abort" ? "cancelled" : "end_turn");
+        }
+        await bounded(agent.close(), "workers did not stop");
+        assert.deepEqual(models, expected, "each stored input started once, with no late duplicate");
+        assert.equal(concurrentModels, 0, "genuine concurrent duplicate model paths remain zero");
+        assert.equal(activeModels, 0, "no running model paths left");
+        assert.equal(internals(agent).liveWorkers(), 0, "no held workers");
+        const entries = await logEntries(durability, session.id);
+        if (outcome === "abort") assert.equal(entries.filter((entry) => entry.k === "ended" && entry.messageId === "order-first").length, 1, "aborted prompt ended exactly once");
+        for (const id of models) assert.equal(entries.filter((entry) => entry.k === "record" && entry.marks?.some((mark) => mark.start === id)).length, 1, `${id}: one durable start`);
+      } finally {
+        firstSend.release();
+        secondSend?.release();
+        thirdSend?.release();
+        thirdStep.release();
+        await agent.close();
+      }
+    });
+  }
+
+  test("a prompt the request runs opens its engine while its backstop is sent, and writes, shows and asks the model nothing before it is queued", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-early-engine-"));
+    dirs.push(dir);
+    const { calls, broker, backstops, durability } = await inRequestAgent(dir);
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    // A new chat's first prompt, and a follow-up.
+    for (const input of ["omicron", "pi"]) {
+      const messageId = `turn-early-${input}`;
+      const openedBefore = opened.count;
+      const turn = session.prompt(input, { messageId });
+      let accepted = false;
+      void turn.accepted.then(() => { accepted = true; }, () => {});
+      const send = await backstops.next();
+      const mark = calls.length;
+      await until(() => opened.count > openedBefore, `${input}: the engine opened while the backstop was sent`);
+      await sleep(100);
+      assert.deepEqual(writesSince(calls, mark, session.id), [], `${input}: nothing written or shown before the backstop is queued`);
+      assert.ok(!prompted.includes(messageId), `${input}: no model request before the backstop is queued`);
+      assert.equal(accepted, false, `${input}: not accepted before the backstop is queued`);
+      send.release();
+      await turn.accepted;
+      assert.equal((await turn.result).stopReason, "end_turn");
+      const after = callsOf(calls.slice(mark), session.id);
+      assert.ok(after.indexOf("queued") >= 0 && after.indexOf("queued") < after.indexOf("create:lease"), `${input}: the lease came after the backstop: ${JSON.stringify(after)}`);
+      const [backstop, ...more] = backstopOf(broker, messageId);
+      assert.equal(more.length, 0);
+      assert.deepEqual((await internals(agent).lastLease(session.id)).delivery, { messageId: backstop.id, attempt: 0 }, `${input}: the lease names the backstop`);
+      await untilIdle(agent);
+    }
+    await agent.close();
+  });
+
+  test("a prompt whose backstop fails rejects with nothing its early worker did stored or shown, and its retry is stored once and runs once in its request", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-early-unqueued-"));
+    dirs.push(dir);
+    const { calls, broker, backstops, durability } = await inRequestAgent(dir);
+    const errors = [];
+    const agent = createAgent({ durability, onEvent: (event) => { if (event.type === "session.error") errors.push(event); } });
+    const session = agent.session();
+    const messageId = "turn-unqueued";
+    // An engine that takes a while to close, so a retry would find a worker
+    // that had not stopped yet.
+    closeDelay.ms = 200;
+    try {
+      const openedBefore = opened.count;
+      const turn = session.prompt("rho", { messageId });
+      const send = await backstops.next();
+      const mark = calls.length;
+      await until(() => opened.count > openedBefore, "the engine opened while the backstop was sent");
+      send.fail(Object.assign(new Error("injected backstop failure"), { status: 503 }));
+      await assert.rejects(turn.accepted, /injected backstop failure/);
+      await assert.rejects(turn.result, /injected backstop failure/);
+      assert.equal(internals(agent).liveWorkers(), 0, "the early worker stopped before the prompt failed");
+      assert.deepEqual(writesSince(calls, mark, session.id), [], "nothing written or shown after the input");
+      assert.ok(!prompted.includes(messageId), "no model request");
+      assert.deepEqual(errors, [], "the prompt's failure is its caller's, not a session error");
+      assert.deepEqual((await logEntries(durability, session.id)).map((entry) => entry.k), ["input"]);
+      assert.equal(await (await internals(agent).openLog(session.id)).ui.length(), 0, "the stream holds no line");
+      // The retry stores nothing again and runs the turn in its request, once.
+      const ranBefore = ran.length;
+      const retry = session.prompt("rho", { messageId });
+      (await backstops.next()).release();
+      await retry.accepted;
+      assert.equal((await retry.result).stopReason, "end_turn");
+      await untilIdle(agent);
+      assert.deepEqual(ran.slice(ranBefore).filter((step) => step.startsWith(`${messageId}:`)), [0, 1, 2].map((step) => `${messageId}:${step}`), "it ran once");
+      const entries = await logEntries(durability, session.id);
+      assert.equal(entries.filter((entry) => entry.k === "input").length, 1, "the input is stored once");
+      assert.equal(entries.filter((entry) => entry.k === "lease").length, 1, "one claim");
+      const sent = backstopOf(broker, messageId);
+      assert.equal(sent.length, 1, "only the retry's backstop reached the queue, and nothing went on later");
+      assert.deepEqual(entries.find((entry) => entry.k === "lease").delivery, { messageId: sent[0].id, attempt: 0 });
+      // A follow-up that finds its session running here starts nothing
+      // early, so it waits for its backstop, and one that failed sends
+      // nothing more.
+      const busy = holdStep("upsilon-1");
+      const running = session.prompt("upsilon", { messageId: "turn-busy" });
+      (await backstops.next()).release();
+      await busy.holding;
+      const queues = () => callsOf(calls, session.id).filter((name) => name === "queue").length;
+      const queuedBefore = queues();
+      const follow = session.prompt("phi", { messageId: "turn-follow" });
+      (await backstops.next()).fail(new Error("injected backstop failure"));
+      await assert.rejects(follow.accepted, /injected backstop failure/);
+      assert.equal(queues(), queuedBefore + 1, "nothing was queued after the failed backstop");
+      busy.release();
+      assert.equal((await running.result).stopReason, "end_turn");
+      await untilIdle(agent);
+    } finally {
+      closeDelay.ms = 0;
+    }
+    await agent.close();
+  });
+
+  test("a prompt whose backstop fails while its engine is still opening rejects at once, and the engine closes once it opens", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-early-slow-open-"));
+    dirs.push(dir);
+    const { calls, backstops, durability } = await inRequestAgent(dir);
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    const messageId = "turn-slow-open";
+    let letOpen = () => {};
+    openHold.until = new Promise((resolve) => { letOpen = resolve; });
+    try {
+      const openedBefore = opened.count;
+      const turn = session.prompt("chi", { messageId });
+      const send = await backstops.next();
+      const mark = calls.length;
+      await until(() => opened.count > openedBefore, "the engine began to open while the backstop was sent");
+      const closedBefore = closed.count;
+      send.fail(new Error("injected backstop failure"));
+      // The open is still held, so only a rejection that does not wait for
+      // it comes in time.
+      const outcome = await Promise.race([turn.accepted.then(() => "accepted", (error) => error), sleep(200).then(() => "still waiting")]);
+      assert.match(String(outcome?.message ?? outcome), /injected backstop failure/, "rejected within 200 ms, while the engine was still opening");
+      await assert.rejects(turn.result, /injected backstop failure/);
+      assert.equal(internals(agent).liveWorkers(), 0, "the worker stopped before the prompt failed");
+      assert.deepEqual(writesSince(calls, mark, session.id), [], "nothing written or shown after the input");
+      assert.ok(!prompted.includes(messageId), "no model request");
+      assert.deepEqual((await logEntries(durability, session.id)).map((entry) => entry.k), ["input"]);
+      assert.equal(closed.count, closedBefore, "the engine has not opened yet");
+      // The agent's close() waits for the late engine, which closes once it
+      // opens.
+      openHold.until = null;
+      letOpen();
+      await agent.close();
+      assert.equal(closed.count, closedBefore + 1, "the late engine closed");
+    } finally {
+      openHold.until = null;
+      letOpen();
+    }
+  });
+
+  test("a prompt to another agent's session whose backstop fails rejects, and is not sent on to that agent", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-early-forward-"));
+    dirs.push(dir);
+    const { broker, backstops, durability } = await inRequestAgent(dir);
+    const support = createTaggedAgent({ durability, name: "support", tag: "support" });
+    const coding = createTaggedAgent({ durability, name: "coding", tag: "coding" });
+    const session = support.session();
+    const first = session.prompt("psi", { messageId: "turn-owned" });
+    (await backstops.next()).release();
+    assert.equal((await first.result).stopReason, "end_turn");
+    await untilIdle(support);
+    const turn = coding.session(session.id).prompt("omega", { messageId: "turn-forward-unqueued" });
+    const send = await backstops.next();
+    // Time for a worker that does not wait for the backstop to send it on.
+    await sleep(100);
+    send.fail(new Error("injected backstop failure"));
+    await assert.rejects(turn.accepted, /injected backstop failure/);
+    await assert.rejects(turn.result, /injected backstop failure/);
+    assert.deepEqual(broker.sent.filter((message) => message.key?.endsWith(":to:support")).map((message) => message.key), [], "nothing was sent on to support");
+    await support.close();
+    await coding.close();
+  });
+
+  test("a backed cancel displaces a pending opener and ends the stored prompt once without a model request", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-early-abort-"));
+    dirs.push(dir);
+    const { broker, backstops, durability } = await inRequestAgent(dir);
+    const agent = createAgent({ durability });
+    const session = agent.session();
+    const messageId = "turn-early-abort";
+    const controller = new AbortController();
+    const openedBefore = opened.count;
+    const turn = session.prompt("sigma", { messageId, signal: controller.signal });
+    let accepted = false;
+    void turn.accepted.then(() => { accepted = true; }, () => {});
+    const send = await backstops.next();
+    try {
+      await until(() => opened.count > openedBefore, "the engine opened while the backstop was sent");
+      controller.abort();
+      await until(async () => (await logEntries(durability, session.id)).some((entry) => entry.k === "ended" && entry.messageId === messageId), "the backed cancel did not finish the stored prompt");
+      const lines = await bounded(readLines(session.stream(0), 1), "cancel outcome was not shown before the prompt's backstop");
+      assert.deepEqual(lines.map((line) => line.stopReason), ["cancelled"]);
+      assert.equal(accepted, false, "prompt acceptance still waits for its own send");
+      assert.ok(!prompted.includes(messageId), "cancelled input made no model request");
+      send.release();
+      await turn.accepted;
+      assert.equal((await bounded(turn.result, "cancelled prompt viewer did not settle")).stopReason, "cancelled");
+      await untilIdle(agent);
+      const allLines = await readLines(session.stream(0), 32);
+      assert.deepEqual(allLines.filter((line) => line.type === "turn_end").map((line) => line.stopReason), ["cancelled"], "the turn ended once, cancelled");
+      const entries = await logEntries(durability, session.id);
+      assert.equal(entries.filter((entry) => entry.k === "input" && entry.type === "prompt").length, 1);
+      const cancel = broker.sent.find((message) => message.payload?.input?.type === "cancel");
+      assert.deepEqual(entries.find((entry) => entry.k === "lease").delivery, { messageId: cancel.id, attempt: 1 }, "the cancel's successful delivery holds the recovery lease");
+    } finally {
+      send.release();
+      await agent.close();
+    }
+  });
+
+  test("an early-opened request's lease names its backstop, whose delivery takes the turn over once the request's process died", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-early-recover-"));
+    dirs.push(dir);
+    const { calls, broker, backstops, durability } = await inRequestAgent(dir, { maxDurationMs: 600_000 });
+    const fenced = [];
+    const first = createAgent({ durability, onEvent: (event) => { if (event.type === "session.fenced") fenced.push(event); } });
+    // Another process on the same store, whose queue hands it the backstop.
+    const { durability: elsewhere, broker: theirs } = await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000 });
+    const second = createAgent({ durability: elsewhere });
+    await second.newSessionId();
+    const messageId = "turn-early-recover";
+    const held = holdStep("tau-1");
+    const session = first.session();
+    const openedBefore = opened.count;
+    const before = ran.length;
+    const turn = session.prompt("tau", { messageId });
+    const send = await backstops.next();
+    const mark = calls.length;
+    await until(() => opened.count > openedBefore, "the engine opened while the backstop was sent");
+    assert.deepEqual(writesSince(calls, mark, session.id), [], "no lease before the backstop is queued");
+    send.release();
+    await held.holding;
+    const [backstop] = backstopOf(broker, messageId);
+    assert.deepEqual((await internals(first).lastLease(session.id)).delivery, { messageId: backstop.id, attempt: 0 }, "the lease names the backstop");
+    // The request's process dies mid-step; the queue hands the backstop on.
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    for (const holder of [...holders]) holders.delete(holder);
+    holds.delete("tau-1");
+    theirs.adopt(backstop);
+    await until(() => ran.slice(before).filter((step) => step.startsWith(`${messageId}:`)).length === 3, "the backstop's delivery continued the turn");
+    assert.deepEqual(ran.slice(before).filter((step) => step.startsWith(`${messageId}:`)), [0, 1, 2].map((step) => `${messageId}:${step}`), "each step ran once");
+    held.release();
+    await turn.result.catch(() => {});
+    await until(() => fenced.length > 0, "the replaced worker stopped at its next write");
+    const lines = await readLines(second.session(session.id).stream(0), 32);
+    assert.equal(lines.filter((line) => line.type === "turn_end").length, 1, "the turn ended once");
+    for (const closing of [first, second]) await closing.close();
+  });
+}
+
+// A World whose read from line 1 hands over its first chunk cut inside the
+// first multi-byte character after that line, so a reader that falls back to
+// the start still holds the character's first byte when it does.
+function cutAfterLineOne(lines) {
+  const bytesFrom = (line) => encoder.encode(lines.slice(line).join(""));
+  return {
+    createRunId: () => "01TESTRUN00000000000000000",
+    createQueueHandler: () => async () => {},
+    queue: async () => ({ messageId: "m1" }),
+    streams: {
+      async get(_runId, _stream, from = 0) {
+        const full = bytesFrom(from);
+        const cut = from === 1 ? full.indexOf(0xc3) + 1 : full.length;
+        return new ReadableStream({
+          start(controller) {
+            controller.enqueue(full.subarray(0, cut));
+            if (cut < full.length) controller.enqueue(full.subarray(cut));
+            controller.close();
+          },
+        });
+      },
+    },
+  };
+}
+
+test("stream(cursor) after a line with no epoch reads from the start with its own decoder", async () => {
+  const lines = [
+    { type: "turn_start", messageId: "t1", epoch: 5 },
+    { type: "legacy_note", messageId: "t1" },
+    { type: "text_delta", messageId: "t1", epoch: 1, delta: "STALE_é" },
+    { type: "text_delta", messageId: "t1", epoch: 5, delta: "CURRENT_é" },
+  ].map((line) => JSON.stringify(line) + "\n");
+  const agent = createDurableAgentFactory({
+    harness: () => ({ open: async () => { throw new Error("unused"); } }),
+    defaultDurability: () => world(cutAfterLineOne(lines)),
+  })();
+  try {
+    const session = agent.session("wrun_01TESTRUN00000000000000000");
+    const fromStart = (await readLines(session.stream(0), 8, 100)).filter((event) => event.cursor > 2);
+    const fromTwo = await readLines(session.stream(2), 8, 100);
+    assert.deepEqual(fromTwo, fromStart, "a reconnect at cursor 2 shows what a read from the start shows after it");
+    assert.deepEqual(fromTwo.map((event) => event.delta), ["CURRENT_é"], "line 0 sets the rank, so the stale line stays hidden");
+  } finally {
+    await agent.close();
+  }
+});
+
+// A World whose reads hand over part of a line and then wait, and that
+// records each read it opens and each one a reader cancels.
+function holdingWorld() {
+  const opened = [];
+  const cancelled = [];
+  return {
+    opened,
+    cancelled,
+    world: {
+      createRunId: () => "01TESTRUN00000000000000000",
+      createQueueHandler: () => async () => {},
+      queue: async () => ({ messageId: "m1" }),
+      streams: {
+        async get(_runId, _stream, from = 0) {
+          opened.push(from);
+          return new ReadableStream({
+            start(controller) { controller.enqueue(encoder.encode('{"type":"legacy_note"')); },
+            cancel() { cancelled.push(from); },
+          });
+        },
+      },
+    },
+  };
+}
+
+test("cancelling stream(cursor) while it reads the cursor's line cancels that read and opens no other", async () => {
+  const held = holdingWorld();
+  const agent = createDurableAgentFactory({
+    harness: () => ({ open: async () => { throw new Error("unused"); } }),
+    defaultDurability: () => world(held.world),
+  })();
+  try {
+    const reader = agent.session("wrun_01TESTRUN00000000000000000").stream(2).getReader();
+    const pending = reader.read();
+    for (let turn = 0; turn < 50 && held.opened.length === 0; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(held.opened, [1], "the read starts at the cursor's own line");
+    await reader.cancel();
+    assert.deepEqual(await pending, { value: undefined, done: true });
+    for (let turn = 0; turn < 20; turn += 1) await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(held.cancelled, [1], "the cancel reaches the read of the cursor's line");
+    assert.deepEqual(held.opened, [1], "no read from the start opens after the cancel");
+  } finally {
+    await agent.close();
+  }
+});
+
+// A World whose reads open only when the test lets them, and that records
+// each read it opens and each one a reader cancels.
+function gatedWorld() {
+  const opened = [];
+  const cancelled = [];
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  return {
+    opened,
+    cancelled,
+    release: () => release(),
+    world: {
+      createRunId: () => "01TESTRUN00000000000000000",
+      createQueueHandler: () => async () => {},
+      queue: async () => ({ messageId: "m1" }),
+      streams: {
+        async get(_runId, _stream, from = 0) {
+          await gate;
+          opened.push(from);
+          return new ReadableStream({
+            start(controller) { controller.enqueue(encoder.encode('{"type":"legacy_note"')); },
+            cancel() { cancelled.push(from); },
+          });
+        },
+      },
+    },
+  };
+}
+
+const settle = async (turns) => { for (let turn = 0; turn < turns; turn += 1) await new Promise((resolve) => setImmediate(resolve)); };
+
+test("cancelling a stream while the World still opens its read cancels the read once it opens", async () => {
+  const gated = gatedWorld();
+  const agent = createDurableAgentFactory({
+    harness: () => ({ open: async () => { throw new Error("unused"); } }),
+    defaultDurability: () => world(gated.world),
+  })();
+  try {
+    const reader = agent.session("wrun_01TESTRUN00000000000000000").stream(0).getReader();
+    const pending = reader.read();
+    await settle(20);
+    await reader.cancel();
+    assert.deepEqual(await pending, { value: undefined, done: true });
+    gated.release();
+    await settle(20);
+    assert.deepEqual(gated.cancelled, gated.opened, "each read that opens after the cancel is cancelled");
+  } finally {
+    await agent.close();
+  }
+});
+
+// Builds memory()'s read of a session's UI lines and keeps each of the
+// stream's own pulls and what they enqueue, so a test can see whether a pull
+// ends after a cancel.
+async function memoryUiRead(id, from) {
+  const backend = memory().create();
+  const log = await backend.session(id);
+  const Real = globalThis.ReadableStream;
+  const pulls = [];
+  const enqueued = [];
+  globalThis.ReadableStream = class extends Real {
+    constructor(underlying, strategy) {
+      super({
+        ...underlying,
+        pull(controller) {
+          const pulling = underlying.pull({ enqueue: (chunk) => { enqueued.push(chunk); controller.enqueue(chunk); } });
+          pulls.push(pulling);
+          return pulling;
+        },
+      }, strategy);
+    }
+  };
+  let stream;
+  try {
+    stream = log.ui.read(from);
+  } finally {
+    globalThis.ReadableStream = Real;
+  }
+  // The stream starts, then pulls once on its own; the pull waits for a line.
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(pulls.length, 1);
+  return { log, stream, pulls, enqueued };
+}
+
+const settledAfterOneTurn = (promise) => Promise.race([
+  promise.then(() => "settled", () => "settled"),
+  new Promise((resolve) => setImmediate(() => resolve("pending"))),
+]);
+
+test("a cancelled memory() read of UI lines ends its wait and reads nothing more", async () => {
+  // A cancel while the pull waits for a line wakes the wait: the pull must end, not wait again forever.
+  {
+    const { stream, pulls, enqueued } = await memoryUiRead("ses_memcancel01", 0);
+    await stream.cancel();
+    assert.equal(await settledAfterOneTurn(pulls[0]), "settled");
+    assert.deepEqual(enqueued, []);
+  }
+  // A line written in the same turn as the cancel must not be handed to the cancelled stream.
+  {
+    const { log, stream, pulls, enqueued } = await memoryUiRead("ses_memcancel02", 0);
+    const cancelling = stream.cancel();
+    await log.ui.write(["late"]);
+    await cancelling;
+    assert.equal(await settledAfterOneTurn(pulls[0]), "settled");
+    assert.deepEqual(enqueued, []);
+  }
+});
+
+test("a cancel at any point while stream(cursor) opens leaves no World read open", async () => {
+  for (const cursor of [0, 2]) {
+    for (let wait = 0; wait <= 60; wait += 1) {
+      const held = holdingWorld();
+      const agent = createDurableAgentFactory({
+        harness: () => ({ open: async () => { throw new Error("unused"); } }),
+        defaultDurability: () => world(held.world),
+      })();
+      try {
+        const reader = agent.session("wrun_01TESTRUN00000000000000000").stream(cursor).getReader();
+        const pending = reader.read();
+        for (let tick = 0; tick < wait; tick += 1) await Promise.resolve();
+        await reader.cancel();
+        await pending;
+        await settle(20);
+        assert.deepEqual(held.cancelled, held.opened, `cursor ${cursor}, cancel after ${wait} microtasks`);
+      } finally {
+        await agent.close();
+      }
+    }
+  }
+});
+
+// A stream that hands out one byte per read, each after a turn of the event
+// loop, so a character arrives in pieces and two readers that read at once
+// take turns byte by byte.
+function oneByteAtATime(stream) {
+  const reader = stream.getReader();
+  let pending = new Uint8Array(0);
+  return new ReadableStream({
+    async pull(controller) {
+      await new Promise((resolve) => setImmediate(resolve));
+      while (pending.length === 0) {
+        const { value, done } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        pending = typeof value === "string" ? encoder.encode(value) : value;
+      }
+      controller.enqueue(pending.subarray(0, 1));
+      pending = pending.subarray(1);
+    },
+    cancel(reason) { return reader.cancel(reason); },
+  });
+}
+
+// A durability whose World reads its streams one byte at a time. memory()
+// hands a line over whole, so only a World can cut one.
+function byteAtATime(durability) {
+  if (typeof durability.world !== "function") return durability;
+  const worldOf = durability.world;
+  return {
+    ...durability,
+    async world() {
+      const world = await worldOf();
+      const streams = new Proxy(world.streams, {
+        get(target, key) {
+          if (key !== "get") return bound(target, key);
+          return async (...args) => oneByteAtATime(await target.get(...args));
+        },
+      });
+      return new Proxy(world, { get: (target, key) => (key === "streams" ? streams : bound(target, key)) });
+    },
+  };
+}
+
+function bound(target, key) {
+  const value = Reflect.get(target, key);
+  return typeof value === "function" ? value.bind(target) : value;
+}
+
+test("two UI streams read at once each get every character whole", async () => {
+  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  try {
+    const session = agent.session();
+    const input = "héllo 😀";
+    const { result } = await textOf(session.prompt(input, { messageId: "turn-utf8" }));
+    assert.equal(result.stopReason, "end_turn");
+    const words = [0, 1, 2].map((step) => `${input}-${step}`);
+    const [first, second] = await Promise.all([readLines(session.stream(0), 16), readLines(session.stream(0), 16)]);
+    assert.deepEqual(deltasOf(first).map((delta) => delta.trim()), words, "the first reader shows each word whole");
+    assert.deepEqual(deltasOf(second).map((delta) => delta.trim()), words, "the second reader shows each word whole");
+  } finally {
+    await agent.close();
+  }
+});
+
+// Each turn view reads the UI stream with its own decoder. A World that cuts a
+// read at every byte, with 1-, 2-, 3- and 4-byte characters in every word, puts
+// the bytes of two readers next to each other, so a decoder shared between them
+// would show a replacement character.
+test("two turn views and a stream read at once each get every character whole", async () => {
+  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  try {
+    const session = agent.session();
+    const inputs = ["aé€😀𘟀", "中ü🎉€é"];
+    const wordsOf = (input) => [0, 1, 2].map((step) => `${input}-${step}`);
+    const [one, two, lines] = await Promise.all([
+      textOf(session.prompt(inputs[0], { messageId: "turn-a" })),
+      textOf(session.prompt(inputs[1], { messageId: "turn-b" })),
+      readLines(session.stream(0), 40),
+    ]);
+    assert.equal(one.result.stopReason, "end_turn");
+    assert.equal(one.text, wordsOf(inputs[0]).join(" "), "the first view shows each word whole");
+    assert.equal(two.result.stopReason, "end_turn");
+    assert.equal(two.text, wordsOf(inputs[1]).join(" "), "the second view shows each word whole");
+    const deltas = deltasOf(lines).map((delta) => delta.trim());
+    for (const input of inputs) {
+      assert.deepEqual(deltas.filter((delta) => delta.startsWith(input)), wordsOf(input), "the stream shows each word whole");
+    }
+  } finally {
+    await agent.close();
+  }
+});
+
+// A retry of a running turn attaches to it, reading the lines after where the
+// stream stands; the attached view reads where the stream stands with the
+// first view and a stream reader going, all cut at every byte.
+test("a turn view attached to a running turn reads its rest whole, while the first view and a stream read at once", async () => {
+  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  try {
+    const session = agent.session();
+    const input = "ü中😀a€";
+    let started;
+    const holding = new Promise((resolve) => { started = resolve; });
+    let release;
+    holds.set(`${input}-1`, { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    const first = textOf(session.prompt(input, { messageId: "turn-h" }));
+    await holding;
+    holds.delete(`${input}-1`);
+    const before = await readLines(session.stream(0), 40);
+    assert.ok(deltasOf(before).map((delta) => delta.trim()).includes(`${input}-0`), "the first word is on the stream before the attach");
+    const attaching = session.prompt(input, { messageId: "turn-h" });
+    const attached = textOf(attaching);
+    await attaching.accepted;
+    release();
+    const [whole, rest, lines] = await Promise.all([first, attached, readLines(session.stream(0), 40)]);
+    assert.equal(whole.text, `${input}-0 ${input}-1 ${input}-2`, "the first view shows every word whole");
+    assert.equal(rest.result.stopReason, "end_turn");
+    assert.equal(rest.text, `${input}-1 ${input}-2`, "the attached view shows the words after its attach, whole");
+    assert.deepEqual(deltasOf(lines).map((delta) => delta.trim()), [0, 1, 2].map((step) => `${input}-${step}`), "the stream shows every word whole");
+  } finally {
+    await agent.close();
+  }
+});
+
+// Two retries of a turn that ended in an error read its message from the stream
+// at once, and each must get the message whole.
+test("two retries of a turn that ended in an error read its message whole", async () => {
+  const agent = createAgent({ durability: byteAtATime(await durabilityFor()) });
+  try {
+    const session = agent.session();
+    const failed = await textOf(session.prompt(faulting, { messageId: "turn-err" }));
+    assert.equal(failed.result.stopReason, "error");
+    assert.equal(failed.result.error.message, faultMessage);
+    const retries = await Promise.all([0, 1].map(() => textOf(session.prompt(faulting, { messageId: "turn-err" }))));
+    for (const { result } of retries) {
+      assert.equal(result.stopReason, "error");
+      assert.equal(result.error.message, faultMessage, "a retry reads the error message whole");
+      assert.equal(result.repeated, true, "a retry of a turn that ended reports it as repeated");
+    }
+  } finally {
+    await agent.close();
+  }
+});
+
+// LIBFX_TEST_ONLY runs only the tests whose names contain it.
+const only = process.env.LIBFX_TEST_ONLY;
+const selected = only ? tests.filter(([name]) => name.includes(only)) : tests;
 let failed = 0;
-for (const [name, fn] of tests) {
+for (const [name, fn] of selected) {
   const started = performance.now();
   try {
     let timer;
@@ -1680,5 +4930,5 @@ for (const [name, fn] of tests) {
 await closeAppWorlds?.();
 await closeQueueWorlds?.();
 for (const dir of dirs) await rm(dir, { recursive: true, force: true }).catch(() => {});
-console.log(`${tests.length - failed}/${tests.length} core tests passed (${durabilityKind})`);
+console.log(`${selected.length - failed}/${selected.length} core tests passed (${durabilityKind})`);
 process.exit(failed ? 1 : 0);

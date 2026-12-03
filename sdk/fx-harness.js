@@ -1,7 +1,7 @@
 // fx as a harness of the durable core in durable.js: `createFxAgent` is that
 // core running fx engines. Everything the core needs to know about fx is
 // here; the core itself knows only the harness contract.
-import { coreAnswered, engineInternals, journalMarksWanted, normalizeInstructions, normalizeModelChoice } from "./fx-sdk.js";
+import { checkPromptInput, coreAnswered, engineInternals, journalMarksWanted, normalizeInstructions, normalizeModelChoice, resumeAfterCutoff, resumeOutputShown } from "./engine.js";
 import { createCredentialMemory, credentialMemory } from "./subscription.js";
 
 const encoder = new TextEncoder();
@@ -28,6 +28,11 @@ export function fxHarness({ createEngine, defaultApiKey = async () => undefined 
     return {
       ...(checkpoint === undefined ? {} : { seed: snapshotOf(checkpointBytesOf(checkpoint)) }),
       settings: sessionSettings,
+      // What a session's prompt() refuses before storing anything: whatever
+      // this agent's engines would refuse.
+      checkPrompt(input) {
+        checkPromptInput(input, { resizeImage: engineOptions.resizeImage });
+      },
       async open({ sessionId, store, context, settings, durability, ready }) {
         const apiKey = engineOptions.apiKey ?? await defaultApiKey(durability);
         const engine = await createEngine({
@@ -108,6 +113,7 @@ function fxTurn(turn, exited) {
     result,
     steer: (text, id) => turn.steer(text, id),
     endForSteer: () => turn[engineInternals]?.endForSteer(),
+    yield: () => turn.yield(),
     cancel: (options) => turn.cancel(options),
     async *[Symbol.asyncIterator]() {
       try {
@@ -126,6 +132,7 @@ function refusedTurn(error) {
     result: Promise.resolve({ stopReason: "error", usage: {}, error: { name: error?.name ?? "Error", message: String(error?.message ?? error) } }),
     steer: async () => {},
     endForSteer: async () => {},
+    yield: async () => {},
     cancel() {},
     async *[Symbol.asyncIterator]() {},
   };
@@ -147,7 +154,9 @@ function fxSession(engine, idempotent) {
     // A call left running reruns only when running it twice is safe, and
     // with `rerun: false` not even then. Any other call is never run again:
     // the model is told it may have partly run, and the turn goes on.
-    resume: ({ rerun = true, ...options } = {}) => fxTurn(engine.resume({ ...options, onAmbiguous: (call) => (rerun && idempotent.has(call.name) ? "rerun" : undefined) }), internals.exited),
+    // The session's stream already holds what the turn sent before it
+    // stopped, so the resume does not send it again.
+    resume: ({ rerun = true, afterCutoff = false, ...options } = {}) => fxTurn(engine.resume({ ...options, [resumeOutputShown]: true, [resumeAfterCutoff]: afterCutoff === true, onAmbiguous: (call) => (rerun && idempotent.has(call.name) ? "rerun" : undefined) }), internals.exited),
     get openTurn() {
       return internals.openTurn;
     },

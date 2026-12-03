@@ -5,21 +5,23 @@ const grok_session = @import("../core/auth/grok_session.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const gateway_provider = @import("../core/gateway/gateway_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
+const testing_listener = @import("../core/shared/testing_listener.zig");
 const secret = @import("../core/auth/secret.zig");
 const types = @import("../core/shared/types.zig");
 const gateway_client = @import("client.zig");
 const versions = @import("../core/gateway/provider_versions.zig");
-const version_lookup = @import("provider_versions.zig");
+const catalog_fetch_failure = @import("catalog_fetch_failure.zig");
 
 const max_catalog_models: usize = 128;
 pub const title_model = "grok-4.5";
-const max_model_id_bytes: usize = 256;
+const max_model_id_bytes: usize = durable_model.max_bytes;
 pub const max_catalog_bytes: usize = 1024 * 1024;
 const fetch_timeout_ms: i64 = 30_000;
 const default_models_endpoint = "https://cli-chat-proxy.grok.com/v1/models";
 const default_modalities_endpoint = "https://api.x.ai/v1/language-models";
-const e2e_models_endpoint_env = "FX_E2E_XAI_GROK_MODELS_URL";
-const e2e_modalities_endpoint_env = "FX_E2E_XAI_GROK_MODALITIES_URL";
+const e2e_models_endpoint_env = "FX_TEST_XAI_GROK_MODELS_URL";
+const e2e_modalities_endpoint_env = "FX_TEST_XAI_GROK_MODALITIES_URL";
 
 pub const model_catalog_provider = model_catalog.Provider{
     .fetch_fn = fetchCatalogForProvider,
@@ -88,13 +90,7 @@ fn fetchCatalogForProvider(
         .clock = .awake,
         .raw = .fromMilliseconds(fetch_timeout_ms),
     });
-    const version = if (request_auth.include_subscription_headers)
-        version_lookup.resolve(alloc, .grok, cancel_flag, deadline) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return .{ .failure = catalogFetchFailure(err) };
-        }
-    else
-        null;
+    const version: ?[]const u8 = if (request_auth.include_subscription_headers) versions.grok_client_version else null;
     var response = fetchCatalogResponse(
         alloc,
         request_url,
@@ -173,9 +169,8 @@ fn catalogRequestAuth(access: credentials.CatalogAccess) ?CatalogRequestAuth {
 }
 
 fn catalogFetchFailure(err: anyerror) model_catalog.Failure {
-    if (err == error.Cancelled) return .{ .category = .cancellation };
     if (err == error.GrokModelCatalogTooLarge) return .{ .category = .malformed_response };
-    return .{ .category = .transport, .retryable = true };
+    return catalog_fetch_failure.classify(err);
 }
 
 const FetchResponse = struct {
@@ -194,11 +189,9 @@ const FetchOperation = struct {
     credential: ?[]const u8,
     account_id: ?[]const u8,
     include_subscription_headers: bool,
-    client_version: ?versions.Version = null,
+    client_version: ?[]const u8 = null,
 
     pub fn run(self: *@This()) !FetchResponse {
-        var client: std.http.Client = .{ .allocator = self.alloc, .io = io_mod.getIo() };
-        defer client.deinit();
         var auth_header: ?[]u8 = null;
         defer if (auth_header) |value| secret.zeroAndFree(self.alloc, value);
         var headers: std.http.Client.Request.Headers = .{
@@ -224,13 +217,13 @@ const FetchOperation = struct {
             extra_headers_buffer[extra_headers_len] = .{ .name = "x-userid", .value = account_id };
             extra_headers_len += 1;
         }
-        if (self.client_version) |*version| {
-            extra_headers_buffer[extra_headers_len] = .{ .name = "x-grok-client-version", .value = version.slice() };
+        if (self.client_version) |version| {
+            extra_headers_buffer[extra_headers_len] = .{ .name = "x-grok-client-version", .value = version };
             extra_headers_len += 1;
             extra_headers_buffer[extra_headers_len] = .{ .name = "x-grok-client-identifier", .value = "fx" };
             extra_headers_len += 1;
         }
-        const result = client.fetch(.{
+        const result = gateway_client.fetchWholeBodyOnOpenJob(.{
             .location = .{ .url = self.url },
             .method = .GET,
             .headers = headers,
@@ -256,7 +249,7 @@ fn fetchCatalogResponse(
     credential: ?[]const u8,
     account_id: ?[]const u8,
     include_subscription_headers: bool,
-    client_version: ?versions.Version,
+    client_version: ?[]const u8,
     cancel_flag: *std.atomic.Value(bool),
     deadline: std.Io.Clock.Timestamp,
 ) !FetchResponse {
@@ -732,6 +725,12 @@ const CatalogBodyFixture = struct {
     io_backend: std.Io.Threaded = .init_single_threaded,
     server: std.Io.net.Server,
     body: []const u8,
+    /// When set, the server sends these bytes as the whole answer instead of
+    /// a 200 response with `body`.
+    raw_answer: ?[]const u8 = null,
+    /// When set, the server resets the connection after the answer instead of
+    /// closing it cleanly.
+    reset_on_close: bool = false,
     thread: ?std.Thread = null,
     server_open: bool = true,
     stopping: std.atomic.Value(bool) = .init(false),
@@ -753,16 +752,12 @@ const CatalogBodyFixture = struct {
 
     fn deinit(self: *@This()) void {
         if (!self.server_open) return;
-        const zio = self.io();
         self.stopping.store(true, .seq_cst);
         if (self.thread) |thread| {
-            const listener = std.Io.net.Stream{ .socket = self.server.socket };
-            listener.shutdown(zio, .both) catch {};
-            self.wakeAccept();
             thread.join();
             self.thread = null;
         }
-        self.server.deinit(zio);
+        self.server.deinit(self.io());
         self.server_open = false;
     }
 
@@ -774,24 +769,15 @@ const CatalogBodyFixture = struct {
         return self.server.socket.address.getPort();
     }
 
-    fn wakeAccept(self: *@This()) void {
-        var wake_io_backend: std.Io.Threaded = .init_single_threaded;
-        const zio = wake_io_backend.io();
-        const address = std.Io.net.IpAddress{ .ip4 = .loopback(self.port()) };
-        var stream = address.connect(zio, .{ .mode = .stream }) catch return;
-        stream.close(zio);
-    }
-
     fn run(self: *@This()) void {
         self.runFallible() catch |err| {
-            if (self.stopping.load(.seq_cst) and err == error.SocketNotListening) return;
             self.failure = err;
         };
     }
 
     fn runFallible(self: *@This()) !void {
         const zio = self.io();
-        var stream = try self.server.accept(zio);
+        var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
         defer stream.close(zio);
         if (self.stopping.load(.seq_cst)) return;
         var socket_buffer: [4096]u8 = undefined;
@@ -806,12 +792,19 @@ const CatalogBodyFixture = struct {
 
         var writer_buffer: [16 * 1024]u8 = undefined;
         var writer = stream.writer(zio, &writer_buffer);
-        try writer.interface.print(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-            .{self.body.len},
-        );
-        try writer.interface.writeAll(self.body);
+        if (self.raw_answer) |answer| {
+            try writer.interface.writeAll(answer);
+        } else {
+            try writer.interface.print(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+                .{self.body.len},
+            );
+            try writer.interface.writeAll(self.body);
+        }
         try writer.interface.flush();
+        if (self.reset_on_close) {
+            try std.posix.setsockopt(stream.socket.handle, std.posix.SOL.SOCKET, std.posix.SO.LINGER, std.mem.asBytes(&std.posix.linger{ .onoff = 1, .linger = 0 }));
+        }
     }
 };
 
@@ -831,48 +824,18 @@ test "host-managed Grok catalog auth carries no local headers" {
     try std.testing.expect(!auth.include_subscription_headers);
 }
 
-var stable_catalog_test_environ: ?*std.process.Environ.Map = null;
+const raw_answer_testing = @import("raw_answer_testing.zig");
 
-fn stableCatalogTestEnviron() !*const std.process.Environ.Map {
-    if (stable_catalog_test_environ) |map| return map;
-    const alloc = std.heap.page_allocator;
-    const map = try alloc.create(std.process.Environ.Map);
-    map.* = std.process.Environ.Map.init(alloc);
-    stable_catalog_test_environ = map;
-    return map;
-}
-
-const CatalogEndpointEnvironment = struct {
+fn installCatalogEndpoints(
     alloc: std.mem.Allocator,
-    map: std.process.Environ.Map,
-
-    fn install(
-        alloc: std.mem.Allocator,
-        models_url: []const u8,
-        modalities_url: []const u8,
-    ) !*@This() {
-        _ = try stableCatalogTestEnviron();
-        const self = try alloc.create(@This());
-        errdefer alloc.destroy(self);
-        self.* = .{
-            .alloc = alloc,
-            .map = std.process.Environ.Map.init(alloc),
-        };
-        errdefer self.map.deinit();
-        try self.map.put(e2e_models_endpoint_env, models_url);
-        try self.map.put(e2e_modalities_endpoint_env, modalities_url);
-        try self.map.put("FX_E2E_GROK_CLIENT_VERSION", "1.0.6");
-        io_mod.setEnvironMap(&self.map);
-        return self;
-    }
-
-    fn deinit(self: *@This()) void {
-        if (stable_catalog_test_environ) |map| io_mod.setEnvironMap(map);
-        self.map.deinit();
-        const alloc = self.alloc;
-        alloc.destroy(self);
-    }
-};
+    models_url: []const u8,
+    modalities_url: []const u8,
+) !*raw_answer_testing.Env {
+    return raw_answer_testing.Env.install(alloc, &.{
+        .{ e2e_models_endpoint_env, models_url },
+        .{ e2e_modalities_endpoint_env, modalities_url },
+    });
+}
 
 fn catalogFixtureUrl(alloc: std.mem.Allocator, fixture: *CatalogBodyFixture, path: []const u8) ![]u8 {
     return alloc.print("http://127.0.0.1:{d}/{s}", .{ fixture.port(), path });
@@ -969,7 +932,7 @@ test "Grok catalog adapter rejects oversized subscription bodies but tolerates u
         .account_id = "acct_grok",
     } };
     {
-        const environment = try CatalogEndpointEnvironment.install(
+        const environment = try installCatalogEndpoints(
             alloc,
             subscription_url,
             "http://127.0.0.1:1/modalities",
@@ -998,7 +961,7 @@ test "Grok catalog adapter rejects oversized subscription bodies but tolerates u
     defer alloc.free(valid_url);
     const modalities_url = try catalogFixtureUrl(alloc, &modalities_fixture, "modalities");
     defer alloc.free(modalities_url);
-    const modalities_environment = try CatalogEndpointEnvironment.install(alloc, valid_url, modalities_url);
+    const modalities_environment = try installCatalogEndpoints(alloc, valid_url, modalities_url);
     defer modalities_environment.deinit();
     const enriched_result = try model_catalog_provider.fetch(alloc, .{ .access = access, .endpoint = "" });
     switch (enriched_result) {
@@ -1014,4 +977,146 @@ test "Grok catalog adapter rejects oversized subscription bodies but tolerates u
     modalities_fixture.deinit();
     if (valid_fixture.failure) |err| return err;
     if (modalities_fixture.failure) |err| return err;
+}
+
+const grok_subscription_test_access: credentials.CatalogAccess = .{ .authenticated = .{
+    .source = .grok_subscription,
+    .credential = "grok-token",
+    .team_context = null,
+    .account_id = "acct_grok",
+} };
+
+fn expectGrokModelListFailure(fixture: *CatalogBodyFixture, expected: model_catalog.FailureCategory, retryable: bool) !void {
+    const alloc = std.testing.allocator;
+    try fixture.start();
+    const models_url = try catalogFixtureUrl(alloc, fixture, "models");
+    defer alloc.free(models_url);
+    const environment = try installCatalogEndpoints(alloc, models_url, "http://127.0.0.1:1/modalities");
+    defer environment.deinit();
+    const result = try model_catalog_provider.fetch(alloc, .{ .access = grok_subscription_test_access, .endpoint = "" });
+    fixture.deinit();
+    if (fixture.failure) |err| return err;
+    switch (result) {
+        .failure => |failure| {
+            try std.testing.expectEqual(expected, failure.category);
+            try std.testing.expectEqual(retryable, failure.retryable);
+        },
+        .catalog => |catalog| {
+            var unexpected = catalog;
+            model_catalog.freeModelCatalog(alloc, &unexpected);
+            return error.TestExpectedCatalogFailure;
+        },
+    }
+}
+
+test "Grok model list cut off inside its Content-Length is malformed and retryable" {
+    var fixture = try CatalogBodyFixture.init("");
+    defer fixture.deinit();
+    fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"data\":[{\"model\":\"grok-";
+    try expectGrokModelListFailure(&fixture, .malformed_response, true);
+}
+
+test "Grok model list cut off inside its Content-Length after a valid JSON prefix is malformed and retryable" {
+    var fixture = try CatalogBodyFixture.init("");
+    defer fixture.deinit();
+    fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{\"data\":[]}";
+    try expectGrokModelListFailure(&fixture, .malformed_response, true);
+}
+
+test "Grok model list cut off inside a chunk is malformed" {
+    var fixture = try CatalogBodyFixture.init("");
+    defer fixture.deinit();
+    fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n40\r\n{\"data\":[";
+    try expectGrokModelListFailure(&fixture, .malformed_response, true);
+}
+
+test "Grok model list gzip cut off inside its data is malformed and retryable" {
+    const alloc = std.testing.allocator;
+    const plain = "{\"object\":\"list\",\"data\":[{\"id\":\"grok-4.20\"}]}";
+    var compressed_out = try std.Io.Writer.Allocating.initCapacity(alloc, 64);
+    defer compressed_out.deinit();
+    var flate_scratch: [std.compress.flate.max_window_len]u8 = undefined;
+    var compressor = try std.compress.flate.Compress.init(&compressed_out.writer, &flate_scratch, .gzip, .fastest);
+    try compressor.writer.writeAll(plain);
+    try compressor.finish();
+    const gzip_body = try compressed_out.toOwnedSlice();
+    defer alloc.free(gzip_body);
+    const cut = gzip_body[0 .. gzip_body.len / 2];
+    const answer = try alloc.print("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n{s}", .{ cut.len, cut });
+    defer alloc.free(answer);
+    var fixture = try CatalogBodyFixture.init("");
+    defer fixture.deinit();
+    fixture.raw_answer = answer;
+    try expectGrokModelListFailure(&fixture, .malformed_response, true);
+}
+
+test "Grok model list with an overflowing chunk size is malformed" {
+    var fixture = try CatalogBodyFixture.init("");
+    defer fixture.deinit();
+    fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\nffffffffffffffffff\r\n{\"data\":[]}\r\n0\r\n\r\n";
+    try expectGrokModelListFailure(&fixture, .malformed_response, false);
+}
+
+test "Grok model list with gzip encoding that is not gzip is malformed" {
+    var fixture = try CatalogBodyFixture.init("");
+    defer fixture.deinit();
+    fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Encoding: gzip\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"data\":[]}";
+    try expectGrokModelListFailure(&fixture, .malformed_response, false);
+}
+
+test "Grok model list with an empty 200 answer is malformed and not retryable" {
+    var fixture = try CatalogBodyFixture.init("");
+    defer fixture.deinit();
+    fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+    try expectGrokModelListFailure(&fixture, .malformed_response, false);
+}
+
+test "Grok model list reset inside a chunk is a retryable transport failure" {
+    var fixture = try CatalogBodyFixture.init("");
+    defer fixture.deinit();
+    fixture.raw_answer = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n40\r\n{\"data\":[";
+    fixture.reset_on_close = true;
+    try expectGrokModelListFailure(&fixture, .transport, true);
+}
+
+test "Grok model list refused before it connects is a retryable transport failure" {
+    const alloc = std.testing.allocator;
+    const environment = try installCatalogEndpoints(alloc, "http://127.0.0.1:1/models", "http://127.0.0.1:1/modalities");
+    defer environment.deinit();
+    const result = try model_catalog_provider.fetch(alloc, .{ .access = grok_subscription_test_access, .endpoint = "" });
+    switch (result) {
+        .failure => |failure| {
+            try std.testing.expectEqual(model_catalog.FailureCategory.transport, failure.category);
+            try std.testing.expect(failure.retryable);
+        },
+        .catalog => |catalog| {
+            var unexpected = catalog;
+            model_catalog.freeModelCatalog(alloc, &unexpected);
+            return error.TestExpectedTransportFailure;
+        },
+    }
+}
+
+test "a Grok catalog fetch ends at its deadline during a lookup that hangs" {
+    const stuck_lookup_testing = @import("stuck_lookup_testing.zig");
+    var stuck = stuck_lookup_testing.StuckLookups.install();
+    defer {
+        stuck.release();
+        // A job that is still open fails the test's leak check.
+        gateway_client.waitForOwnClientOpenJobs() catch {};
+        stuck.deinit();
+    }
+    var never_cancelled = std.atomic.Value(bool).init(false);
+    const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
+    try std.testing.expectError(error.Timeout, fetchCatalogResponse(
+        std.testing.allocator,
+        "https://grok.stuck-lookup.test/v1/models",
+        "grok-key",
+        "user-example",
+        true,
+        null,
+        &never_cancelled,
+        std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(100) }),
+    ));
+    try std.testing.expect(stuck_lookup_testing.elapsedMsSince(started) < 1_000);
 }

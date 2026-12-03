@@ -462,6 +462,8 @@ pub const FileTargetResolutionFailure = enum {
     path_state_changed,
     unsupported_path_operation,
     filesystem_unavailable,
+    /// The hooks trust file: it changes only through `fx hook trust`, so no file tool writes it.
+    hooks_trust_file,
 };
 
 pub const Kind = enum {
@@ -607,13 +609,21 @@ pub const PrepareResult = union(enum) {
     semantic_failure: []const u8,
 };
 
+/// What a failed edit may show of its target. Lines of the file go into the
+/// failure only when reading the file needs no approval, so a failed edit
+/// cannot reveal a file that the read rules protect.
+pub const EditFailureDetail = enum { plain, file_lines };
+
 pub const FileExecutionAuthorization = struct {
     input: FileMutationInput,
     policy_targets: PolicyEvaluatedFileTargets,
     prepared: ?PreparedFileMutation = null,
     grant_offer: ?FileGrantOffer = null,
+    approved_once_grants: []const types.PermissionGrant = &.{},
+    approved_always_read_grants: []const types.PermissionGrant = &.{},
     approval_intent: ?FileApprovalIntent = null,
     read_disclosure_required: bool = false,
+    edit_failure_detail: EditFailureDetail = .plain,
 };
 
 fn sliceEql(comptime T: type, a: []const T, b: []const T) bool {

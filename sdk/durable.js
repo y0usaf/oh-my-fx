@@ -37,8 +37,13 @@ class FencedError extends Error {
 }
 
 const durabilityTag = Symbol.for("libfx.durability");
+// Set by `local()` through `world()` (sdk/durable/world.mjs): the World lands a
+// call's chunks in any order, so `ui.write` gives it one chunk at a time.
+const writeUiInOrder = Symbol.for("libfx.durability.writeUiInOrder");
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+// Whole buffers only. A streaming reader makes its own TextDecoder, so a
+// character cut between two chunks never meets another stream's bytes.
+const wholeDecoder = new TextDecoder();
 
 // The core's rule for turn and input ids, which messages become.
 const idPattern = /^[A-Za-z0-9._-]{1,128}$/;
@@ -75,14 +80,129 @@ const recentIdsKept = 256;
 // The longest a message waits for a live holder before it is delivered again.
 const maxBackstopSeconds = 300;
 
+// Base64 of a Uint8Array: the runtime's own encoder where it has one, and
+// otherwise four letters from the table for each three bytes. Both are fast
+// enough for a large image; btoa over String.fromCharCode is not.
+const base64Letters = encoder.encode("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/");
 const toBase64 = (bytes) => {
-  let text = "";
-  for (let index = 0; index < bytes.length; index += 0x8000) {
-    text += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+  if (typeof bytes.toBase64 === "function") return bytes.toBase64();
+  const letters = new Uint8Array(Math.ceil(bytes.length / 3) * 4);
+  const whole = bytes.length - (bytes.length % 3);
+  let at = 0;
+  for (let index = 0; index < whole; index += 3) {
+    const group = (bytes[index] << 16) | (bytes[index + 1] << 8) | bytes[index + 2];
+    letters[at] = base64Letters[group >> 18];
+    letters[at + 1] = base64Letters[(group >> 12) & 63];
+    letters[at + 2] = base64Letters[(group >> 6) & 63];
+    letters[at + 3] = base64Letters[group & 63];
+    at += 4;
   }
-  return btoa(text);
+  if (whole < bytes.length) {
+    // One or two bytes left: two or three letters, then "=" padding.
+    const two = whole + 1 < bytes.length;
+    const group = (bytes[whole] << 16) | (two ? bytes[whole + 1] << 8 : 0);
+    letters[at] = base64Letters[group >> 18];
+    letters[at + 1] = base64Letters[(group >> 12) & 63];
+    letters[at + 2] = two ? base64Letters[(group >> 6) & 63] : 61;
+    letters[at + 3] = 61;
+  }
+  return wholeDecoder.decode(letters);
 };
-const fromBase64 = (text) => Uint8Array.from(atob(text), (char) => char.charCodeAt(0));
+const fromBase64 = (text) => {
+  if (typeof Uint8Array.fromBase64 === "function") return Uint8Array.fromBase64(text);
+  const binary = atob(text);
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) bytes[index] = binary.charCodeAt(index);
+  return bytes;
+};
+
+// A session keeps each prompt image once, in its image store, named by the
+// lowercase hex SHA-256 of its bytes, as libfx's core names it; the log only
+// names it.
+async function imageName(bytes) {
+  const digest = new Uint8Array(await globalThis.crypto.subtle.digest("SHA-256", bytes));
+  let name = "";
+  for (const byte of digest) name += byte.toString(16).padStart(2, "0");
+  return name;
+}
+const base64url = (text) => toBase64(encoder.encode(text)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+// The key a harness's store gives its image store under, `{ put, get }`:
+// `persistenceImages` in fx-sdk.js, which engines read it from.
+const persistenceImages = Symbol.for("libfx.persistenceImages");
+
+// A view of the bytes in an ArrayBuffer or typed array, or null.
+const byteView = (value) => (value instanceof ArrayBuffer ? new Uint8Array(value)
+  : ArrayBuffer.isView(value) ? new Uint8Array(value.buffer, value.byteOffset, value.byteLength) : null);
+
+// A prompt's input as the queue and the log hold it: JSON, so image data is
+// base64 text. With `named`, the session stores each image in its image
+// store and the log names it (`storePromptImages`); `images` says whether any
+// image has data to store.
+//
+// Each image block is copied once and only the copy is read, since an
+// accessor can return something else the next time it is read, and the log
+// must hold what was checked. The blocks are walked by index for the same
+// reason: an Array subclass can make map() return anything. Pure.
+function promptInputForLog(input, { named = false } = {}) {
+  let images = false;
+  const blocks = [];
+  for (let index = 0; index < input.length; index += 1) {
+    const block = input[index];
+    if (block?.type !== "image") {
+      blocks.push(block);
+      continue;
+    }
+    const image = { ...block };
+    if (image.data !== undefined && typeof image.data !== "string") throw new TypeError("a durable prompt carries image data as a base64 string");
+    if (typeof image.data === "string") images = named;
+    blocks.push(image);
+  }
+  return { input: blocks, images };
+}
+
+// Stores each image a prompt's input holds in the session's image store,
+// before the input that names it is stored, and returns the input naming
+// them: `{ type: "image", mimeType, sourceRef?, data: { sha256 } }`. An older
+// libfx refuses data it can't read, so a worker that predates names fails
+// the turn rather than run it without its images. A store that fails rejects
+// with its own error. With `images` null it only names them, for a prompt the
+// log already holds.
+async function storePromptImages(images, input) {
+  const blocks = [];
+  for (const block of input) {
+    if (block?.type !== "image" || block.data === undefined) {
+      blocks.push(block);
+      continue;
+    }
+    const { data, ...rest } = block;
+    const bytes = fromBase64(data);
+    const sha256 = await imageName(bytes);
+    if (images) await images.put(sha256, bytes);
+    blocks.push({ ...rest, data: { sha256 } });
+  }
+  return blocks;
+}
+
+// A prompt's input with each named image read back from the session's image
+// store, as base64, which is how a harness has always received image data.
+// `missing` names the first image the store does not hold.
+async function resolvePromptImages(images, input) {
+  if (!Array.isArray(input)) return { input };
+  const blocks = [];
+  for (const block of input) {
+    const name = block?.type === "image" ? block.data?.sha256 : undefined;
+    if (typeof name !== "string") {
+      blocks.push(block);
+      continue;
+    }
+    const bytes = await images.get(name);
+    if (!bytes) return { missing: name };
+    // Bytes that aren't the ones named are not the image its caller sent.
+    if (await imageName(bytes) !== name) return { missing: name, corrupt: true };
+    blocks.push({ ...block, data: toBase64(bytes) });
+  }
+  return { input: blocks };
+}
 
 /**
  * The durability that keeps sessions in this process only. Agents given the
@@ -96,10 +216,15 @@ export function memory({ maxDurationMs, reserveMs } = {}) {
   return { [durabilityTag]: true, name: "memory", create: () => (backend ??= createMemoryBackend({ maxDurationMs, reserveMs })) };
 }
 
+// setTimeout runs a longer delay at once, which would cut off each step as it starts.
+// The other copy is maxTimerDelayMs in sdk/durable/world.mjs; change both together.
+const maxTimerDelayMs = 2 ** 31 - 1;
+
 function checkDurations(name, { maxDurationMs, reserveMs }) {
   for (const [key, value] of Object.entries({ maxDurationMs, reserveMs })) {
     if (value !== undefined && !(Number.isSafeInteger(value) && value >= 0)) throw new TypeError(`${name}() ${key} must be a non-negative integer`);
   }
+  if (maxDurationMs > maxTimerDelayMs) throw new TypeError(`${name}() maxDurationMs must be at most ${maxTimerDelayMs}`);
 }
 
 // A durability is `memory()`, or a World one from `libfx/durable-world` (and
@@ -119,6 +244,27 @@ async function createBackend(durability) {
 // The workers holding a session in this process, across every agent in it,
 // so a lease this process took is judged by whether its worker still runs.
 const liveHolders = (globalThis[Symbol.for("libfx.liveHolders")] ??= new Set());
+
+// The steer readers of the turns running in this process, by store and
+// session. A steer stored here waits for each to read the log, so a tool that
+// returns at once still sends its request with the steer in it.
+const runningSteerReaders = (globalThis[Symbol.for("libfx.runningSteerReaders")] ??= new Map());
+
+function registerSteerReader(store, sessionId, read) {
+  const key = JSON.stringify([store, sessionId]);
+  const readers = runningSteerReaders.get(key) ?? new Set();
+  readers.add(read);
+  runningSteerReaders.set(key, readers);
+  return () => {
+    readers.delete(read);
+    if (readers.size === 0 && runningSteerReaders.get(key) === readers) runningSteerReaders.delete(key);
+  };
+}
+
+async function readRunningSteers(store, sessionId) {
+  const readers = runningSteerReaders.get(JSON.stringify([store, sessionId]));
+  if (readers) await Promise.all([...readers].map((read) => read()));
+}
 
 // Times a turn's engine may stop under it before the turn is cancelled, or
 // ends with an error when it never started; and further times it may stop
@@ -205,6 +351,10 @@ export function foldSessionLog(entries, { now = 0, alive = () => null } = {}) {
   const failed = new Map();
   // Deadline cut-offs in a row of the open turn's step.
   let cut = noCutoffs;
+  // The turn the last release cut off at its deadline, and the one the latest
+  // lease's claim found, so that claim resumes a close, not a crash.
+  let releasedCutoff = null;
+  let claimedCutoff = null;
   let maxCursor = 0;
   const consume = (id) => {
     if (consumed.has(id)) return;
@@ -245,9 +395,12 @@ export function foldSessionLog(entries, { now = 0, alive = () => null } = {}) {
         if (entry.k === "lease") {
           lease = { holder: entry.holder, epoch: entry.epoch, expiresAt: entry.expiresAt ?? null, pid: entry.pid, host: entry.host, delivery: entry.delivery, cursor };
           if (Number.isSafeInteger(entry.epoch) && entry.epoch > epoch) epoch = entry.epoch;
+          claimedCutoff = releasedCutoff;
+          releasedCutoff = null;
         } else if (entry.k === "release") {
           if (lease?.holder === entry.holder) lease = null;
-          if (typeof entry.cutoff === "string" && entry.cutoff === openTurn?.id) cut = afterCutoff(cut);
+          releasedCutoff = typeof entry.cutoff === "string" ? entry.cutoff : null;
+          if (releasedCutoff !== null && releasedCutoff === openTurn?.id) cut = afterCutoff(cut);
         } else {
           cut = afterRecord(cut, entry.marks);
           records.push({ cursor, data: entry.data });
@@ -384,6 +537,8 @@ export function foldSessionLog(entries, { now = 0, alive = () => null } = {}) {
     openTurn,
     cut: openTurn === null ? noCutoffs : cut,
     cutoffs: openTurn === null ? 0 : cut.cutoffs,
+    // The turn the release before the latest lease cut off at its deadline.
+    previousCutoff: claimedCutoff,
     openFailed,
     lastTurnId,
     agent,
@@ -451,7 +606,7 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
   const sessionFor = (id) => {
     let session = sessions.get(id);
     if (!session) {
-      session = { entries: [], head: null, ui: [], uiWaiters: new Set(), watchers: new Set() };
+      session = { entries: [], head: null, ui: [], uiWaiters: new Set(), watchers: new Set(), images: new Map() };
       sessions.set(id, session);
     }
     return session;
@@ -530,6 +685,14 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
           session.watchers.add(fn);
           return () => session.watchers.delete(fn);
         },
+        images: {
+          async put(name, bytes) {
+            if (!session.images.has(name)) session.images.set(name, bytes.slice());
+          },
+          async get(name) {
+            return session.images.get(name)?.slice();
+          },
+        },
         ui: {
           async write(lines) {
             session.ui.push(...lines);
@@ -541,15 +704,22 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
           read(from) {
             let index = from;
             let wake = null;
+            let cancelled = false;
             const notify = () => wake?.();
             return new ReadableStream({
               start() { session.uiWaiters.add(notify); },
               async pull(controller) {
-                while (index >= session.ui.length) await new Promise((resolve) => { wake = resolve; });
+                while (!cancelled && index >= session.ui.length) await new Promise((resolve) => { wake = resolve; });
                 wake = null;
+                // A cancel wakes the wait: the pull ends, and reads nothing more.
+                if (cancelled) return;
                 controller.enqueue(encoder.encode(`${session.ui[index++]}\n`));
               },
-              cancel() { session.uiWaiters.delete(notify); notify(); },
+              cancel() {
+                cancelled = true;
+                session.uiWaiters.delete(notify);
+                notify();
+              },
             });
           },
         },
@@ -580,7 +750,23 @@ const logStep = "fx.log";
 // the run's id, then `_user_` and the base64url of the namespace
 // "libfx-ui".
 const uiStreamOf = (runId) => `${runId.replace(/^wrun_/, "strm_")}_user_bGliZngtdWk`;
-const queuePrefix = "__libfx_wkf_workflow_";
+// The stream that holds an image, named as the UI stream is, with the
+// namespace "libfx-image-" and the image's name.
+const imageStreamOf = (runId, name) => `${runId.replace(/^wrun_/, "strm_")}_user_${base64url(`libfx-image-${name}`)}`;
+// libfx's queue namespace. A World names a namespace's queue
+// `__<namespace>_wkf_workflow_`, and each session's run records the
+// namespace when libfx creates it, so a World that queues its active runs
+// again as it starts sends a session back to libfx's queue, not to the
+// Workflow SDK's, which fails a run whose workflow it lacks
+// (`tests/tla/sdk/QueueRecovery.tla` LibfxRunsNotFailed).
+const queueNamespace = "libfx";
+const queuePrefix = `__${queueNamespace}_wkf_workflow_`;
+// Whether a queue message carries a libfx prompt. A World's recovery queues
+// `{ runId }` alone, which names no agent and runs nothing, so libfx's
+// routes ack it before they look for an agent: a process whose agents all
+// have names would refuse it, and the World would deliver it again and
+// again (`tests/tla/sdk/QueueRecovery.tla` RecoveryAckedFirstTime).
+const carriesPrompt = (message) => message?.input !== null && typeof message?.input === "object";
 // The name of an agent created without one, and of whatever a message or a
 // session from before names belonged to.
 const defaultAgentName = "default";
@@ -621,11 +807,16 @@ function slotOf(event) {
   return Number(match[1]);
 }
 
+// The slot of the event a write returned, or NaN when the World returned none.
+function slotWritten(result) {
+  return Number(eventIdPattern.exec(String(result?.event?.eventId ?? ""))?.[1]);
+}
+
 function logEntryOf(event) {
   if (event?.eventType !== "step_created" || event.eventData?.stepName !== logStep) return null;
   const input = event.eventData.input;
   if (!(input instanceof Uint8Array)) return null;
-  try { return JSON.parse(decoder.decode(input)); } catch { return null; }
+  try { return JSON.parse(wholeDecoder.decode(input)); } catch { return null; }
 }
 
 const missingRun = (error) => error?.status === 404 || /not found|does not exist|ENOENT/i.test(String(error?.message ?? ""));
@@ -635,6 +826,50 @@ const streamReadRetries = 5;
 // and for how long before it backs off.
 const missingStreamPollMs = 50;
 const missingStreamFastMs = 2000;
+
+// Runs whose log views one backend keeps, and the characters of JSON they
+// may hold together, least recently read dropped first.
+const maxLogViews = 32;
+const maxLogViewChars = 32 * 1024 * 1024;
+const maxMintedIds = 1024;
+
+// Whether a newest-first listing showed every slot from the lowest it
+// listed to the newest. Pure.
+const gapless = (read) => read.listed === 0 || read.newest - read.lowest + 1 === read.listed;
+
+// The slot of a run's first event: a World numbers each run's events densely
+// from 1.
+const firstEventSlot = 1;
+
+// Whether a newest-first listing reached slot `floor`, or the checkpoint it
+// stopped at, which stands for every slot through its `through`. Pure.
+const listedDownTo = (read, floor) => read.lowest === floor || (read.through !== null && read.lowest <= read.through);
+
+/**
+ * A run's log view extended by the entries listed after it, as a full read
+ * returns the log: every entry after the newest checkpoint's `through`.
+ * Null when that checkpoint covers less than the view starts after, which
+ * only a full read can answer. `head` is the chain's head as a full read
+ * notes it: the newest chained entry, or the checkpoint's `through`. Pure.
+ */
+export function extendLogView(view, newer) {
+  const combined = [...view.entries, ...newer];
+  let through = view.through;
+  for (let index = combined.length - 1; index >= 0; index -= 1) {
+    const entry = combined[index].entry;
+    if (entry?.k === "checkpoint") {
+      through = entry.through === null || entry.through === undefined ? 0 : Number(entry.through);
+      break;
+    }
+  }
+  if (through < view.through) return null;
+  const entries = combined.filter((item) => Number(item.cursor) > through);
+  let head = null;
+  for (let index = entries.length - 1; index >= 0 && head === null; index -= 1) {
+    if (chainedKind(entries[index].entry?.k)) head = entries[index].cursor;
+  }
+  return { entries, through, head: head ?? (through ? String(through) : "null") };
+}
 
 // Events a session-log read lists per page: the first page, then the rest.
 const firstPageEvents = 10;
@@ -770,10 +1005,28 @@ function claimName(name, member) {
   }
 }
 
+// The start libfx began last for each key in this process, settled either
+// way. libfx creates a World for each agent, and a durability whose Worlds'
+// starts break when two run at once on one store names that store with
+// `startTurnKey()`, as local() names its folder. Each such start waits for
+// the one before it with its key; every other World starts on its own, so a
+// start that never settles holds only its own agent.
+const worldStarts = new Map();
+function startInTurn(key, start) {
+  const started = (worldStarts.get(key) ?? Promise.resolve()).then(start);
+  const settled = started.then(() => {}, () => {});
+  worldStarts.set(key, settled);
+  void settled.then(() => {
+    if (worldStarts.get(key) === settled) worldStarts.delete(key);
+  });
+  return started;
+}
+
 // libfx starts and closes a World it `owned`, having created it; a World the
 // app passed in stays the app's.
 function createWorldBackend(world, durability) {
   const { name, reserveMs, pollMs, leaseMs, alive, holderInfo, livenessKnown = false, queueLeases = false, runInRequest = queueLeases, waitUntil, queueDurable = false, maxDurationMs, owned = true } = durability;
+  const oneChunkAtATime = durability[writeUiInOrder] === true;
   const spec = world.specVersion === undefined ? {} : { specVersion: world.specVersion };
   const created = new Set();
   // Runs being created now: writes that go out together create a run once.
@@ -782,6 +1035,35 @@ function createWorldBackend(world, durability) {
   // poll.
   const watchers = new Map();
   const changed = (runId) => { for (const watcher of watchers.get(runId) ?? []) watcher(); };
+  // Each run's log as this process last read it: the entries read() returned,
+  // the newest slot seen, and the checkpoint's `through` they start after.
+  // The log only appends, so a later read lists only slots after `known`.
+  // The entries are kept as the JSON the World stores, so every read hands
+  // out its own copy, as reading the World does, and the views' size is
+  // bounded in characters as well as in runs.
+  const logViews = new Map();
+  let logViewChars = 0;
+  const forgetView = (runId) => {
+    const view = logViews.get(runId);
+    if (!view) return;
+    logViewChars -= view.text.length;
+    logViews.delete(runId);
+  };
+  const rememberView = (runId, entries, known, through) => {
+    forgetView(runId);
+    const text = JSON.stringify(entries);
+    if (text.length > maxLogViewChars) return;
+    logViews.set(runId, { text, known, through });
+    logViewChars += text.length;
+    for (const oldest of logViews.keys()) {
+      if (logViews.size <= maxLogViews && logViewChars <= maxLogViewChars) break;
+      forgetView(oldest);
+    }
+  };
+  const viewOf = (runId) => {
+    const view = logViews.get(runId);
+    return view && { entries: JSON.parse(view.text), known: view.known, through: view.through };
+  };
   let handler = null;
   const route = typeof world.registerHandler !== "function";
   const listEvents = (runId, cursor, limit) => world.events.list({
@@ -791,8 +1073,8 @@ function createWorldBackend(world, durability) {
   });
   // `meta` says which queue message this is and which delivery of it.
   const deliverTo = async (handle, message, meta) => {
-    const input = message?.input;
-    if (!input || typeof input !== "object") return undefined;
+    if (!carriesPrompt(message)) return undefined;
+    const input = message.input;
     if (!handle) {
       // A World libfx created closes with its agent. The app's own World
       // outlives it, so its queue keeps the message for the next agent.
@@ -810,6 +1092,7 @@ function createWorldBackend(world, durability) {
   // message names, on the store it names, whichever agent's route it is. A
   // message from before stores were named is for this World's store.
   const queueHandler = world.createQueueHandler(queuePrefix, async (message, meta) => {
+    if (!carriesPrompt(message)) return undefined;
     const named = agentOf(message?.input);
     const agent = await agentOnStore(named, typeof message?.input?.store === "string" ? message.input.store : store);
     if (!agent) throw noAgentNamed(named);
@@ -850,7 +1133,10 @@ function createWorldBackend(world, durability) {
       else liveHolders.delete(holder);
     },
     async start() {
-      if (owned) await world.start?.();
+      if (owned && typeof world.start === "function") {
+        if (typeof durability.startTurnKey === "function") await startInTurn(await durability.startTurnKey(), () => world.start());
+        else await world.start();
+      }
       if (typeof world.getRuntimeDeadline === "function") {
         backend.deadline = () => backend.runtimeDeadline ?? null;
       }
@@ -867,6 +1153,8 @@ function createWorldBackend(world, durability) {
     async session(runId) {
       // The newest slot this worker has seen.
       let known = 0;
+      // The images this worker knows the run's image store holds.
+      const storedImages = new Set();
       // Where the World has the in-band writer fence, chained entries are
       // written in-band, each expecting the World's count of in-band writes
       // at the entry it continues, so the World refuses one that continues a
@@ -898,24 +1186,41 @@ function createWorldBackend(world, durability) {
         }
         return pending;
       };
+      // The newest slot the last read() returned every entry through, or
+      // null when that read could not show it had them all: 0 when it listed
+      // nothing, as for a run not created yet.
+      let covered = null;
+      // The run's creation events hold no entry, so a read that showed every
+      // entry through the slot before one still does through it.
+      const passOver = (slot) => {
+        if (covered !== null && slot === covered + 1) covered = slot;
+      };
+      // Resolves true when this call's own `run_created` made the run: the
+      // World creates a run only when none exists (a second one is refused,
+      // 409), and its first event takes the first slot. A run that did not
+      // exist held no event and no stream.
       const createRun = async () => {
+        let made = false;
         try {
           const deploymentId = typeof world.getDeploymentId === "function" ? await world.getDeploymentId() : "libfx";
-          await world.events.create(runId, {
+          const slot = slotWritten(await world.events.create(runId, {
             eventType: "run_created",
             ...spec,
-            eventData: { deploymentId, workflowName: "libfx/session", input: encoder.encode("{}") },
-          });
+            eventData: { deploymentId, workflowName: "libfx/session", input: encoder.encode("{}"), executionContext: { queueNamespace } },
+          }));
+          made = slot === firstEventSlot;
+          passOver(slot);
         } catch (error) {
           // Another worker created it first.
           if (!/exist|conflict|409|already/i.test(String(error?.message ?? "")) && error?.status !== 409) throw error;
         }
         try {
-          await world.events.create(runId, { eventType: "run_started", ...spec });
+          passOver(slotWritten(await world.events.create(runId, { eventType: "run_started", ...spec })));
         } catch (error) {
           if (!/exist|conflict|409|already|started|status/i.test(String(error?.message ?? "")) && error?.status !== 409) throw error;
         }
         created.add(runId);
+        return made;
       };
       // Events newest first, down to and excluding slot `stopBelow`.
       const newestFirst = async (stopBelow, stopAtCheckpoint) => {
@@ -925,11 +1230,17 @@ function createWorldBackend(world, durability) {
         // The newest chained entry read: the chain's head, unless the read
         // stopped before reaching any.
         let newestChained;
+        // The newest and lowest slots this read listed above `stopBelow`,
+        // entries or not, and how many. Unlike `known`, which this object's
+        // own writes also raise, these say only what the listing showed.
+        let newest = stopBelow;
+        let lowest = Infinity;
+        let listed = 0;
         // Ends the read. `head` is where the chain's head is when the read
         // found no chained entry, or undefined when the read does not show.
         const done = (head) => {
           noteSnapshot(snapshot, newestChained ?? head);
-          return { events, through };
+          return { events, through, snapshot, newest, lowest, listed };
         };
         // A session's newest checkpoint is usually among its last few
         // entries, so a read starts with a small page and fetches more only
@@ -943,13 +1254,16 @@ function createWorldBackend(world, durability) {
             if (!missingRun(error)) throw error;
             // The run's creation starts its count.
             if (stopBelow === 0) noteSnapshot({ seq: 0, seqInBand: inBandAtRunCreation }, "null");
-            return { events, through };
+            return { events, through, newest, lowest, listed, missing: true };
           }
           snapshot ??= page.snapshot;
           for (const event of page.data) {
             const slot = slotOf(event);
             if (slot > known) known = slot;
             if (slot <= stopBelow) return done(undefined);
+            if (slot > newest) newest = slot;
+            if (slot < lowest) lowest = slot;
+            listed += 1;
             // The checkpoint stands for the entries through its `through`,
             // the last of them the chain's head.
             if (through !== null && slot <= through) return done(through === 0 ? "null" : String(through));
@@ -966,10 +1280,66 @@ function createWorldBackend(world, durability) {
           cursor = page.cursor;
         }
       };
+      const fullRead = async () => {
+        const read = await newestFirst(0, true);
+        const entries = read.events.reverse();
+        // A listing that skipped a slot may show a later write before an
+        // earlier one lands. The entries go back as they are, as every read
+        // returned them before, but no view keeps the gap for later reads.
+        // The listing must also reach the run's first event or the checkpoint
+        // it stopped at, so no slot below what it listed is missing.
+        if (!read.missing && listedDownTo(read, firstEventSlot) && gapless(read)) {
+          rememberView(runId, entries, read.newest, read.through ?? 0);
+          covered = read.newest;
+        } else {
+          forgetView(runId);
+          covered = read.missing || read.listed === 0 ? 0 : null;
+        }
+        return entries;
+      };
       return {
+        newest: () => covered,
+        // Creates the run, as its first append would, and resolves true only
+        // when this call's own write made it: the log was then empty and its
+        // stream had no line, as a read just before the write would have
+        // shown, so the sender need not read either. False, without writing,
+        // when this process already created the run or is creating it; false,
+        // after the same writes, when the run existed or the World cannot show
+        // which. The caller then reads as before.
+        async fresh() {
+          if (created.has(runId) || creating.has(runId)) return false;
+          // As a read that found no run leaves it, so the creation events
+          // this write lands pass it over. Of a run it did not make, this
+          // object knows nothing; the caller then reads it.
+          covered = 0;
+          const made = await ensureRun();
+          if (!made) covered = null;
+          // As a read that found no run notes it.
+          if (made) noteSnapshot({ seq: 0, seqInBand: inBandAtRunCreation }, "null");
+          return made;
+        },
         async read() {
-          const { events } = await newestFirst(0, true);
-          return events.reverse();
+          const view = viewOf(runId);
+          if (!view) return fullRead();
+          if (view.known > known) known = view.known;
+          const since = await newestFirst(view.known, true);
+          if (since.missing) {
+            forgetView(runId);
+            covered = null;
+            return [];
+          }
+          // The newer listing must have skipped no slot and must reach the
+          // view or a checkpoint that stands for what lies between; and a
+          // checkpoint covering less than the view starts after is not one
+          // the view can stand for. Otherwise read the log whole.
+          const reaches = since.listed === 0 || listedDownTo(since, view.known + 1);
+          const next = reaches && gapless(since) ? extendLogView(view, since.events.reverse()) : null;
+          if (!next) return fullRead();
+          // The in-band count at the chain's head, as a full read notes it.
+          noteSnapshot(since.snapshot, next.head);
+          rememberView(runId, next.entries, since.newest, next.through);
+          covered = since.newest;
+          return next.entries;
         },
         async readSince(cursor) {
           const { events } = await newestFirst(Number(cursor), false);
@@ -1047,11 +1417,52 @@ function createWorldBackend(world, durability) {
           set.add(fn);
           return () => set.delete(fn);
         },
+        // Each image is a stream of the run, named after it, so it is read by
+        // name wherever checkpoints fall. Two writers of one image each add
+        // its bytes once; a read takes the first chunk that matches the name.
+        images: {
+          async put(name, bytes) {
+            if (storedImages.has(name)) return;
+            // Refused here, before the prompt is stored, rather than by every
+            // worker that reads the image back.
+            if (typeof world.streams.getChunks !== "function") throw new TypeError("a World needs streams.getChunks() to keep a session's images");
+            await ensureRun();
+            const stream = imageStreamOf(runId, name);
+            let present = false;
+            try {
+              present = Number((await world.streams.getInfo(runId, stream))?.tailIndex ?? -1) >= 0;
+            } catch (error) {
+              if (!missingRun(error)) throw error;
+            }
+            if (!present) await world.streams.write(runId, stream, bytes);
+            storedImages.add(name);
+          },
+          async get(name) {
+            let page;
+            try {
+              page = await world.streams.getChunks(runId, imageStreamOf(runId, name), { limit: 8 });
+            } catch (error) {
+              if (missingRun(error)) return undefined;
+              throw error;
+            }
+            for (const chunk of page?.data ?? []) {
+              const bytes = byteView(chunk?.data);
+              if (bytes && bytes.byteLength > 0 && await imageName(bytes) === name) {
+                storedImages.add(name);
+                return bytes.slice();
+              }
+            }
+            return undefined;
+          },
+        },
         ui: {
           async write(lines) {
             await ensureRun();
             const chunks = lines.map((line) => `${line}\n`);
-            if (typeof world.streams.writeMulti === "function" && chunks.length > 1) await world.streams.writeMulti(runId, uiStreamOf(runId), chunks);
+            // A World that lands a call's chunks in order takes the batch in one
+            // call; one that does not takes it chunk by chunk, so no chunk shows
+            // before the ones before it (`tests/tla/sdk/UiStreamOrder.tla`).
+            if (!oneChunkAtATime && typeof world.streams.writeMulti === "function" && chunks.length > 1) await world.streams.writeMulti(runId, uiStreamOf(runId), chunks);
             else for (const chunk of chunks) await world.streams.write(runId, uiStreamOf(runId), chunk);
           },
           async length() {
@@ -1086,6 +1497,11 @@ function createWorldBackend(world, durability) {
                     // first prompt, so it is looked for often at first.
                     delay = missing && Date.now() - opened < missingStreamFastMs ? missingStreamPollMs : Math.min(delay * 2, 1000);
                   }
+                }
+                // A cancel that came while the read opened found no reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
                 }
                 const { value, done } = await reader.read();
                 if (done) controller.close();
@@ -1133,6 +1549,7 @@ function createWorldBackend(world, durability) {
         listeners = new Map();
         listenersOf.set(world, listeners);
         world.registerHandler(queuePrefix, world.createQueueHandler(queuePrefix, async (message, meta) => {
+          if (!carriesPrompt(message)) return undefined;
           const named = agentOf(message?.input);
           const group = listeners.get(named);
           if (group) return deliverTo(group.members[group.turn++ % group.members.length], message, meta);
@@ -1293,14 +1710,35 @@ const messageIdInUse = (message) => Object.assign(
   { code: "FX_MESSAGE_ID_IN_USE" },
 );
 
-// Writes what a message adds to its session, in order, and returns how many
-// entries it wrote. Only the sender calls it, before it queues the message.
+// Writes what a message adds to its session, in order, and returns each
+// entry it wrote with the slot it took. Only the sender calls it, before it
+// queues the message.
 // A message that reuses another input's id writes nothing and throws.
 async function recordMessage(log, state, message) {
   if (idInUse(state, message)) throw messageIdInUse(message);
   const entries = messageEntries(state, message);
-  for (const entry of entries) await log.append(entry);
-  return entries.length;
+  const appended = [];
+  for (const entry of entries) appended.push({ cursor: await log.append(entry), entry });
+  return appended;
+}
+
+/**
+ * The log a sender read and then extended with its own entries, as the
+ * worker it starts in the same request may use it instead of reading the
+ * log again. Only when the sender's read showed every entry through slot
+ * `newestSeen` (for a run it found missing, the run's creation events it
+ * then saw land hold none), and every entry the sender then wrote took the
+ * next slot:
+ * then nothing landed in between, so the view holds every input that comes
+ * before this message's. The sender's entries go on as the JSON the World
+ * stored, not as the objects it wrote. Null otherwise. Pure.
+ */
+export function handoffEntries(read, newestSeen, appended) {
+  if (!Number.isSafeInteger(newestSeen) || appended.length === 0) return null;
+  for (const [index, item] of appended.entries()) {
+    if (Number(item.cursor) !== newestSeen + index + 1) return null;
+  }
+  return [...read, ...appended.map(({ cursor, entry }) => ({ cursor, entry: JSON.parse(JSON.stringify(entry)) }))];
 }
 
 /**
@@ -1348,6 +1786,24 @@ const hardStopMs = 2000;
 
 const durableInternals = Symbol.for("libfx.durableInternals");
 
+// The longest bound a hand-off takes: setTimeout runs a longer delay at once.
+const maxHandOffMs = 2 ** 31 - 1;
+
+// Returns `within`, a hand-off's bound, or throws a TypeError that names it
+// as `name`. Undefined means no bound.
+export function checkHandOffBound(within, name) {
+  if (within === undefined || (Number.isFinite(within) && within >= 0 && within <= maxHandOffMs)) return within;
+  throw new TypeError(`${name} must be a number of milliseconds from 0 to ${maxHandOffMs}`);
+}
+
+// Asks a harness turn to stop at its next safe point. A turn without
+// `yield()` is cut off at the hand-off's bound instead.
+const askToYield = (turn) => {
+  if (typeof turn?.yield !== "function") return Promise.resolve();
+  // A turn that ended meanwhile, or whose engine exited, says so in its result.
+  return Promise.resolve().then(() => turn.yield()).catch(() => {});
+};
+
 // The shortest wait before a message that found its session running in this
 // process is delivered again, as a backstop for the running worker.
 const runningBackstopSeconds = 2;
@@ -1367,9 +1823,22 @@ class SessionWorker {
     this.sessionId = sessionId;
     // Set while this process runs the session; each run holds its own lease.
     this.running = false;
-    // Deliveries in progress for the session in this process.
+    // How many claims this worker has started. A read taken at a lower count
+    // may predate a turn that took the inputs it shows pending.
+    this.claimsStarted = 0;
+    // Deliveries in progress for the session in this process, and senders
+    // about to hand one a read (see consume).
     this.deliveries = 0;
     this.holder = null;
+    // A write-free early claim can give way to a backed delivery. Once its
+    // backstop succeeds, it is a normal claim and cannot be displaced here.
+    this.opening = null;
+  }
+
+  // Taken just before a read of the log, for consume to tell whether a turn
+  // ran here since: the claims started, or null while one runs.
+  mark() {
+    return this.running ? null : this.claimsStarted;
   }
 
   // The log folded as `delivery` judges whether a lease's holder lives.
@@ -1385,14 +1854,39 @@ class SessionWorker {
   // (`tests/tla/sdk/TenantIsolation.tla` OnlySentRuns). Then it runs the
   // session when no live worker holds it. Returns `{ timeoutSeconds }` to
   // have the same message delivered again later.
-  async consume(message, delivery = null) {
-    const log = await this.backend.session(this.sessionId);
-    let entries = await log.read();
+  // `handoff` is the sender's own session object and the log it read and
+  // extended, when the request that took the prompt runs it (see
+  // handoffEntries), with `seen`, what mark() said before that read; the
+  // worker starts from them instead of reading again.
+  // `backstop`, from that request too, is its backstop's send still in
+  // flight, which settles with `delivery`. Until it does, the worker goes on
+  // only to an early start, which writes nothing before it (see claim). A
+  // send that failed ends the delivery; its sender fails the prompt.
+  async consume(message, delivery = null, handoff = null, backstop = null) {
+    const log = handoff?.log ?? await this.backend.session(this.sessionId);
+    // The claims this worker had started when the read began, or null when
+    // one was running then, whose writes it may not show.
+    let seen = handoff ? handoff.seen : this.mark();
+    let entries = handoff?.entries ?? await log.read();
     let state = this.fold(entries, delivery);
     if (!knownMessage(state, message)) {
       this.agent.emit("session.refused", { sessionId: this.sessionId, messageId: message.messageId, reason: "unknown message" });
       return undefined;
     }
+    // Folded again with the backstop's delivery, which can only end a lease
+    // that stood without it (see redelivers).
+    const awaitBackstop = async () => {
+      if (!backstop) return true;
+      try {
+        delivery = await backstop;
+      } catch {
+        return false;
+      } finally {
+        backstop = null;
+      }
+      state = this.fold(entries, delivery);
+      return true;
+    };
     await this.backend.refreshDeadline?.();
     // When this delivery's function stops, if it does.
     const deadline = this.backend.deadline() ?? (this.backend.maxDurationMs === null ? null : Date.now() + this.backend.maxDurationMs);
@@ -1401,20 +1895,48 @@ class SessionWorker {
     // to another agent's session does, goes on to it.
     const owner = state.agent ?? agentOf(message);
     if (owner !== this.agent.name) {
+      if (!(await awaitBackstop())) return undefined;
       await this.backend.queue.send(queuedMessage({ ...message, agent: owner }, this.backend.store), {
         idempotencyKey: `${message.sessionId}:${message.type}:${message.messageId}:to:${owner}`,
       });
       this.agent.emit("session.forwarded", { sessionId: this.sessionId, agent: owner });
       return undefined;
     }
+    // A turn this worker ran since the read may have run this message,
+    // which the read still shows pending; starting from it would send the
+    // turn's model request twice. A turn still running answers below.
+    const caughtUp = async () => {
+      while (!this.running && seen !== this.claimsStarted) {
+        seen = this.claimsStarted;
+        entries = await log.read();
+        state = this.fold(entries, delivery);
+      }
+    };
     for (let claims = 0; claims < 8; claims += 1) {
+      await caughtUp();
       // A session with no open turn starts its next prompt at once: the
       // first model request goes out while the lease is written, and
       // nothing else is written until it lands.
-      const early = this.running || state.lease ? null : earlyStart(entries, state, message, (items) => this.fold(items, delivery));
+      const startable = () => (this.running || state.lease ? null : earlyStart(entries, state, message, (items) => this.fold(items, delivery)));
+      let early = startable();
+      if (!early) {
+        if (!(await awaitBackstop())) return undefined;
+        // Only a write-free opener may be displaced. Never await a live
+        // claim here: its run/turn may be waiting for this delivery's steer.
+        const opening = this.opening;
+        if (opening) {
+          opening.stop();
+          await opening.stopped;
+        }
+        // Fold the durable log again after displacement: this delivery's
+        // backstop can recover earlier stored inputs too, in log order.
+        await caughtUp();
+        early = startable();
+      }
       let outcome;
       if (early) {
-        outcome = await this.claim(log, state, deadline, early, delivery);
+        outcome = await this.claim(log, state, deadline, early, delivery, backstop);
+        if (!(await awaitBackstop())) return undefined;
       } else {
         if (this.running) return { timeoutSeconds: runningBackstopSeconds };
         if (!state.hasWork) {
@@ -1443,6 +1965,7 @@ class SessionWorker {
       }
       // The turns ran, or another worker's write came before this claim:
       // read the log again.
+      seen = this.mark();
       entries = await log.read();
       state = this.fold(entries, delivery);
     }
@@ -1453,12 +1976,16 @@ class SessionWorker {
   // the chain there, and runs it. With `early`, what `earlyStart` returned,
   // the message's input is written with the lease and the next turn starts
   // before either lands. The lease names `delivery`, so a later delivery of
-  // the same message can tell it lost its holder. Returns what run()
-  // returns, or "refused" when another worker's write came before the claim.
-  async claim(log, state, deadline, early, delivery = null) {
+  // the same message can tell it lost its holder. With `backstop`, the send
+  // that names that delivery, still in flight: every write waits for it, so
+  // the lease names it, and the engine opens meanwhile. Returns what run()
+  // returns, "refused" when another worker's write came before the claim,
+  // or "unqueued" when the backstop failed or the write-free opener gave way.
+  async claim(log, state, deadline, early, delivery = null, backstop = null) {
     // Claimed before the first await, so a delivery that arrives meanwhile
     // sees the session running here.
     this.running = true;
+    this.claimsStarted += 1;
     this.holder = newId("wkr");
     const lease = {
       k: "lease",
@@ -1470,11 +1997,29 @@ class SessionWorker {
       ...(delivery ? { delivery } : {}),
     };
     this.backend.holding(this.holder, true);
+    let unqueued = false;
+    let opening = null;
+    let stopped;
+    let displaced = false;
+    const revoked = backstop ? new Error("early opener displaced by a backed delivery") : null;
+    const giveWay = backstop ? new Promise((_, reject) => {
+      opening = {
+        stopped: new Promise((resolve) => { stopped = resolve; }),
+        stop: () => { displaced = true; reject(revoked); },
+      };
+      this.opening = opening;
+    }) : null;
+    const sent = backstop ? Promise.race([backstop, giveWay]).then((delivered) => {
+      if (displaced) throw revoked;
+      this.opening = null;
+      if (delivered) lease.delivery = delivered;
+    }) : null;
+    void sent?.catch(() => { unqueued = true; });
     try {
       // Both writes go out at once and neither waits for the other; the
       // claim settles once both have, with the lease's cursor if it landed
-      // and the first failure.
-      const writes = [log.append(lease), ...(early?.writes ?? []).map((entry) => log.append(entry))];
+      // and the first failure. A failed backstop fails both unmade.
+      const writes = [lease, ...(early?.writes ?? [])].map((entry) => (sent ? sent.then(() => log.append(entry)) : log.append(entry)));
       const claimed = Promise.allSettled(writes).then(async ([leased, ...rest]) => {
         const head = leased.status === "fulfilled" ? leased.value : null;
         const error = leased.status === "rejected" ? leased.reason : rest.find((item) => item.status === "rejected")?.reason ?? null;
@@ -1493,7 +2038,7 @@ class SessionWorker {
       });
       let outcome;
       try {
-        outcome = await this.run(log, claimed, lease, deadline, early?.state ?? null);
+        outcome = await this.run(log, claimed, lease, deadline, early?.state ?? null, sent?.then(() => true, () => false));
       } catch (error) {
         if ((await claimed).error === null) throw error;
       }
@@ -1503,14 +2048,17 @@ class SessionWorker {
       // wrote nothing and showed nothing. A fenced one leaves the delivery
       // to read the log and try again; after any other failure the same
       // message runs the session again shortly, once a lease that landed is
-      // let go.
+      // let go. One whose backstop failed is its sender's to report.
       if (isFenced(settled.error)) return "refused";
+      if (unqueued) return "unqueued";
       this.agent.emit("session.error", { sessionId: this.sessionId, error: errorSummary(settled.error) });
       if (settled.head !== null) await log.append({ k: "release", a: settled.head, holder: this.holder }).catch(() => {});
       return "failed";
     } finally {
       this.backend.holding(this.holder, false);
       this.running = false;
+      if (this.opening === opening) this.opening = null;
+      stopped?.();
     }
   }
 
@@ -1526,8 +2074,9 @@ class SessionWorker {
   // over. With `early`, the state the session was read in, the first turn
   // starts before the claim lands: every write waits for it, and once it
   // failed nothing more is written and the turn stops. The caller answers
-  // for a claim that failed.
-  async run(raw, claimed, lease, deadline, early) {
+  // for a claim that failed. `backstopSent`, when given, resolves whether
+  // the backstop the lease names was sent without displacing this opener.
+  async run(raw, claimed, lease, deadline, early, backstopSent = null) {
     const agent = this.agent;
     let head = null;
     let failed = null;
@@ -1589,6 +2138,8 @@ class SessionWorker {
     const ui = uiWriter(log, (error) => agent.emit("ui.error", { sessionId: this.sessionId, error: error?.name ?? "Error" }), lease.epoch);
     // When the lease runs out, as this worker last renewed it.
     let leaseExpiresAt = lease.expiresAt;
+    // An image read that threw while the engine opened.
+    let imageReadFailed = null;
     const store = {
       load: async () => ({
         ...(state.checkpoint?.data ? { checkpoint: { through: state.checkpoint.through ?? "0", data: fromBase64(state.checkpoint.data) } } : {}),
@@ -1597,6 +2148,20 @@ class SessionWorker {
         head: head ?? state.head,
       }),
       append: ({ idempotencyKey, data, marks }) => chained({ k: "record", key: idempotencyKey, data: toBase64(data), marks }).then((cursor) => ({ cursor })),
+      // The engine stores each prompt image before it sends it; a prompt
+      // from the log names images already here.
+      [persistenceImages]: {
+        put: (name, bytes) => log.images.put(name, bytes),
+        get: async (name) => {
+          try {
+            return await log.images.get(name);
+          } catch (error) {
+            // The store failed to answer, which says nothing of the image.
+            imageReadFailed = error;
+            throw error;
+          }
+        },
+      },
       saveCheckpoint: async ({ through, data }) => {
         // What a fold that starts at this checkpoint would otherwise miss:
         // inputs before it that no turn took or that the open turn holds
@@ -1640,19 +2205,42 @@ class SessionWorker {
     // hardStopMs; a reserve of zero never stops a step.
     const stopMargin = deadline === null ? 0 : Math.min(hardStopMs, Math.floor(this.backend.reserveMs / 2));
     this.stopping = false;
-    this.stopNow = () => {
+    this.handingOff = false;
+    this.yielding = null;
+    this.stopNow = (reason = "deadline") => {
       if (this.stopping) return;
       this.stopping = true;
       // Which cut-off in a row of the same step this is.
-      agent.emit("session.deadline", { sessionId: this.sessionId, epoch: lease.epoch, cutoffs: afterCutoff(cut).cutoffs });
+      agent.emit(reason === "handoff" ? "session.handoff" : "session.deadline", { sessionId: this.sessionId, epoch: lease.epoch, cutoffs: afterCutoff(cut).cutoffs });
       turnNow?.cancel({ reason: "handoff" });
     };
     // A turn that started under a claim that then failed stops at once and
     // stores nothing.
     void ready.then((landed) => { if (!landed) turnNow?.cancel({ reason: "handoff" }); });
+    // A World's deadline can lie further off than a timer waits; stopping
+    // sooner is safe, since the next delivery continues the turn.
     const hardStop = stopMargin > 0 && deadline - stopMargin > Date.now()
-      ? setTimeout(this.stopNow, deadline - stopMargin - Date.now())
+      ? setTimeout(this.stopNow, Math.min(maxTimerDelayMs, deadline - stopMargin - Date.now()))
       : null;
+    // A host handing this process off (agent.handOff()) stops the turn at its
+    // next safe point and starts no other; at `cutAt`, in ms since the epoch,
+    // it cuts the turn off as the deadline does (tests/tla/sdk/DurableHandOff.tla
+    // Yield, HDeadline). A null `cutAt` sets no bound, and the earliest
+    // `cutAt` any hand-off asked for holds.
+    let handOffStop = null;
+    let handOffCutAt = null;
+    this.handOff = (cutAt) => {
+      if (!this.handingOff) {
+        this.handingOff = true;
+        this.yielding = askToYield(turnNow);
+      }
+      if (cutAt === null || (handOffCutAt !== null && handOffCutAt <= cutAt)) return;
+      handOffCutAt = cutAt;
+      clearTimeout(handOffStop);
+      handOffStop = setTimeout(() => this.stopNow("handoff"), Math.max(0, cutAt - Date.now()));
+    };
+    const handOffAsked = agent.handOffRequest();
+    if (handOffAsked) this.handOff(handOffAsked.cutAt);
     let harness = null;
     let harnessRun = runOf(null);
     this.settled = () => (harness ? harness.settled() : Promise.resolve());
@@ -1684,8 +2272,21 @@ class SessionWorker {
         // What the turn it runs first runs with: the open turn's context and
         // settings, or the next prompt's.
         harnessRun = runOf(state.openTurn ?? state.pending[0]);
-        harness = await agent.openHarness(this.sessionId, store, harnessRun, ready);
+        const opening = agent.openHarness(this.sessionId, store, harnessRun, ready);
+        // A failed backstop does not wait out a slow open: its sender fails
+        // the prompt once this worker stops. The late engine closes in the
+        // background, and the agent's close() waits for it.
+        if (backstopSent && !(await Promise.race([backstopSent, opening.then(() => true, () => true)]))) {
+          agent.track(opening.then((late) => late.close()).catch(() => {}));
+          await ready;
+          return broken();
+        }
+        harness = await opening;
       } catch (error) {
+        // The image store failed to answer while the engine read the
+        // session's images: as when the log can't be read, the delivery
+        // fails and its message runs again; nothing failed the turn.
+        if (imageReadFailed) throw imageReadFailed;
         // A harness that cannot start fails the turn waiting on it, once:
         // the open turn, or after it failed, the next prompt.
         const waiting = state.openTurn && !state.openFailed ? state.openTurn.id : state.pending[0]?.messageId;
@@ -1697,10 +2298,18 @@ class SessionWorker {
         agent.emit("session.error", { sessionId: this.sessionId, error: errorSummary(error) });
         return "done";
       }
+      // The opener is inert until its own backstop succeeds. A displaced
+      // opener closes without taking a turn or writing anything.
+      if (backstopSent && !(await backstopSent)) {
+        agent.track(harness.close().catch(() => {}));
+        harness = null;
+        await ready;
+        return broken();
+      }
       const yieldAt = deadline === null ? undefined : Math.max(1, deadline - this.backend.reserveMs);
       for (;;) {
         if (failed) return broken();
-        if (this.stopping) {
+        if (this.stopping || this.handingOff) {
           await harness.close();
           harness = null;
           await release();
@@ -1727,7 +2336,9 @@ class SessionWorker {
           // cancelled, as a turn whose engine keeps stopping does.
           spent = state.openTurn?.id === messageId && state.cutoffs >= maxCutoffs;
           try {
-            turn = harness.resume({ yieldAt, ...(spent ? { rerun: false } : {}) });
+            // A previous worker cut this turn off at its deadline: a close, not a crash.
+            const cutOff = state.previousCutoff === messageId;
+            turn = harness.resume({ yieldAt, ...(spent ? { rerun: false } : {}), ...(cutOff ? { afterCutoff: true } : {}) });
           } catch (error) {
             await log.append({ k: "stopped", messageId });
             return unusable(error);
@@ -1763,8 +2374,21 @@ class SessionWorker {
             harness = await agent.openHarness(this.sessionId, store, wanted, ready);
             harnessRun = wanted;
           }
+          // A prompt names the images it stored; the engine gets their bytes.
+          const withImages = await resolvePromptImages(log.images, next.input);
+          if (withImages.missing) {
+            // A history without the image is not the one its caller sent.
+            await log.append({ k: "ended", messageId });
+            const message = withImages.corrupt
+              ? `the session's image store holds other bytes under image ${withImages.missing}`
+              : `the session's image store does not hold image ${withImages.missing}`;
+            ui.push({ type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message } });
+            await ui.settle();
+            state = this.fold(await log.read());
+            continue;
+          }
           try {
-            turn = harness.prompt(next.input ?? "", { turnId: messageId, yieldAt });
+            turn = harness.prompt(withImages.input ?? "", { turnId: messageId, yieldAt });
           } catch (error) {
             await log.append({ k: "stopped", messageId });
             return unusable(error);
@@ -1775,6 +2399,7 @@ class SessionWorker {
         turnNow = turn;
         if (this.stopping || claimFailed) turn.cancel({ reason: "handoff" });
         else if (spent && !(open.calls?.length > 0)) turn.cancel();
+        else if (this.handingOff) this.yielding = askToYield(turn);
         // A new turn takes the steers sent while it waited to start.
         const joining = fresh ? { ...state, steers: state.pending[0]?.joiners ?? [], endOpen: state.pending[0]?.ends === true } : state;
         const outcome = await this.drive(log, harness, turn, messageId, joining, ui);
@@ -1846,7 +2471,9 @@ class SessionWorker {
       return failed ? broken() : "done";
     } finally {
       if (hardStop) clearTimeout(hardStop);
+      if (handOffStop) clearTimeout(handOffStop);
       this.stopNow = null;
+      this.handOff = null;
       this.settled = null;
       if (renew) clearInterval(renew);
       if (harness) await harness.close().catch(() => {});
@@ -1874,7 +2501,7 @@ class SessionWorker {
     // message's own input, landing past `since`.
     const applied = new Set(state.inputKeys);
     let since = String(state.maxCursor);
-    let polling = false;
+    let polling = null;
     let again = false;
     let stopped = false;
     // A text steer joins the turn. Any other ends it at its next safe point
@@ -1893,25 +2520,41 @@ class SessionWorker {
       if (!joinable(steer.input)) endTurn();
       else if (!ending) void turn.steer(steer.input, steer.messageId).catch(() => {});
     };
-    const apply = async () => {
-      if (stopped) return;
-      if (polling) { again = true; return; }
-      polling = true;
+    const readOnce = async () => {
+      const entries = await log.readSince(since);
+      for (const { cursor, entry } of entries) {
+        if (Number(cursor) > Number(since)) since = cursor;
+        if (entry?.k !== "input" || applied.has(entry.key)) continue;
+        applied.add(entry.key);
+        if (entry.type === "steer") steerTurn(entry);
+        else if (entry.type === "cancel" && (entry.target === undefined || entry.target === messageId)) turn.cancel();
+      }
+    };
+    const readLog = async () => {
       try {
         do {
           again = false;
-          const entries = await log.readSince(since);
-          for (const { cursor, entry } of entries) {
-            if (Number(cursor) > Number(since)) since = cursor;
-            if (entry?.k !== "input" || applied.has(entry.key)) continue;
-            applied.add(entry.key);
-            if (entry.type === "steer") steerTurn(entry);
-            else if (entry.type === "cancel" && (entry.target === undefined || entry.target === messageId)) turn.cancel();
+          try {
+            await readOnce();
+          } catch {
+            // A failed read moves `since` past nothing it did not apply, so
+            // a later read finds the same inputs. That read runs at once when
+            // apply() was called during this one, and otherwise at the next
+            // poll or wakeup, so a log that keeps failing is not read in a
+            // tight loop.
           }
         } while (again && !stopped);
-      } catch {} finally {
-        polling = false;
+      } finally {
+        polling = null;
       }
+    };
+    // Resolves once a read that began after this call has ended. When that
+    // read failed, what it missed stays in the log for the next one.
+    const apply = () => {
+      if (stopped) return Promise.resolve();
+      if (polling) { again = true; return polling; }
+      polling = Promise.resolve().then(readLog);
+      return polling;
     };
     for (const steer of state.steers) {
       applied.add(steer.key);
@@ -1921,6 +2564,7 @@ class SessionWorker {
     // An open turn whose engine kept stopping is cancelled the way a user
     // would, so the prompts behind it can run.
     if (state.cancelOpen || (state.stuck && state.openTurn?.id === messageId)) turn.cancel();
+    const unregisterReader = registerSteerReader(this.backend.store, this.sessionId, apply);
     const unwatch = log.watch?.(() => { void apply(); });
     const timer = this.backend.pollMs ? setInterval(() => { void apply(); }, this.backend.pollMs) : null;
     void apply();
@@ -1936,6 +2580,7 @@ class SessionWorker {
       result = { stopReason: "error", error: errorSummary(error) };
     } finally {
       stopped = true;
+      unregisterReader();
       unwatch?.();
       if (timer) clearInterval(timer);
     }
@@ -1981,6 +2626,7 @@ async function uiRankerAt(log, count) {
   const shows = uiRanker();
   if (count === 0) return shows;
   const reader = log.ui.read(0).getReader();
+  const decoder = new TextDecoder();
   let buffered = "";
   let seen = 0;
   try {
@@ -2024,6 +2670,7 @@ async function turnEndIn(log, messageId, count) {
   if (count === 0) return null;
   const shows = uiRanker();
   const reader = log.ui.read(0).getReader();
+  const decoder = new TextDecoder();
   let buffered = "";
   let seen = 0;
   let found = null;
@@ -2112,6 +2759,7 @@ function turnView({ messageId, resumeRequest = null, start }) {
           finish({ messageId, stopReason: "unknown", usage: {} });
         }, endWithinMs);
       }
+      const decoder = new TextDecoder();
       let buffered = "";
       let cursor = from;
       for (;;) {
@@ -2227,6 +2875,9 @@ function turnView({ messageId, resumeRequest = null, start }) {
  *   sets over the agent's options for the turns it starts, as JSON the core
  *   stores with each prompt and passes to `open()`, or undefined for none.
  *   It throws a TypeError for options it refuses.
+ * - `checkPrompt(input)` (optional): throws a TypeError or RangeError for
+ *   a prompt input the harness would refuse. A session's `prompt()` calls it
+ *   before it stores anything, so a prompt it refuses is never stored.
  *
  * A harness session has `prompt(input, { turnId, yieldAt })` and
  * `resume({ yieldAt, rerun })`, each returning a turn, where `rerun: false`
@@ -2243,8 +2894,11 @@ function turnView({ messageId, resumeRequest = null, start }) {
  * steer that cannot join it; without it, such a steer waits for the turn to
  * end. Either way the steer runs as the next turn. A turn stops before a
  * model request once `yieldAt` has passed, with the stop reason `yielded`.
+ * A turn may have `yield()`, which stops it at its next safe point; the turn
+ * then ends `yielded`.
  *
- * An input the harness refuses is a turn that ends with an error.
+ * An input the harness refuses only once a turn runs it is a turn that ends
+ * with an error.
  * `prompt()` and `resume()` throw only when the harness cannot run a turn,
  * and a turn whose harness stopped under it rejects with a
  * `FX_HARNESS_STOPPED` code; either way the same message runs the session
@@ -2277,6 +2931,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
     const agent = {
       name: agentName,
       emit,
+      handOffRequest: () => handOffRequest,
       // Work that outlives the delivery that started it, which close() waits
       // for: an engine that shuts down after its worker let go.
       track(work) {
@@ -2297,8 +2952,19 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
     let chosenDurability = null;
     let unlisten = null;
     let closed = false;
+    // Set once agent.handOff() runs: this process then takes no new work.
+    let handOffRequest = null;
     const workers = new Map();
     const active = new Set();
+    // Session ids this process minted whose first prompt has not yet tried
+    // to create their run, newest kept. Only a hint that the run may not
+    // exist: whether it did is what that prompt's own write shows.
+    const minted = new Set();
+    const mint = (id) => {
+      minted.add(id);
+      if (minted.size > maxMintedIds) minted.delete(minted.values().next().value);
+      return id;
+    };
     const backend = () => {
       if (closed) return Promise.reject(new Error(`${label} is closed`));
       backendPromise ??= (async () => {
@@ -2341,17 +3007,32 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
     const member = { open: backend, durability: durabilityOf, definition: definitionOf(harnessOptions), store: durability ? storeOf(durability) : unresolved, defaults: durability ? null : unresolved };
     claimName(agentName, member);
     const registered = joinGroup(agentsByName, agentName, member);
+    // The session's worker here, kept until as many letGo() calls.
+    const hold = (created, sessionId) => {
+      let worker = workers.get(sessionId);
+      if (!worker) {
+        worker = new SessionWorker(agent, created, sessionId);
+        workers.set(sessionId, worker);
+      }
+      worker.deliveries += 1;
+      return worker;
+    };
+    const letGo = (worker, sessionId) => {
+      worker.deliveries -= 1;
+      // A worker lives while a delivery runs it.
+      if (worker.deliveries === 0 && !worker.running && workers.get(sessionId) === worker) workers.delete(sessionId);
+    };
     // One delivery of `message` to the session's worker here: from the
     // queue, with `delivery` naming the queue's message and attempt, or with
     // `inRequest` from the request that took the prompt.
-    const receive = (created, message, delivery, { inRequest = false } = {}) => {
-      let worker = workers.get(message.sessionId);
-      if (!worker) {
-        worker = new SessionWorker(agent, created, message.sessionId);
-        workers.set(message.sessionId, worker);
-      }
-      worker.deliveries += 1;
-      let work = worker.consume(message, delivery);
+    const receive = (created, message, delivery, { inRequest = false, handoff = null, backstop = null } = {}) => {
+      const worker = hold(created, message.sessionId);
+      // A process handing off takes no new work: the queue delivers the message
+      // again, to another process (tests/tla/sdk/DurableHandOff.tla HStart).
+      // The request that took the prompt awaits the backstop and answers its
+      // failure; with no worker to wait on it here, it is only marked handled.
+      if (handOffRequest) void backstop?.catch(() => {});
+      let work = handOffRequest ? Promise.resolve({ timeoutSeconds: runningBackstopSeconds }) : worker.consume(message, delivery, handoff, backstop);
       if (inRequest) {
         // No queue delivered this message, so none delivers it again: a turn
         // that must go on later continues in a fresh message. One whose
@@ -2372,9 +3053,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         emit("session.error", { sessionId: message.sessionId, error: errorSummary(error) });
       }).finally(() => {
         active.delete(work);
-        worker.deliveries -= 1;
-        // A worker lives while a delivery runs it.
-        if (worker.deliveries === 0 && !worker.running && workers.get(message.sessionId) === worker) workers.delete(message.sessionId);
+        letGo(worker, message.sessionId);
       });
       return work;
     };
@@ -2395,14 +3074,17 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
       let id = requestedId ?? null;
       let seeded = seed === undefined || requestedId !== undefined;
       const resolved = backend().then((created) => {
-        id ??= created.newSessionId();
+        id ??= mint(created.newSessionId());
         if (!created.validSessionId(id)) throw new TypeError(`${created.name} durability cannot hold session id ${JSON.stringify(id)}`);
         return { created, id };
       });
       void resolved.catch(() => {});
       // With `inRequest`, a prompt runs here, in the request that took it,
       // where the durability allows (see `runInRequest`).
-      const send = async (message, { inRequest = false } = {}) => {
+      // `fresh` is the log whose own write just created the session's run, so
+      // the log is empty without reading it. That object, not a new one, goes
+      // on: it holds what the creation showed of the log.
+      const send = async (message, { inRequest = false, fresh = null } = {}) => {
         const { created, id: sessionId } = await resolved;
         const extra = {
           ...(seeded ? {} : { seed }),
@@ -2416,33 +3098,76 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         // a turn runs or as whom (`tests/tla/sdk/TenantIsolation.tla`
         // OnlySentRuns), and a queue that ends with the process loses no
         // input.
-        const log = await created.session(sessionId);
-        await recordMessage(log, foldSessionLog(await log.read()), full);
-        const queued = queuedMessage(full, created.store);
-        const idempotencyKey = `${sessionId}:${message.type}:${message.messageId}`;
-        if (inRequest && created.runInRequest) {
-          await created.refreshDeadline?.();
-          const deadline = deliveryDeadline(created);
-          if (deadline !== null) {
-            // This request runs the turn, and the queue keeps the message as
-            // a backstop it delivers only after the request's deadline, by
-            // when the request has stopped. The lease names the backstop, so
-            // if the request died, the backstop takes the session over and
-            // continues the turn.
-            const delaySeconds = Math.ceil(Math.max(0, deadline - Date.now()) / 1000) + inlineBackstopMarginSeconds;
-            const { messageId: backstop } = await created.queue.send(queued, { idempotencyKey, delaySeconds }) ?? {};
-            seeded = true;
-            const delivery = backstop ? { messageId: backstop, attempt: 0 } : null;
-            // receive() reports a failure to the host; the backstop retries it.
-            const work = receive(created, queued, delivery, { inRequest: true }).then(() => {}, () => {});
-            created.waitUntil?.(work);
-            return;
+        const log = fresh ?? await created.session(sessionId);
+        const inline = inRequest && created.runInRequest;
+        // Held from before the read until receive() takes over, so a turn
+        // run here meanwhile is counted on the worker the handoff goes to,
+        // not on one dropped in between (see consume).
+        const worker = inline ? hold(created, sessionId) : null;
+        try {
+          // Taken before this message is written, so a turn here that could
+          // have run it counts, also when a fresh log is not read at all.
+          const seen = worker?.mark() ?? null;
+          // Fresh: the caller's own write just created the run, so its log
+          // held no entry, as a read before that write would have shown.
+          const read = fresh ? [] : await log.read();
+          const appended = await recordMessage(log, foldSessionLog(read), full);
+          // Taken after the writes, which pass it over a run they created.
+          const newestSeen = log.newest?.();
+          const queued = queuedMessage(full, created.store);
+          const idempotencyKey = `${sessionId}:${message.type}:${message.messageId}`;
+          if (inline) {
+            await created.refreshDeadline?.();
+            const deadline = deliveryDeadline(created);
+            if (deadline !== null) {
+              // This request runs the turn, and the queue keeps the message as
+              // a backstop it delivers only after the request's deadline, by
+              // when the request has stopped. The lease names the backstop, so
+              // if the request died, the backstop takes the session over and
+              // continues the turn.
+              const delaySeconds = Math.ceil(Math.max(0, deadline - Date.now()) / 1000) + inlineBackstopMarginSeconds;
+              const backstop = (async () => {
+                const { messageId: backstopId } = await created.queue.send(queued, { idempotencyKey, delaySeconds }) ?? {};
+                return backstopId ? { messageId: backstopId, attempt: 0 } : null;
+              })();
+              void backstop.catch(() => {});
+              // The worker opens its engine while the backstop is sent; its
+              // lease, its writes and its first model request wait for the
+              // send (see claim). receive() reports a failure to the host; the
+              // backstop retries it.
+              const entries = handoffEntries(read, newestSeen, appended);
+              const handoff = entries ? { log, entries, seen } : null;
+              const work = receive(created, queued, null, { inRequest: true, handoff, backstop }).then(() => {}, () => {});
+              created.waitUntil?.(work);
+              try {
+                await backstop;
+              } catch (error) {
+                // The worker has stopped, having stored nothing, before the
+                // caller hears: a retry finds no worker here, as if none ran.
+                await work;
+                throw error;
+              }
+              seeded = true;
+              return;
+            }
           }
+          await created.queue.send(queued, { idempotencyKey });
+          if (message.type === "steer") await readRunningSteers(created.store, sessionId);
+          seeded = true;
+        } finally {
+          if (worker) letGo(worker, sessionId);
         }
-        await created.queue.send(queued, { idempotencyKey });
-        seeded = true;
       };
-      const startTurn = (type, messageId, input, retried = false, aborted = false) => {
+      // Settles once the latest prompt from this session object with images
+      // to store is stored or has failed; null while none has. Each later
+      // prompt waits for it, so they are stored in the order made.
+      let storing = null;
+      // `ready`, when given, resolves the input once it can be stored; only a
+      // prompt that is stored calls it.
+      // `aborted()` says whether the prompt's signal has aborted. One that
+      // aborted before the prompt's send began never stores it; `progress.sent`
+      // is set as the send begins, after which an abort cancels the prompt.
+      const startTurn = (type, messageId, input, retried = false, aborted = () => false, ready = null, progress = null) => {
         let accept;
         const accepted = new Promise((resolve, reject) => { accept = { resolve, reject }; });
         void accepted.catch(() => {});
@@ -2451,20 +3176,33 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           resumeRequest: type === "resume" ? messageId : null,
           start: async () => {
             try {
+              const read = input === undefined || ready === null || aborted() ? input : await ready();
+              const message = { type, messageId, ...(input === undefined ? {} : { input: read }) };
               const { created, id: sessionId } = await resolved;
               const log = await created.session(sessionId);
+              // The first prompt to a session id this process minted creates
+              // its run before anything reads it. When that write made the
+              // run, the log held no entry and the stream no line: what this
+              // turn would read is known, retried or not, as reads just before
+              // the write would have returned it.
+              const fresh = type === "prompt" && !aborted() && minted.delete(sessionId) && typeof log.fresh === "function" && await log.fresh();
+              const queue = () => {
+                if (progress) progress.sent = true;
+                return send(message, { inRequest: type === "prompt", fresh: fresh ? log : null });
+              };
               let attaching = type === "resume";
-              let from = null;
-              if (retried && !aborted) {
-                // The viewer's start is read before the message is queued, so
-                // every line this message's own turn writes comes after it,
-                // and an end for this id before it can only be from a turn
-                // this id already ran. The log, for that answer, is read
-                // alongside the one queue send.
-                from = await log.ui.length();
+              let from = fresh ? 0 : null;
+              // The viewer's start is read before the message is queued, so
+              // every line this message's own turn writes comes after it, and
+              // an end for this id before it can only be from a turn this id
+              // already ran.
+              if (retried && !fresh) from = await log.ui.length();
+              if (retried && !fresh && !aborted()) {
+                // The log, for that answer, is read alongside the one queue
+                // send.
                 const [state] = await Promise.all([
                   log.read().then(foldSessionLog),
-                  send({ type, messageId, ...(input === undefined ? {} : { input }) }, { inRequest: type === "prompt" }).then(() => accept.resolve({ messageId, sessionId })),
+                  queue().then(() => accept.resolve({ messageId, sessionId })),
                 ]);
                 // One the log does not know yet is this send's own. When the
                 // log says it ran and nothing shows how, either this send's
@@ -2475,11 +3213,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 if (outcome.unsure) return { log, from, attaching: true, endWithinMs: retryEndWaitMs, unsure: true };
                 return { log, from, attaching: outcome.follow === true };
               }
-              if (retried) {
+              if (retried && !fresh) {
                 // A turn this id already ran answers from the log, without
-                // queueing it again. The viewer's start is read first, so a
+                // queueing it again. The viewer's start was read first, so a
                 // turn that ends after it has its end in view.
-                from = await log.ui.length();
                 const outcome = await retryOutcome(log, foldSessionLog(await log.read()), messageId, from, { sent: false });
                 if (outcome.follow) attaching = true;
                 else if (!outcome.fresh) {
@@ -2488,15 +3225,17 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                   return { log, from, attaching: true, endWithinMs: retryEndWaitMs };
                 }
               }
-              if (aborted && !attaching) {
-                // A new prompt whose signal had aborted is never stored.
-                accept.resolve({ messageId, sessionId });
-                return { settled: { messageId, stopReason: "cancelled", usage: {} } };
-              }
               // The viewer starts where the stream is now, before the
               // message can produce anything.
               from ??= await log.ui.length();
-              await send({ type, messageId, ...(input === undefined ? {} : { input }) }, { inRequest: type === "prompt" });
+              if (aborted()) {
+                // A prompt whose signal aborted before its send began is never
+                // stored; a retry of one the log holds only follows its turn.
+                accept.resolve({ messageId, sessionId });
+                if (!attaching) return { settled: { messageId, stopReason: "cancelled", usage: {} } };
+                return { log, from, attaching };
+              }
+              await queue();
               accept.resolve({ messageId, sessionId });
               return { log, from, attaching };
             } catch (error) {
@@ -2513,25 +3252,83 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
          * Queues `input` as the session's next turn and returns a view of it.
          * With `messageId`, a retried call is the same turn: it continues a
          * turn still running and answers one that ended, without running it
-         * again.
+         * again. Each image is stored once in the session's image store and
+         * the log names it. A later prompt from this session object waits for
+         * an earlier one's images. An input the harness would refuse throws
+         * here and is never stored. A prompt whose signal aborts before it is
+         * stored is never stored either: it ends cancelled.
          */
         prompt(input, promptOptions = {}) {
           if (closed) throw new Error(`${label} is closed`);
           const messageId = promptOptions.messageId ?? newId("msg");
           if (!validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);
           if (typeof input !== "string" && !Array.isArray(input)) throw new TypeError("prompt input must be a string or an array of content blocks");
-          // The input travels through the queue and the log as JSON.
-          if (Array.isArray(input) && input.some((block) => block?.type === "image" && block.data !== undefined && typeof block.data !== "string")) {
-            throw new TypeError("a durable prompt carries image data as a base64 string");
-          }
-          admit(input);
           const signal = promptOptions.signal;
           if (signal !== undefined && typeof signal?.addEventListener !== "function") throw new TypeError("prompt signal must be an AbortSignal");
-          const turn = startTurn("prompt", messageId, input, promptOptions.messageId !== undefined, signal?.aborted === true);
+          const aborted = signal?.aborted === true;
+          const retried = promptOptions.messageId !== undefined;
+          // The input travels through the queue and the log as JSON. Its
+          // images go to the session's image store first and the log names
+          // them; a prompt aborted before the call stores nothing, so it
+          // keeps them as base64.
+          const named = !aborted;
+          const stored = Array.isArray(input) ? promptInputForLog(input, { named }) : { input, images: false };
+          // The copy the log will hold is what is checked: a getter can't
+          // show the check one value and the log another.
+          admit(stored.input);
+          plugged.checkPrompt?.(stored.input);
+          const before = storing;
+          const ready = before || stored.images ? async () => {
+            // The prompt waits for an earlier one and its image writes only
+            // until its signal aborts; what it waited for may still land, but
+            // the prompt is not stored.
+            let release = () => {};
+            const abortion = signal === undefined ? null : new Promise((resolve) => {
+              signal.addEventListener("abort", resolve, { once: true });
+              release = () => signal.removeEventListener("abort", resolve);
+            });
+            const unlessAborted = (promise) => {
+              if (abortion === null) return promise;
+              void promise.catch(() => {});
+              return Promise.race([promise, abortion]);
+            };
+            try {
+              await unlessAborted(before ?? Promise.resolve());
+              if (signal?.aborted) return null;
+              let read = stored.input;
+              if (stored.images) {
+                const { created, id: sessionId } = await resolved;
+                const log = await created.session(sessionId);
+                // A retry of a prompt the log already holds is answered from
+                // the log: its images are named, not written again.
+                const known = retried && knownMessage(foldSessionLog(await log.read()), { type: "prompt", messageId });
+                if (signal?.aborted) return null;
+                read = await unlessAborted(storePromptImages(known ? null : log.images, read));
+                if (signal?.aborted) return null;
+              }
+              // An agent closed meanwhile stores nothing more.
+              if (closed) throw new Error(`${label} is closed`);
+              return read;
+            } finally {
+              release();
+            }
+          } : null;
+          const progress = { sent: false };
+          const turn = startTurn("prompt", messageId, stored.input, retried, () => signal?.aborted === true, ready, progress);
+          if (stored.images && !aborted) {
+            // A later prompt waits for this one and every one before it: one
+            // withdrawn while it waited settles before them.
+            const settled = Promise.all([before, turn.accepted.then(() => {}, () => {})]).then(() => {});
+            storing = settled;
+            void settled.then(() => { if (storing === settled) storing = null; });
+          }
           if (signal !== undefined && !signal.aborted) {
             // The prompt's own cancel: it stops this turn whether it runs or
-            // still waits, and never a later one.
-            const stop = () => { void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {}); };
+            // still waits, and never a later one. A prompt whose send had not
+            // begun is never stored, so it needs none.
+            const stop = () => {
+              if (progress.sent) void send({ type: "cancel", messageId: newId("cnl"), target: messageId }).catch(() => {});
+            };
             signal.addEventListener("abort", stop, { once: true });
             void turn.result.finally(() => signal.removeEventListener("abort", stop)).catch(() => {});
           }
@@ -2553,14 +3350,21 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         stream(cursor = 0) {
           if (!Number.isSafeInteger(cursor) || cursor < 0) throw new TypeError("stream cursor must be a non-negative integer");
           let reader = null;
+          // The read of the cursor's own line while open() has it, so a cancel
+          // can reach it, and whether the stream was cancelled.
+          let opening = null;
+          let cancelled = false;
+          let decoder = new TextDecoder();
           let buffered = "";
           let next = 0;
           let shows = uiRanker();
           // Opens the read: at the cursor's own line, which sets the rank,
           // or from the start when it carries none.
           const open = async (ui) => {
+            if (cancelled) return null;
             if (cursor === 0) return ui.read(0).getReader();
             const at = ui.read(cursor - 1).getReader();
+            opening = at;
             let first = "";
             for (;;) {
               const index = first.indexOf("\n");
@@ -2571,13 +3375,22 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 shows = uiRanker(epoch);
                 buffered = first.slice(index + 1);
                 next = cursor;
+                opening = null;
                 return at;
               }
               const { value, done } = await at.read();
-              if (done) return at;
+              if (cancelled) return null;
+              if (done) {
+                opening = null;
+                return at;
+              }
               first += decoder.decode(value, { stream: true });
             }
+            opening = null;
             void at.cancel().catch(() => {});
+            // The first read may have stopped inside a character after that
+            // line; its bytes must not run into the start of the new read.
+            decoder = new TextDecoder();
             return ui.read(0).getReader();
           };
           return new ReadableStream({
@@ -2585,6 +3398,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               if (!reader) {
                 const { created, id: sessionId } = await resolved;
                 reader = await open((await created.session(sessionId)).ui);
+                if (!reader) return;
+                // A cancel that came as open() returned found neither reader.
+                if (cancelled) {
+                  void reader.cancel().catch(() => {});
+                  return;
+                }
               }
               for (;;) {
                 const index = buffered.indexOf("\n");
@@ -2606,7 +3425,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 buffered += decoder.decode(value, { stream: true });
               }
             },
-            cancel() { void reader?.cancel().catch(() => {}); },
+            cancel() {
+              cancelled = true;
+              void reader?.cancel().catch(() => {});
+              void opening?.cancel().catch(() => {});
+              opening = null;
+            },
           });
         },
         /**
@@ -2633,7 +3457,16 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           const messageId = steerOptions.messageId ?? newId("str");
           if (!validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);
           admit(input);
-          await send({ type: "steer", messageId, input });
+          // A steer's images go in the session's image store before the steer
+          // that names them, as a prompt's do; storing one again under its
+          // name is harmless, so a retry needs no check.
+          let named = input;
+          if (Array.isArray(input) && input.some((block) => block?.type === "image" && typeof block.data === "string")) {
+            const { created, id: sessionId } = await resolved;
+            named = await storePromptImages((await created.session(sessionId)).images, input);
+            if (closed) throw new Error(`${label} is closed`);
+          }
+          await send({ type: "steer", messageId, input: named });
           return { messageId };
         },
         /** Cancels the running turn; dropping a turn's view does not. */
@@ -2652,6 +3485,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               head: state.head,
             }),
             append: async () => { throw new Error("a checkpoint reads the session without changing it"); },
+            // The records name the session's images; the engine reads them
+            // from its image store to export them.
+            [persistenceImages]: {
+              get: (name) => log.images.get(name),
+              put: async () => { throw new Error("a checkpoint reads the session without changing it"); },
+            },
           };
           const harness = await agent.openHarness(sessionId, readOnly, null);
           try {
@@ -2672,6 +3511,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         stopAtDeadline: (sessionId) => workers.get(sessionId)?.stopNow?.(),
         // Waits for what a session's running turn has written so far.
         settled: async (sessionId) => { await workers.get(sessionId)?.settled?.(); },
+        // Waits until a session's running turn has its hand-off's request to
+        // stop at its next safe point.
+        yielding: async (sessionId) => { await workers.get(sessionId)?.yielding; },
         // Delivers a queue message to this agent as its queue would.
         deliver: async (delivered, delivery) => {
           const created = await backend();
@@ -2705,7 +3547,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
       },
       /** An id for a new session, before its first prompt. */
       async newSessionId() {
-        return (await backend()).newSessionId();
+        return mint((await backend()).newSessionId());
       },
       /** The agent's name: its sessions' turns run only on agents with this name. */
       get name() {
@@ -2733,6 +3575,22 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           if (typeof created.queueHandler !== "function") return new Response("this durability delivers in process", { status: 404 });
           return created.queueHandler(request);
         };
+      },
+      /**
+       * Stops every turn this process runs at its next safe point, so another
+       * delivery continues it, and sends new deliveries back to the queue. A
+       * turn that reaches no safe point within `within` milliseconds is cut
+       * off as at its deadline. Resolves once this process let its sessions go.
+       */
+      async handOff({ within } = {}) {
+        checkHandOffBound(within, "handOff() within");
+        // The earliest cut-off any call asked for holds, so a later bound,
+        // such as SIGTERM's, still cuts off a turn an earlier call left unbounded.
+        const cutAt = within === undefined ? null : Date.now() + within;
+        handOffRequest ??= { cutAt: null };
+        if (cutAt !== null && (handOffRequest.cutAt === null || cutAt < handOffRequest.cutAt)) handOffRequest.cutAt = cutAt;
+        for (const worker of workers.values()) worker.handOff?.(handOffRequest.cutAt);
+        while (active.size > 0) await Promise.allSettled([...active]);
       },
       /** Waits for the work this process is running, then lets go. */
       async close() {

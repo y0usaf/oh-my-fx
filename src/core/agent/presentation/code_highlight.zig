@@ -1,4 +1,5 @@
 const std = @import("std");
+const display_width = @import("../../shared/display_width.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const languages = @import("code_highlight_languages.zig");
 
@@ -159,11 +160,10 @@ pub fn highlight(
                     styled_word = true;
                 }
             } else if (!after_separator and (profile.keywords.len > 0 or profile.literals.len > 0)) {
-                const token_hash = languages.packedWordHash(token);
-                if (inPackedList(token, token_hash, profile.keywords, profile.keyword_case)) {
+                if (inPackedList(token, profile.keywords, profile.keyword_case)) {
                     try appendStyled(alloc, &styled, palette.keyword_style, token, base);
                     styled_word = true;
-                } else if (inPackedList(token, token_hash, profile.literals, profile.keyword_case)) {
+                } else if (inPackedList(token, profile.literals, profile.keyword_case)) {
                     try appendStyled(alloc, &styled, palette.number_style, token, base);
                     styled_word = true;
                 }
@@ -212,7 +212,11 @@ fn tildeStart(source: []const u8, index: usize, operators: []const u8) bool {
 /// Double-quoted spans interpolate in shell: `$name`, `${name}`, and `$(`
 /// take the keyword color while the rest keeps the string color.
 fn appendDoubleQuoted(alloc: Allocator, out: *std.ArrayList(u8), palette: Palette, text: []const u8, base: ?[]const u8) !void {
-    const inner_end = text.len - 1;
+    // A quote that never closes runs to the end of the line or the command
+    // (`quotedEnd`), so its last byte is text, not a closing quote to style
+    // apart, and may end a multi-byte character.
+    const closed = text.len >= 2 and text[text.len - 1] == '"';
+    const inner_end = if (closed) text.len - 1 else text.len;
     // The opening quote rides the first text chunk so the pair stays one span.
     var chunk_start: usize = 0;
     var i: usize = 1;
@@ -235,7 +239,7 @@ fn appendDoubleQuoted(alloc: Allocator, out: *std.ArrayList(u8), palette: Palett
         i += 1;
     }
     if (chunk_start < inner_end) try appendStyled(alloc, out, palette.string_style, text[chunk_start..inner_end], base);
-    try appendStyled(alloc, out, palette.string_style, text[inner_end..], base);
+    if (closed) try appendStyled(alloc, out, palette.string_style, text[inner_end..], base);
 }
 
 fn appendStyled(alloc: Allocator, out: *std.ArrayList(u8), style: []const u8, text: []const u8, base: ?[]const u8) !void {
@@ -296,7 +300,7 @@ pub fn highlightDiff(
     return styled.toOwnedSlice(alloc);
 }
 
-fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?languages.BlockComment) ?usize {
+fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?*const languages.BlockComment) ?usize {
     const comment = block_comment orelse return null;
     if (!std.mem.startsWith(u8, source[index..], comment.start)) return null;
     const content_start = index + comment.start.len;
@@ -304,8 +308,13 @@ fn blockCommentEnd(source: []const u8, index: usize, block_comment: ?languages.B
     return close_start + comment.end.len;
 }
 
-fn lineCommentEnd(source: []const u8, index: usize, prefixes: []const []const u8) ?usize {
-    for (prefixes) |prefix| {
+fn lineCommentEnd(source: []const u8, index: usize, prefixes: []const u8) ?usize {
+    var offset: usize = 0;
+    while (offset < prefixes.len) {
+        const len = prefixes[offset];
+        offset += 1;
+        const prefix = prefixes[offset..][0..len];
+        offset += len;
         if (std.mem.startsWith(u8, source[index..], prefix)) return lineEnd(source, index);
     }
     return null;
@@ -425,16 +434,14 @@ fn inList(token: []const u8, options: []const []const u8, keyword_case: language
     return false;
 }
 
-fn inPackedList(token: []const u8, target_hash: u32, options: []const u8, keyword_case: languages.KeywordCase) bool {
+fn inPackedList(token: []const u8, options: []const u8, keyword_case: languages.KeywordCase) bool {
     var offset: usize = 0;
     while (offset < options.len) {
-        const hash = std.mem.readInt(u32, options[offset..][0..@sizeOf(u32)], .little);
-        offset += @sizeOf(u32);
         const len = options[offset];
         offset += 1;
         const end = offset + len;
-        const option = options[offset..end];
-        if (hash == target_hash) {
+        if (len == token.len) {
+            const option = options[offset..end];
             const matches = switch (keyword_case) {
                 .sensitive => std.mem.eql(u8, token, option),
                 .ascii_insensitive => std.ascii.eqlIgnoreCase(token, option),
@@ -446,31 +453,25 @@ fn inPackedList(token: []const u8, target_hash: u32, options: []const u8, keywor
     return false;
 }
 
-fn ansiSequenceEnd(text: []const u8, start: usize) usize {
-    if (start + 2 > text.len or text[start] != 0x1b or text[start + 1] != '[') return start;
-    var index = start + 2;
-    while (index < text.len) : (index += 1) {
-        if (text[index] >= '@' and text[index] <= '~') return index + 1;
-    }
-    return start;
-}
-
 fn stripAnsi(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
     var plain: std.ArrayList(u8) = .empty;
     errdefer plain.deinit(alloc);
     var index: usize = 0;
     while (index < text.len) {
         if (text[index] == 0x1b) {
-            const end = ansiSequenceEnd(text, index);
-            if (end > index) {
-                index = end;
-                continue;
-            }
+            index = display_width.ansiSequenceEnd(text, index);
+            continue;
         }
         try plain.append(alloc, text[index]);
         index += 1;
     }
     return plain.toOwnedSlice(alloc);
+}
+
+test "stripAnsi drops a charset designation with its final byte" {
+    const plain = try stripAnsi(std.testing.allocator, "A\x1b(B\x1b[mC");
+    defer std.testing.allocator.free(plain);
+    try std.testing.expectEqualStrings("AC", plain);
 }
 
 fn count(text: []const u8, needle: []const u8) usize {
@@ -750,6 +751,30 @@ test "double quotes interpolate variables inside the string color" {
     const single = try highlight(alloc, "echo '$USER'", languages.resolve("sh").?, .dark, null);
     defer alloc.free(single);
     try std.testing.expect(std.mem.find(u8, single, "\x1b[38;5;250m'$USER'\x1b[39m") != null);
+}
+
+test "an unclosed double quote keeps its last character whole" {
+    const alloc = std.testing.allocator;
+    // A closed quote keeps the output it always had: its content, then its
+    // closing quote, each in a string span.
+    const closed = try highlight(alloc, "echo \"caf\xc3\xa9\"", languages.resolve("sh").?, .dark, null);
+    defer alloc.free(closed);
+    try std.testing.expectEqualStrings("\x1b[38;5;252mecho\x1b[39m \x1b[38;5;250m\"caf\xc3\xa9\x1b[39m\x1b[38;5;250m\"\x1b[39m", closed);
+
+    // An unclosed quote runs to the end of the command, so its last character
+    // stays in one span.
+    const unclosed_source = "echo \"caf\xc3\xa9";
+    const unclosed = try highlight(alloc, unclosed_source, languages.resolve("sh").?, .dark, null);
+    defer alloc.free(unclosed);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(unclosed));
+    const unclosed_plain = try stripAnsi(alloc, unclosed);
+    defer alloc.free(unclosed_plain);
+    try std.testing.expectEqualStrings(unclosed_source, unclosed_plain);
+
+    try std.testing.expect(std.unicode.utf8ValidateSlice(closed));
+    const closed_plain = try stripAnsi(alloc, closed);
+    defer alloc.free(closed_plain);
+    try std.testing.expectEqualStrings("echo \"caf\xc3\xa9\"", closed_plain);
 }
 
 test "diff lines paint with the caller's marker colors" {

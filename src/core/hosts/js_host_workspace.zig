@@ -3,6 +3,7 @@ const command_contract = @import("../execution/command_contract.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const json_decode = @import("../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -210,7 +211,7 @@ pub fn Adapter(comptime Host: type) type {
             const len: usize = @intCast(result);
             if (len > buffer.len) return error.InvalidContract;
 
-            const parsed = std.json.parseFromSlice(JsonInfo, alloc, buffer[0..len], .{}) catch |err| switch (err) {
+            const parsed = json_decode.text_only.parseFromSlice(JsonInfo, alloc, buffer[0..len], .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidContract,
             };
@@ -527,6 +528,10 @@ test "workspace info rejects invalid host contracts and stable error codes" {
         "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":true,\"ephemeral\":true,\"permission\":\"prompt\"}",
         "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":false,\"permission\":\"prompt\"}",
         "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":true,\"permission\":\"allow\"}",
+        // Text as arrays of numbers, which a JSON host never sends: "/w" and
+        // "prompt" as bytes.
+        "{\"version\":1,\"root\":[47,119],\"cwd\":[47,119],\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":true,\"permission\":\"prompt\"}",
+        "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":true,\"permission\":[112,114,111,109,112,116]}",
     };
     for (invalid) |payload| {
         FakeInfoHost.info_json = payload;

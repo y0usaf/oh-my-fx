@@ -1,6 +1,8 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const artifact_digest = @import("artifact_digest.zig");
 
 const Allocator = std.mem.Allocator;
@@ -198,13 +200,7 @@ pub const ManagedFile = struct {
         var read_buf: [8192]u8 = undefined;
         var reader = self.impl.file.reader(io_mod.getIo(), &read_buf);
         try reader.seekTo(start);
-        var total: usize = 0;
-        while (total < out.len) {
-            const read_len = try reader.interface.readSliceShort(out[total..]);
-            if (read_len == 0) break;
-            total += read_len;
-        }
-        return total;
+        return reader.interface.readSliceShort(out);
     }
 
     pub fn relativeName(self: ManagedFile) []const u8 {
@@ -235,7 +231,6 @@ const CapabilityImpl = struct {
     terminal_dir: ?io_mod.VerifiedDir = null,
     display_session_path: []u8,
     legacy_direct_kind: ?ManagedChildKind = null,
-    legacy_background_root: bool = false,
     legacy_display_route: ?[]u8 = null,
     replace_ops: io_mod.DurableOps,
     lock_ops: io_mod.LockOps,
@@ -290,16 +285,6 @@ const CapabilityImpl = struct {
         if (self.legacy_direct_kind) |direct_kind| {
             if (kind != direct_kind) return error.SessionChildStoreFailed;
             return self.directRoute(kind);
-        }
-        if (self.legacy_background_root) {
-            return switch (kind) {
-                .background_records => &self.background_records.?,
-                .background_logs => if (self.background_logs) |*managed_route|
-                    managed_route
-                else
-                    null,
-                else => error.SessionChildStoreFailed,
-            };
         }
         // A v2 capability has no side folder: its bodies are blobs (D48),
         // and its terminal state lives in its terminal folder (D45).
@@ -524,19 +509,6 @@ const CapabilityImpl = struct {
         if (self.legacy_direct_kind == kind) {
             return alloc.dupe(u8, self.legacy_display_route.?);
         }
-        if (self.legacy_background_root) {
-            return switch (kind) {
-                .background_records => alloc.dupe(
-                    u8,
-                    self.legacy_display_route.?,
-                ),
-                .background_logs => std.Io.Dir.path.join(
-                    alloc,
-                    &.{ self.legacy_display_route.?, "logs" },
-                ),
-                else => error.SessionChildStoreFailed,
-            };
-        }
         return switch (kind) {
             .background_records => std.Io.Dir.path.join(
                 alloc,
@@ -624,8 +596,8 @@ pub const MemoryBlobsForTesting = struct {
     alloc: Allocator,
     dir: ?[]const u8 = null,
     mutex: std.Io.Mutex = .init,
-    bodies: std.StringHashMapUnmanaged([]u8) = .empty,
-    records: std.array_hash_map.String(Blobs.Hash) = .empty,
+    bodies: collections.StringArrayMap([]u8) = .empty,
+    records: collections.StringArrayMap(Blobs.Hash) = .empty,
     refs: usize = 0,
     closed: bool = false,
     puts: usize = 0,
@@ -867,7 +839,7 @@ pub const SessionChildCapability = struct {
         const hash = try blobs.vtable.resolve(blobs.ctx, kind, name);
         const file_path = try blobs.vtable.path(blobs.ctx, alloc, &hash);
         defer alloc.free(file_path);
-        return std.Io.Dir.openFileAbsolute(io_mod.getIo(), file_path, .{ .follow_symlinks = false }) catch |err| switch (err) {
+        return io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), file_path, .no_follow) catch |err| switch (err) {
             error.FileNotFound => error.BlobNotFound,
             error.AccessDenied, error.PermissionDenied => error.AccessDenied,
             else => error.BlobStoreFailed,
@@ -924,6 +896,7 @@ pub const SessionChildCapability = struct {
             route.setPermissions(io_mod.getIo(), private_dir_permissions) catch
                 return error.PrivateStatePermissionsUnsupported;
         }
+        try verifyPrivateDirectory(route);
         return initOpenedLegacyRoute(alloc, route, route_path, kind, mode);
     }
 
@@ -943,11 +916,17 @@ pub const SessionChildCapability = struct {
             else => return err,
         };
         errdefer route.close(io_mod.getIo());
+        // An old release left v1's folders readable by others (D61 in
+        // `tests/tla/session_manager/system-design.md`); one others can
+        // write is still refused.
+        try verifyOwnerWritableDirectory(route);
         const display = try std.Io.Dir.path.join(alloc, &.{ display_session_path, "subagent" });
         defer alloc.free(display);
         return try initOpenedLegacyRoute(alloc, route, display, .subagent_control, .read_only);
     }
 
+    /// `route` must already be checked: private, or for a read-only route
+    /// an older release made, writable by its owner only.
     fn initOpenedLegacyRoute(
         alloc: Allocator,
         route: std.Io.Dir,
@@ -955,8 +934,6 @@ pub const SessionChildCapability = struct {
         kind: ManagedChildKind,
         mode: Mode,
     ) !SessionChildCapability {
-        try verifyPrivateDirectory(route);
-
         var retained = try route.openDir(io_mod.getIo(), ".", .{
             .iterate = true,
             .follow_symlinks = false,
@@ -991,95 +968,6 @@ pub const SessionChildCapability = struct {
         return .{ .impl = impl };
     }
 
-    pub fn initLegacyBackgroundRoutes(
-        alloc: Allocator,
-        background_path: []const u8,
-        mode: Mode,
-    ) !SessionChildCapability {
-        if (mode == .writable) io_mod.e2eFailIfDurableMutationAttempted();
-        if (mode == .writable) {
-            try config_runtime.makeAbsolutePath(background_path);
-        }
-        var records = std.Io.Dir.openDirAbsolute(
-            io_mod.getIo(),
-            background_path,
-            .{ .iterate = true, .follow_symlinks = false },
-        ) catch |err| switch (err) {
-            error.NotDir, error.SymLinkLoop => return error.SessionPathUnsafe,
-            else => return err,
-        };
-        errdefer records.close(io_mod.getIo());
-        if (mode == .writable) {
-            records.setPermissions(
-                io_mod.getIo(),
-                private_dir_permissions,
-            ) catch return error.PrivateStatePermissionsUnsupported;
-        }
-        try verifyPrivateDirectory(records);
-
-        if (mode == .writable) {
-            records.createDir(
-                io_mod.getIo(),
-                "logs",
-                private_dir_permissions,
-            ) catch |err| switch (err) {
-                error.PathAlreadyExists => {},
-                error.NotDir, error.SymLinkLoop => {
-                    return error.SessionPathUnsafe;
-                },
-                else => return error.SessionChildStoreFailed,
-            };
-        }
-        const logs: ?std.Io.Dir = records.openDir(io_mod.getIo(), "logs", .{
-            .iterate = true,
-            .follow_symlinks = false,
-        }) catch |err| switch (err) {
-            error.FileNotFound => if (mode == .read_only)
-                null
-            else
-                return error.SessionChildStoreFailed,
-            error.NotDir, error.SymLinkLoop => return error.SessionPathUnsafe,
-            else => return err,
-        };
-        errdefer if (logs) |route| route.close(io_mod.getIo());
-        if (logs) |route| {
-            if (mode == .writable) {
-                route.setPermissions(
-                    io_mod.getIo(),
-                    private_dir_permissions,
-                ) catch return error.PrivateStatePermissionsUnsupported;
-            }
-            try verifyPrivateDirectory(route);
-        }
-
-        var retained = try records.openDir(io_mod.getIo(), ".", .{
-            .iterate = true,
-            .follow_symlinks = false,
-        });
-        errdefer retained.close(io_mod.getIo());
-        const display = try alloc.dupe(u8, background_path);
-        errdefer alloc.free(display);
-        const direct_display = try alloc.dupe(u8, background_path);
-        errdefer alloc.free(direct_display);
-        const impl = try alloc.create(CapabilityImpl);
-        impl.* = .{
-            .alloc = alloc,
-            .mode = mode,
-            .session_dir = .{ .dir = retained },
-            .display_session_path = display,
-            .legacy_background_root = true,
-            .legacy_display_route = direct_display,
-            .replace_ops = .{},
-            .lock_ops = .{},
-            .background_records = .{ .dir = records },
-            .background_logs = if (logs) |route|
-                .{ .dir = route }
-            else
-                null,
-        };
-        return .{ .impl = impl };
-    }
-
     pub fn initForTesting(
         alloc: Allocator,
         session_dir: std.Io.Dir,
@@ -1110,6 +998,36 @@ pub const SessionChildCapability = struct {
         });
         errdefer retained.close(io_mod.getIo());
         try verifyPrivateDirectory(retained);
+        return initRetained(alloc, retained, display_session_path, mode, options);
+    }
+
+    /// `init` read-only on a v1 session folder, which an old release may
+    /// have left readable by others (D61 in
+    /// `tests/tla/session_manager/system-design.md`); one others can write
+    /// is still refused.
+    pub fn initOlderReadOnly(
+        alloc: Allocator,
+        session_dir: std.Io.Dir,
+        display_session_path: []const u8,
+    ) !SessionChildCapability {
+        var retained = try session_dir.openDir(io_mod.getIo(), ".", .{
+            .iterate = true,
+            .follow_symlinks = false,
+        });
+        errdefer retained.close(io_mod.getIo());
+        try verifyOwnerWritableDirectory(retained);
+        return initRetained(alloc, retained, display_session_path, .read_only, .{});
+    }
+
+    /// The capability over `retained`, the checked session folder, which
+    /// it takes; the caller closes it on an error.
+    fn initRetained(
+        alloc: Allocator,
+        retained: std.Io.Dir,
+        display_session_path: []const u8,
+        mode: Mode,
+        options: Options,
+    ) !SessionChildCapability {
         const display = try alloc.dupe(u8, display_session_path);
         errdefer alloc.free(display);
         const impl = try alloc.create(CapabilityImpl);
@@ -1122,31 +1040,6 @@ pub const SessionChildCapability = struct {
             .lock_ops = options.lock_ops,
         };
         return .{ .impl = impl };
-    }
-
-    /// Opens a capability restricted to the subagent control route. This does
-    /// not acquire or imply authority over the session transcript.
-    pub fn initSubagentControl(
-        alloc: Allocator,
-        session_dir: std.Io.Dir,
-        display_session_path: []const u8,
-        mode: Mode,
-        options: Options,
-    ) SubagentControlInitError!SessionChildCapability {
-        var capability = initWithOptions(
-            alloc,
-            session_dir,
-            display_session_path,
-            mode,
-            options,
-        ) catch |err| return switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            error.SessionPathUnsafe => error.SessionPathUnsafe,
-            error.PrivateStatePermissionsUnsupported => error.PrivateStatePermissionsUnsupported,
-            else => error.SessionChildStoreFailed,
-        };
-        capability.impl.allowed_kind = .subagent_control;
-        return capability;
     }
 
     /// Opens a capability restricted to host-owned terminal records and
@@ -1210,11 +1103,7 @@ pub const SessionChildCapability = struct {
         self: *const SessionChildCapability,
         alloc: Allocator,
     ) !SessionChildCapability {
-        if (self.impl.legacy_direct_kind != null or
-            self.impl.legacy_background_root)
-        {
-            return error.SessionChildStoreFailed;
-        }
+        if (self.impl.legacy_direct_kind != null) return error.SessionChildStoreFailed;
         var cloned = if (self.impl.blobs) |blobs|
             try initBlobs(alloc, blobs, self.impl.display_session_path, .read_only)
         else
@@ -1610,6 +1499,13 @@ fn verifyPrivateDirectory(dir: std.Io.Dir) !void {
     }
 }
 
+/// A directory only its owner can write, though others may read it.
+pub fn verifyOwnerWritableDirectory(dir: std.Io.Dir) !void {
+    const stat = try dir.stat(io_mod.getIo());
+    if (stat.kind != .directory) return error.SessionPathUnsafe;
+    if (io_mod.othersCanWrite(stat.permissions)) return error.PrivateStatePermissionsUnsupported;
+}
+
 fn verifyPrivateRegularFile(file: std.Io.File) !void {
     try verifyPrivateStat(try file.stat(io_mod.getIo()));
 }
@@ -1722,6 +1618,56 @@ fn countEntries(dir: std.Io.Dir) !usize {
     var iter = dir.iterate();
     while (try iter.next(io_mod.getIo()) != null) count += 1;
     return count;
+}
+
+test "FXC-2762: a FIFO blob is refused at once as a store failure, and the blob open never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(blob_dir);
+    var memory = MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+    defer memory.deinit();
+    var capability = try SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const hash = try capability.putBlob("blob body");
+    const name = try alloc.print("artifact-{s}.bin", .{hash[0..]});
+    defer alloc.free(name);
+    const path = try std.Io.Dir.path.join(alloc, &.{ blob_dir, hash[0..] });
+    defer alloc.free(path);
+    const path_z = try alloc.dupeSentinel(u8, path, 0);
+    defer alloc.free(path_z);
+    try tmp.dir.deleteFile(io_mod.getIo(), hash[0..]);
+    try testing_fifo.makeFifo(path_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(path_z.ptr);
+    defer guard.finish();
+    const opened = capability.openBlobFile(alloc, .command_artifacts, name);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.BlobStoreFailed, opened);
+}
+
+test "FXC-2762: a regular blob opens read-only through the regular-file helper" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const blob_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(blob_dir);
+    var memory = MemoryBlobsForTesting.initWithFiles(alloc, blob_dir);
+    defer memory.deinit();
+    var capability = try SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
+    defer capability.deinit();
+    const hash = try capability.putBlob("blob body");
+    const name = try alloc.print("artifact-{s}.bin", .{hash[0..]});
+    defer alloc.free(name);
+
+    var file = try capability.openBlobFile(alloc, .command_artifacts, name);
+    defer file.close(io_mod.getIo());
+    var buffer: [32]u8 = undefined;
+    const len = try file.readPositionalAll(io_mod.getIo(), &buffer, 0);
+    try std.testing.expectEqualStrings("blob body", buffer[0..len]);
 }
 
 test "private read-only file remains valid after atomic replacement unlinks it" {
@@ -1966,6 +1912,38 @@ test "retained route handle contains pathname swaps" {
     try std.testing.expectEqual(std.Io.File.Kind.file, contained.kind);
 }
 
+test "FXC-2597: readRangeInto returns each chunk edge size exactly" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var session = try openTestSession(alloc, &tmp);
+    defer session.dir.close(io_mod.getIo());
+    defer alloc.free(session.display_path);
+    var capability = try SessionChildCapability.initForTesting(
+        alloc,
+        session.dir,
+        session.display_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    var out: [8193]u8 = undefined;
+    const sizes = [_]usize{ 0, 8191, 8192, 8193 };
+    for (sizes) |size| {
+        const bytes = try alloc.alloc(u8, size);
+        defer alloc.free(bytes);
+        @memset(bytes, 'r');
+        var written = try capability.atomicReplace(alloc, .tool_results, "edge.json", bytes);
+        written.deinit(alloc);
+        var file = try capability.openFileReadOnly(alloc, .tool_results, "edge.json");
+        defer file.deinit();
+        const got = try file.readRangeInto(0, &out);
+        try std.testing.expectEqual(size, got);
+        try std.testing.expectEqualSlices(u8, bytes, out[0..got]);
+    }
+}
+
 test "read only capability leaves every missing fixed route absent" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -2000,86 +1978,6 @@ test "read only capability leaves every missing fixed route absent" {
     }
 
     try std.testing.expectEqual(@as(usize, 0), try countEntries(session.dir));
-}
-
-test "subagent control capability is route restricted and rejects symlinks" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var session = try openTestSession(alloc, &tmp);
-    defer session.dir.close(io_mod.getIo());
-    defer alloc.free(session.display_path);
-    var capability = try SessionChildCapability.initSubagentControl(
-        alloc,
-        session.dir,
-        session.display_path,
-        .writable,
-        .{},
-    );
-    defer capability.deinit();
-
-    try std.testing.expectError(
-        error.SessionChildStoreFailed,
-        capability.createExclusiveFile(alloc, .background_records, "wrong-route.json"),
-    );
-    var entry = try capability.atomicReplace(
-        alloc,
-        .subagent_control,
-        "control.json",
-        "{}",
-    );
-    entry.deinit(alloc);
-    var lock = try capability.acquireTimedAdvisoryLock(
-        .subagent_control,
-        "subagent-control.lock",
-        10,
-    );
-    lock.release();
-
-    try session.dir.symLink(
-        io_mod.getIo(),
-        "../outside-control",
-        "subagent/linked.json",
-        .{},
-    );
-    try std.testing.expectError(
-        error.SessionPathUnsafe,
-        capability.openFileReadOnly(alloc, .subagent_control, "linked.json"),
-    );
-}
-
-test "subagent control capability rejects a symlinked route" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    var session = try openTestSession(alloc, &tmp);
-    defer session.dir.close(io_mod.getIo());
-    defer alloc.free(session.display_path);
-    try tmp.dir.createDir(
-        io_mod.getIo(),
-        "outside",
-        std.Io.File.Permissions.fromMode(0o700),
-    );
-    try session.dir.symLink(
-        io_mod.getIo(),
-        "../outside",
-        "subagent",
-        .{ .is_directory = true },
-    );
-    var capability = try SessionChildCapability.initSubagentControl(
-        alloc,
-        session.dir,
-        session.display_path,
-        .writable,
-        .{},
-    );
-    defer capability.deinit();
-    try std.testing.expectError(
-        error.SessionPathUnsafe,
-        capability.iterate(alloc, .subagent_control),
-    );
 }
 
 test "terminal capabilities are private route restricted and reject symlinks" {

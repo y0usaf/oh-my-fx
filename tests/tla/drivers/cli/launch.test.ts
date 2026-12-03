@@ -11,6 +11,7 @@ import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { fxChildEnv } from "../../../evals/eval-helpers";
 import { artifacts, binary, shellQuote, targetHelpers } from "../lib/context";
 import { checkTrace, type Design, type Observation, type ObservedRequest, type TraceResult } from "./bridge";
 import {
@@ -82,13 +83,13 @@ function fixture(s: Scenario): Fixture {
     },
   });
   const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(process.env)) if (value !== undefined && key !== "FX_MODEL") env[key] = value;
+  for (const [key, value] of Object.entries(fxChildEnv())) if (value !== undefined && key !== "FX_MODEL") env[key] = value;
   Object.assign(env, {
     HOME: home, TMPDIR: root,
     AI_GATEWAY_API_KEY: "fake-mfv-key", FX_PROVIDER: "gateway",
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
     // Kept with the scenario evidence so an unexpected outcome can be traced.
     FX_TRACE_LOG: join(root, "trace.log"), FX_TRACE_SCOPES: "agent,core,gateway,auth,session",

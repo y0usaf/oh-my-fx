@@ -707,11 +707,15 @@ fn fuzzCommandOutputContent(_: void, smith: *std.testing.Smith) anyerror!void {
 
 test "fuzz command output content" {
     try std.testing.fuzz({}, fuzzCommandOutputContent, .{
-        .corpus = &.{
+        .corpus = &(@import("fuzz_seed").slices(.{
             "progress\roverwrite\n",
             "\x1b[31mred\x1b[0m\n",
             "exit_code=0\n<stdout>\none\n</stdout>\n",
             "\xff\x00\xe2\x82",
-        },
+        }) ++ @import("fuzz_corpus").command_output_content.*),
     });
+}
+
+test "every saved input of the command_output_content fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").command_output_content);
 }
