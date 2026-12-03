@@ -25,8 +25,6 @@ const trailing_newline_removed_marker = "(trailing newline removed)";
 pub const DiffEntry = struct {
     id: u32,
     full: ?FullDiff = null,
-    /// Set instead of `full` for resumed history: the full review is built
-    /// from the saved snapshots only when someone asks to see it.
     deferred: ?DeferredFullDiff = null,
 
     pub fn deinit(self: *DiffEntry, alloc: Allocator) void {
@@ -35,15 +33,11 @@ pub const DiffEntry = struct {
     }
 };
 
-/// A saved edit whose full before/after review has not been built yet. The
-/// strings name the session artifact holding both snapshots and the tool call
-/// that artifact is bound to. All strings are owned by the holder.
 pub const DeferredFullDiff = struct {
     call_id: []u8,
     content_handle: []u8,
     lifecycle_id: types.ToolLifecycleId,
 
-    /// Copies every borrowed string. Caller owns the result.
     pub fn clone(
         alloc: Allocator,
         call_id: []const u8,
@@ -277,11 +271,6 @@ pub const BoundedDiffProjection = struct {
     }
 };
 
-/// Immutable, borrowed review source for a prepared file mutation.
-///
-/// Unlike `FileChangePreview`, this never selects a fixed number of changed
-/// rows. It borrows the already-frozen file contents and materializes only the
-/// requested viewport.
 pub const FileReview = struct {
     mode: union(enum) {
         computed: []DiffLine,
@@ -391,6 +380,169 @@ pub const FileReview = struct {
         return .{ .lines = lines, .total_rows = total_rows };
     }
 };
+
+pub const OwnedReview = struct {
+    review: FileReview,
+    owned: union(enum) {
+        computed: []u8,
+        fallback: struct { old: []u8, new: []u8 },
+    },
+
+    pub fn init(alloc: Allocator, source: *const FileReview) Allocator.Error!OwnedReview {
+        switch (source.mode) {
+            .computed => |lines| {
+                var text_bytes: usize = 0;
+                for (lines) |line| text_bytes += line.text.len;
+                const text = try alloc.alloc(u8, text_bytes);
+                errdefer alloc.free(text);
+                const copy = try alloc.alloc(DiffLine, lines.len);
+                errdefer alloc.free(copy);
+                var at: usize = 0;
+                for (lines, 0..) |line, index| {
+                    const owned = text[at..][0..line.text.len];
+                    @memcpy(owned, line.text);
+                    at += line.text.len;
+                    copy[index] = line;
+                    copy[index].text = owned;
+                }
+                return .{
+                    .review = .{
+                        .mode = .{ .computed = copy },
+                        .additions = source.additions,
+                        .deletions = source.deletions,
+                    },
+                    .owned = .{ .computed = text },
+                };
+            },
+            .fallback => |fallback| {
+                const old_text = try alloc.dupe(u8, fallback.old_text);
+                errdefer alloc.free(old_text);
+                const new_text = try alloc.dupe(u8, fallback.new_text);
+                errdefer alloc.free(new_text);
+                const old_starts = try alloc.alloc(usize, fallback.old_line_starts.len);
+                errdefer alloc.free(old_starts);
+                @memcpy(old_starts, fallback.old_line_starts);
+                const new_starts = try alloc.alloc(usize, fallback.new_line_starts.len);
+                errdefer alloc.free(new_starts);
+                @memcpy(new_starts, fallback.new_line_starts);
+                var copied = fallback;
+                copied.old_text = old_text;
+                copied.new_text = new_text;
+                copied.old_line_starts = old_starts;
+                copied.new_line_starts = new_starts;
+                return .{
+                    .review = .{
+                        .mode = .{ .fallback = copied },
+                        .additions = source.additions,
+                        .deletions = source.deletions,
+                    },
+                    .owned = .{ .fallback = .{ .old = old_text, .new = new_text } },
+                };
+            },
+        }
+    }
+
+    pub fn deinit(self: *OwnedReview, alloc: Allocator) void {
+        self.review.deinit(alloc);
+        switch (self.owned) {
+            .computed => |text| alloc.free(text),
+            .fallback => |text| {
+                alloc.free(text.old);
+                alloc.free(text.new);
+            },
+        }
+        self.* = undefined;
+    }
+
+    pub fn view(self: *const OwnedReview) *const FileReview {
+        return &self.review;
+    }
+};
+
+fn captureRowTexts(alloc: Allocator, review: *const FileReview, limit: usize) ![][]u8 {
+    const viewport = try review.viewport(alloc, 0, limit);
+    defer alloc.free(viewport.lines);
+    const texts = try alloc.alloc([]u8, viewport.lines.len);
+    var filled: usize = 0;
+    errdefer {
+        for (texts[0..filled]) |text| alloc.free(text);
+        alloc.free(texts);
+    }
+    for (viewport.lines, 0..) |line, index| {
+        texts[index] = try alloc.dupe(u8, line.text);
+        filled = index + 1;
+    }
+    return texts;
+}
+
+fn freeRowTexts(alloc: Allocator, texts: [][]u8) void {
+    for (texts) |text| alloc.free(text);
+    alloc.free(texts);
+}
+
+fn expectSameRowTexts(alloc: Allocator, review: *const FileReview, expected: [][]u8) !void {
+    const actual = try captureRowTexts(alloc, review, expected.len);
+    defer freeRowTexts(alloc, actual);
+    try std.testing.expectEqual(expected.len, actual.len);
+    for (expected, actual) |want, got| try std.testing.expectEqualStrings(want, got);
+}
+
+test "an owned review keeps its rows after the review it copied is freed" {
+    const alloc = std.testing.allocator;
+    var source = try FileReview.init(alloc, "one\ntwo\n", "one\nTWO\n");
+    var owned = try OwnedReview.init(alloc, &source);
+    defer owned.deinit(alloc);
+
+    const rows = source.rowCount();
+    try std.testing.expectEqual(rows, owned.view().rowCount());
+    const expected = try captureRowTexts(alloc, &source, rows);
+    defer freeRowTexts(alloc, expected);
+
+    source.deinit(alloc);
+    try expectSameRowTexts(alloc, owned.view(), expected);
+}
+
+test "an owned review keeps a fallback review's rows after the source is freed" {
+    const alloc = std.testing.allocator;
+    const line_count = canonical_max_indexed_lines + 1;
+    const text = try alloc.alloc(u8, line_count * 2);
+    defer alloc.free(text);
+    for (0..line_count) |index| text[index * 2 ..][0..2].* = "x\n".*;
+
+    var source = try FileReview.init(alloc, "", text);
+    try std.testing.expectEqual(std.meta.Tag(@TypeOf(source.mode)).fallback, std.meta.activeTag(source.mode));
+    var owned = try OwnedReview.init(alloc, &source);
+    defer owned.deinit(alloc);
+
+    try std.testing.expectEqual(source.rowCount(), owned.view().rowCount());
+    const expected = try captureRowTexts(alloc, &source, max_preview_lines);
+    defer freeRowTexts(alloc, expected);
+
+    source.deinit(alloc);
+    try expectSameRowTexts(alloc, owned.view(), expected);
+}
+
+test "an owned review copies a review at the fallback limit with the same rows" {
+    const alloc = std.testing.allocator;
+    const Case = struct { lines: usize, mode: std.meta.Tag(@TypeOf(@as(FileReview, undefined).mode)) };
+    const cases = [_]Case{
+        .{ .lines = canonical_max_indexed_lines, .mode = .computed },
+        .{ .lines = canonical_max_indexed_lines + 1, .mode = .fallback },
+    };
+    for (cases) |case| {
+        const text = try alloc.alloc(u8, case.lines * 2);
+        defer alloc.free(text);
+        for (0..case.lines) |index| text[index * 2 ..][0..2].* = "y\n".*;
+        var source = try FileReview.init(alloc, "", text);
+        defer source.deinit(alloc);
+        try std.testing.expectEqual(case.mode, std.meta.activeTag(source.mode));
+        var owned = try OwnedReview.init(alloc, &source);
+        defer owned.deinit(alloc);
+        try std.testing.expectEqual(case.mode, std.meta.activeTag(owned.view().mode));
+        try std.testing.expectEqual(source.rowCount(), owned.view().rowCount());
+        try std.testing.expectEqual(source.additions, owned.view().additions);
+    }
+}
 
 pub const FileReviewError = error{
     OutOfMemory,
@@ -784,8 +936,6 @@ pub const FormatStyles = struct {
     added_fg: []const u8 = "\x1b[38;5;252m",
     removed_fg: []const u8 = "\x1b[38;5;252m",
     context_fg: []const u8 = "\x1b[38;5;245m",
-    // Optional accent for the line number and +/- sign only. Empty means the
-    // marker stays in the line color (fully monochrome, the historical look).
     added_marker_fg: []const u8 = "",
     removed_marker_fg: []const u8 = "",
     reset: []const u8 = "\x1b[0m",
@@ -929,22 +1079,8 @@ pub fn formatPersistedFileChangePayload(
     presentation: types.CommittedFilePresentation,
     styles: FormatStyles,
 ) !DiffEntryPayload {
-    const lines = try alloc.alloc(PreviewLine, presentation.lines.len);
+    const lines = try previewLinesForPresentation(alloc, presentation.lines);
     defer alloc.free(lines);
-    for (presentation.lines, 0..) |line, index| {
-        lines[index] = .{
-            .op = switch (line.kind) {
-                .context => .context,
-                .addition => .addition,
-                .deletion => .deletion,
-                .elision => .elision,
-                .notice => .notice,
-            },
-            .old_line = line.old_line,
-            .new_line = line.new_line,
-            .text = line.text,
-        };
-    }
     const full_view = if (presentation.after_content) |after_content| if (presentation.lifecycle_id) |lifecycle_id|
         FileChangeFullView{
             .after_content = after_content,
@@ -952,7 +1088,7 @@ pub fn formatPersistedFileChangePayload(
         }
     else
         null else null;
-    return formatFileChangePayload(
+    var payload = try formatFileChangePayload(
         alloc,
         alloc,
         .{
@@ -966,6 +1102,25 @@ pub fn formatPersistedFileChangePayload(
         full_view,
         styles,
     );
+    if (payload.full == null) payload.full = capturedFullDiff(alloc, presentation, styles);
+    return payload;
+}
+
+fn capturedFullDiff(
+    alloc: Allocator,
+    presentation: types.CommittedFilePresentation,
+    styles: FormatStyles,
+) ?FullDiff {
+    const rows = presentation.review_lines orelse return null;
+    const lifecycle_id = presentation.lifecycle_id orelse return null;
+    return formatCapturedFullDiff(alloc, rows, lifecycle_id, styles) catch |err| {
+        debug_trace.logf(
+            "tool",
+            "persisted file full diff formatting unavailable err={s}",
+            .{@errorName(err)},
+        );
+        return null;
+    };
 }
 
 pub fn formatFileChangeFullDiff(
@@ -1013,9 +1168,9 @@ fn formatFileChangeReviewLines(
     const gutter_width = decimalDigits(max_line_number);
 
     for (lines) |line| {
-        var elision_text: [64]u8 = undefined;
+        var elision_text: ElisionText = undefined;
         const text = if (line.op == .elision)
-            try std.mem.print(&elision_text, "{d} unchanged lines ⋯", .{line.elision_count})
+            reviewElisionText(&elision_text, line.elision_count)
         else
             line.text;
         try appendDiffRenderLine(alloc, &out, .{
@@ -1029,22 +1184,179 @@ fn formatFileChangeReviewLines(
     return out.toOwnedSlice(alloc);
 }
 
+const ElisionText = [64]u8;
+
+fn reviewElisionText(buffer: *ElisionText, count: usize) []const u8 {
+    return std.mem.print(buffer, "{d} unchanged lines ⋯", .{count}) catch unreachable;
+}
+
+const CapturedReview = struct {
+    rows: []types.CommittedFilePresentationLine,
+    omitted_rows: usize,
+};
+
+pub fn captureReviewLines(
+    alloc: Allocator,
+    previous_content: ?[]const u8,
+    after_content: []const u8,
+    max_text_bytes: usize,
+) FileReviewError!CapturedReview {
+    var review = try FileReview.init(alloc, previous_content orelse "", after_content);
+    defer review.deinit(alloc);
+
+    var capture = ReviewCapture{ .alloc = alloc, .max_text_bytes = max_text_bytes };
+    errdefer capture.deinit();
+    if (review.additions == 0 and review.deletions == 0) {
+        capture.append(.{ .op = .notice, .text = "No content changes" });
+    } else switch (review.mode) {
+        .computed => |source| visitComputedReviewRows(source, &capture),
+        .fallback => |fallback| {
+            const row_count = review.rowCount();
+            var ordinal: usize = 0;
+            while (ordinal < row_count and !capture.isFull()) : (ordinal += 1) {
+                capture.append(fallbackReviewLineAt(fallback, ordinal));
+            }
+        },
+    }
+    if (capture.failed) return error.OutOfMemory;
+
+    const omitted_rows = review.rowCount() - capture.rows.items.len;
+    if (omitted_rows > 0) {
+        const notice = try alloc.print("{d} more rows not saved ⋯", .{omitted_rows});
+        errdefer alloc.free(notice);
+        try capture.rows.append(alloc, .{ .kind = .notice, .text = notice });
+    }
+    return .{
+        .rows = try capture.rows.toOwnedSlice(alloc),
+        .omitted_rows = omitted_rows,
+    };
+}
+
+const ReviewCapture = struct {
+    alloc: Allocator,
+    max_text_bytes: usize,
+    rows: std.ArrayList(types.CommittedFilePresentationLine) = .empty,
+    text_bytes: usize = 0,
+    budget_reached: bool = false,
+    failed: bool = false,
+
+    fn deinit(self: *ReviewCapture) void {
+        for (self.rows.items) |row| self.alloc.free(@constCast(row.text));
+        self.rows.deinit(self.alloc);
+    }
+
+    fn append(self: *ReviewCapture, line: ReviewLine) void {
+        if (self.isFull()) return;
+        var elision_text: ElisionText = undefined;
+        const text = if (line.op == .elision)
+            reviewElisionText(&elision_text, line.elision_count)
+        else
+            line.text;
+        const owned_text = text_utils.dupeValidUtf8(self.alloc, text) catch {
+            self.failed = true;
+            return;
+        };
+        const charge = owned_text.len +| 1;
+        if (self.text_bytes +| charge > self.max_text_bytes) {
+            self.alloc.free(owned_text);
+            self.budget_reached = true;
+            return;
+        }
+        self.rows.append(self.alloc, .{
+            .kind = presentationLineKind(line.op),
+            .old_line = line.old_line,
+            .new_line = line.new_line,
+            .text = owned_text,
+        }) catch {
+            self.alloc.free(owned_text);
+            self.failed = true;
+            return;
+        };
+        self.text_bytes += charge;
+    }
+
+    fn isFull(self: ReviewCapture) bool {
+        return self.budget_reached or self.failed;
+    }
+};
+
+pub fn presentationLineKind(op: PreviewOp) types.CommittedFilePresentationLineKind {
+    return switch (op) {
+        .context => .context,
+        .addition => .addition,
+        .deletion => .deletion,
+        .elision => .elision,
+        .notice => .notice,
+    };
+}
+
+fn previewOpForPresentationLine(kind: types.CommittedFilePresentationLineKind) PreviewOp {
+    return switch (kind) {
+        .context => .context,
+        .addition => .addition,
+        .deletion => .deletion,
+        .elision => .elision,
+        .notice => .notice,
+    };
+}
+
+fn previewLinesForPresentation(
+    alloc: Allocator,
+    lines: []const types.CommittedFilePresentationLine,
+) ![]PreviewLine {
+    const preview_lines = try alloc.alloc(PreviewLine, lines.len);
+    for (lines, preview_lines) |line, *preview_line| {
+        preview_line.* = .{
+            .op = previewOpForPresentationLine(line.kind),
+            .old_line = line.old_line,
+            .new_line = line.new_line,
+            .text = line.text,
+        };
+    }
+    return preview_lines;
+}
+
+fn formatCapturedFullDiff(
+    alloc: Allocator,
+    rows: []const types.CommittedFilePresentationLine,
+    lifecycle_id: types.ToolLifecycleId,
+    styles: FormatStyles,
+) !FullDiff {
+    const lines = try previewLinesForPresentation(alloc, rows);
+    defer alloc.free(lines);
+    const content = try formatPreviewLines(alloc, lines, styles);
+    errdefer alloc.free(content);
+    const call_id = try alloc.dupe(u8, lifecycle_id.call_id);
+    return .{
+        .content = content,
+        .lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .call_id = call_id },
+    };
+}
+
 pub fn formatFileChangePreview(
     alloc: Allocator,
     preview: FileChangePreview,
+    styles: FormatStyles,
+) ![]u8 {
+    return formatPreviewLines(alloc, preview.lines, styles);
+}
+
+fn formatPreviewLines(
+    alloc: Allocator,
+    lines: []const PreviewLine,
     styles: FormatStyles,
 ) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
 
     var max_line_number: u32 = 1;
-    for (preview.lines) |line| {
+    for (lines) |line| {
         const line_number = line.new_line orelse line.old_line orelse continue;
         max_line_number = @max(max_line_number, line_number);
     }
     const gutter_width = decimalDigits(max_line_number);
 
-    for (preview.lines) |line| {
+    for (lines) |line| {
         try appendDiffRenderLine(alloc, &out, .{
             .op = line.op,
             .line_number = line.new_line orelse line.old_line,
@@ -1075,15 +1387,13 @@ fn appendDiffRenderLine(
 
     try out.appendSlice(alloc, line_style);
     try out.appendSlice(alloc, "  │ ");
-    // The number and sign carry the accent; the text falls back to the line
-    // color so only the marker is colored.
     if (accent) try out.appendSlice(alloc, marker_style);
     try appendDiffLineNumber(alloc, out, line.line_number, line.gutter_width);
     try out.append(alloc, ' ');
     try out.append(alloc, previewLineSign(line.op));
     if (accent) try out.appendSlice(alloc, line_style);
     try out.append(alloc, ' ');
-    try out.appendSlice(alloc, line.text);
+    try text_utils.appendTerminalSafeLine(alloc, out, line.text);
     try out.appendSlice(alloc, styles.reset);
     try out.append(alloc, '\n');
 }
@@ -1968,13 +2278,10 @@ test "formatUnified: marker accent colors only the number and sign" {
     const out = try formatUnified(alloc, diff, styles, null, .edited);
     defer alloc.free(out);
 
-    // The accent wraps the number and sign, then the line color is reasserted
-    // before the text, so the text stays neutral.
     try std.testing.expect(std.mem.find(u8, out, "[G]2 +") != null);
     try std.testing.expect(std.mem.find(u8, out, "[R]2 -") != null);
     try std.testing.expect(std.mem.find(u8, out, "+\x1b[38;5;252m new") != null);
     try std.testing.expect(std.mem.find(u8, out, "-\x1b[38;5;252m old") != null);
-    // The text is never inside the accent run.
     try std.testing.expect(std.mem.find(u8, out, "[G]2 + new") == null);
 }
 
@@ -2130,6 +2437,218 @@ test "persisted edit emits one canonical preview without a full snapshot" {
     try std.testing.expectEqual(@as(u32, 1), payload.additions);
     try std.testing.expectEqual(@as(u32, 0), payload.deletions);
     try std.testing.expect(payload.full == null);
+}
+
+fn expectCapturedReviewMatchesLive(previous: ?[]const u8, after: []const u8) !void {
+    const alloc = std.testing.allocator;
+    const lifecycle_id: types.ToolLifecycleId = .{ .turn_id = 3, .call_id = "edit_1" };
+    const live = (try formatFileChangeFullDiff(
+        alloc,
+        previous,
+        .{ .after_content = after, .lifecycle_id = lifecycle_id },
+        .{},
+    )).?;
+    defer live.deinit(alloc);
+
+    const captured = try captureReviewLines(alloc, previous, after, std.math.maxInt(usize));
+    defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
+    try std.testing.expectEqual(@as(usize, 0), captured.omitted_rows);
+    const restored = try formatCapturedFullDiff(alloc, captured.rows, lifecycle_id, .{});
+    defer restored.deinit(alloc);
+
+    try std.testing.expectEqualStrings(live.content, restored.content);
+    try std.testing.expectEqual(live.lifecycle_id.turn_id, restored.lifecycle_id.turn_id);
+    try std.testing.expectEqualStrings(live.lifecycle_id.call_id, restored.lifecycle_id.call_id);
+}
+
+fn numberedLines(alloc: Allocator, count: usize, changed: ?usize) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (0..count) |index| {
+        if (changed == index) {
+            try out.print(alloc, "changed line {d}\n", .{index});
+        } else {
+            try out.print(alloc, "line {d}\n", .{index});
+        }
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+test "captured review rows render the same full diff as the live review" {
+    const alloc = std.testing.allocator;
+    const small_before = try numberedLines(alloc, 40, null);
+    defer alloc.free(small_before);
+    const small_after = try numberedLines(alloc, 40, 20);
+    defer alloc.free(small_after);
+    try expectCapturedReviewMatchesLive(small_before, small_after);
+
+    const large_before = try numberedLines(alloc, 20_000, null);
+    defer alloc.free(large_before);
+    const large_after = try numberedLines(alloc, 20_000, 10_000);
+    defer alloc.free(large_after);
+    try expectCapturedReviewMatchesLive(large_before, large_after);
+
+    try expectCapturedReviewMatchesLive("a\nb", "a\nb\n");
+    try expectCapturedReviewMatchesLive(null, "new\nfile\n");
+    try expectCapturedReviewMatchesLive("same\n", "same\n");
+    try expectCapturedReviewMatchesLive(hostile_before, hostile_after);
+}
+
+const hostile_before = "keep\tx\r\n\x1b[2J\x1b[Hclear\r\n\u{9b}31mcsi\n\xff\xfe\x00\xc3(\nold\ntail\n";
+const hostile_after = "keep\tx\r\n\x1b[2J\x1b[Hclear\r\n\u{9b}31mcsi\n\xff\xfe\x00\xc3(\nnew \x1b]0;title\x07\ntail\n";
+
+const plain_styles: FormatStyles = .{ .added_fg = "", .removed_fg = "", .context_fg = "", .reset = "" };
+
+fn expectTerminalSafeLines(content: []const u8) !void {
+    var lines = std.mem.splitScalar(u8, content, '\n');
+    while (lines.next()) |line| {
+        var parts = std.mem.splitScalar(u8, line, '\t');
+        while (parts.next()) |part| try std.testing.expect(text_utils.isTerminalSafe(part));
+    }
+}
+
+test "diff rows show a file's control bytes as text, never as terminal sequences" {
+    const alloc = std.testing.allocator;
+    const live = (try formatFileChangeFullDiff(
+        alloc,
+        hostile_before,
+        .{ .after_content = hostile_after, .lifecycle_id = .{ .turn_id = 1, .call_id = "edit_1" } },
+        plain_styles,
+    )).?;
+    defer live.deinit(alloc);
+    try expectTerminalSafeLines(live.content);
+    try std.testing.expect(std.mem.find(u8, live.content, "keep\tx") != null);
+    try std.testing.expect(std.mem.find(u8, live.content, "\\x1b[2J\\x1b[Hclear") != null);
+    try std.testing.expect(std.mem.find(u8, live.content, "\\u{009b}31mcsi") != null);
+    try std.testing.expect(std.mem.find(u8, live.content, "\\xff\\xfe\\x00\\xc3(") != null);
+    try std.testing.expect(std.mem.find(u8, live.content, "new \\x1b]0;title\\x07") != null);
+
+    const preview_lines = [_]PreviewLine{
+        .{ .op = .context, .old_line = 2, .new_line = 2, .text = "\x1b[2J\x1b[Hclear" },
+        .{ .op = .addition, .new_line = 5, .text = "new \u{9b}31m" },
+    };
+    const preview = try formatFileChangePreview(alloc, .{
+        .path = "a.txt",
+        .lines = &preview_lines,
+        .additions = 1,
+        .deletions = 0,
+        .truncated = false,
+    }, plain_styles);
+    defer alloc.free(preview);
+    try expectTerminalSafeLines(preview);
+
+    const captured = try captureReviewLines(alloc, hostile_before, hostile_after, std.math.maxInt(usize));
+    defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
+    for (captured.rows) |row| try std.testing.expect(std.unicode.utf8ValidateSlice(row.text));
+}
+
+test "diff rows stay terminal-safe and saveable on fuzzed file text" {
+    try std.testing.fuzz({}, fuzzDiffRows, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "keep\nold\n" ++ "keep\nnew\n",
+            "\x1b[2J\x1b[Hold\n\u{9b}31m\xff\tx\r\n" ++ "\x1b[2J\x1b[Hnew\n\u{9b}31m\xff\tx\r\n",
+            "a\xed\xa0\x80\r\rb\x00\n" ++ "a\xc3(\x1b]52;c;eA==\x07\n",
+        }) ++ @import("fuzz_corpus").diff_rows.*),
+    });
+}
+
+test "every saved input of the diff_rows fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").diff_rows);
+}
+
+fn fuzzDiffRows(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const previous = buffer[0 .. len / 2];
+    const after = buffer[len / 2 .. len];
+    const alloc = std.testing.allocator;
+    const lifecycle_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "fuzz" };
+
+    const captured = captureReviewLines(alloc, previous, after, std.math.maxInt(usize)) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
+    for (captured.rows) |row| try std.testing.expect(std.unicode.utf8ValidateSlice(row.text));
+
+    const restored = try formatCapturedFullDiff(alloc, captured.rows, lifecycle_id, plain_styles);
+    defer restored.deinit(alloc);
+    try expectTerminalSafeLines(restored.content);
+
+    const live = (try formatFileChangeFullDiff(
+        alloc,
+        previous,
+        .{ .after_content = after, .lifecycle_id = lifecycle_id },
+        plain_styles,
+    )) orelse return;
+    defer live.deinit(alloc);
+    try std.testing.expectEqualStrings(live.content, restored.content);
+}
+
+test "captured review rows stop at the text budget with one notice row" {
+    const alloc = std.testing.allocator;
+    const before = "old-0\nold-1\nold-2\nold-3\nold-4\nold-5\nold-6\nold-7\n";
+    const after = "new-0\nnew-1\nnew-2\nnew-3\nnew-4\nnew-5\nnew-6\nnew-7\n";
+    var review = try FileReview.init(alloc, before, after);
+    defer review.deinit(alloc);
+    const total_rows = review.rowCount();
+
+    const captured = try captureReviewLines(alloc, before, after, 20);
+    defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
+
+    try std.testing.expectEqual(@as(usize, 4), captured.rows.len);
+    try std.testing.expectEqual(total_rows - 3, captured.omitted_rows);
+    for (captured.rows[0..3]) |row| try std.testing.expect(row.kind != .notice);
+    const notice = captured.rows[3];
+    try std.testing.expectEqual(types.CommittedFilePresentationLineKind.notice, notice.kind);
+    const expected = try alloc.print("{d} more rows not saved ⋯", .{total_rows - 3});
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, notice.text);
+}
+
+test "persisted presentation with captured review rows restores the full diff" {
+    const alloc = std.testing.allocator;
+    const before = try numberedLines(alloc, 40, null);
+    defer alloc.free(before);
+    const after = try numberedLines(alloc, 40, 20);
+    defer alloc.free(after);
+    const captured = try captureReviewLines(alloc, before, after, std.math.maxInt(usize));
+    defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
+    const lifecycle_id: types.ToolLifecycleId = .{ .turn_id = 9, .call_id = "edit_9" };
+    const preview_lines = [_]types.CommittedFilePresentationLine{
+        .{ .kind = .deletion, .old_line = 21, .text = "line 20" },
+        .{ .kind = .addition, .new_line = 21, .text = "changed line 20" },
+    };
+    const presentation: types.CommittedFilePresentation = .{
+        .path = "numbers.txt",
+        .kind = .edited,
+        .lines = &preview_lines,
+        .additions = 1,
+        .deletions = 1,
+        .truncated = false,
+        .lifecycle_id = lifecycle_id,
+        .review_lines = captured.rows,
+    };
+    try std.testing.expect(types.committedFilePresentationContentSourceValid(presentation));
+
+    const payload = try formatPersistedFileChangePayload(alloc, presentation, .{});
+    defer freeDiffEntryPayload(alloc, payload);
+    const live = (try formatFileChangeFullDiff(
+        alloc,
+        before,
+        .{ .after_content = after, .lifecycle_id = lifecycle_id },
+        .{},
+    )).?;
+    defer live.deinit(alloc);
+
+    try std.testing.expect(payload.deferred == null);
+    try std.testing.expectEqualStrings(live.content, payload.full.?.content);
+    try std.testing.expectEqualStrings("edit_9", payload.full.?.lifecycle_id.call_id);
+
+    var with_snapshot = presentation;
+    with_snapshot.after_content = after;
+    try std.testing.expect(!types.committedFilePresentationContentSourceValid(with_snapshot));
 }
 
 test "wrapWithMarkers surrounds content with start/end OSC markers" {

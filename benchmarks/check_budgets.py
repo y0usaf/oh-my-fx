@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Enforce raw per-command wall-clock latency budgets against hyperfine results."""
 
 import json
 import glob
@@ -12,7 +11,6 @@ LINUX_BUDGETS = {
     "fx help": 0.002,
     "fx status --json": 0.002,
     "fx background --json": 0.002,
-    "fx doctor --json": 0.002,
     "fx sessions --json": 0.002,
 }
 DEFAULT_LINUX_BUDGET = 0.002

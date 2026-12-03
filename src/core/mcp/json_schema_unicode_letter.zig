@@ -1,11 +1,3 @@
-//! Unicode 13.0 Letter property ranges.
-//!
-//! Generated from General Categories Lu, Ll, Lt, Lm, and Lo in:
-//! https://www.unicode.org/Public/13.0.0/ucd/extracted/DerivedGeneralCategory.txt
-//! Source SHA-256: 4502f0969e4e6558c4b4c6ca4c23dad70b863d61dd3d5eed1a62a6c3c99fd570
-//!
-//! Unicode data is used under https://www.unicode.org/license.txt.
-
 const std = @import("std");
 
 const SourceRange = struct { first: u21, last: u21 };

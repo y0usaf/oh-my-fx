@@ -1,20 +1,17 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const helpers = @import("upgrade_helpers.zig");
 const update_target = @import("update_target.zig");
 
 const Allocator = std.mem.Allocator;
 
-const check_interval_ms: u64 = 30 * 60 * 1000;
+const default_check_interval_ms: u64 = 30 * 60 * 1000;
 const initial_delay_ms: u64 = 10_000;
 const sleep_increment_ms: u64 = 50;
-/// Upper bound stop() waits for the upgrade thread once cancellation has
-/// been requested; a stuck network read must not delay process exit.
 const stop_join_budget_ms: i64 = 250;
 const download_dir_prefix = "fx-auto-upgrade-";
-/// A download directory this old belongs to no live upgrade: its process ended
-/// before the upgrade thread could remove it.
 const stale_download_dir_ns: i128 = std.time.ns_per_hour;
 
 pub const State = enum(u8) {
@@ -42,6 +39,48 @@ pub const RelaunchRequest = struct {
     }
 };
 
+fn checkIntervalMs() u64 {
+    return parseCheckIntervalMs(io_mod.getenv("FX_TEST_UPGRADE_CHECK_INTERVAL_MS"));
+}
+
+fn parseCheckIntervalMs(text: ?[]const u8) u64 {
+    const value = text orelse return default_check_interval_ms;
+    const ms = std.fmt.parseInt(u32, value, 10) catch return default_check_interval_ms;
+    return if (ms > 0) ms else default_check_interval_ms;
+}
+
+const StagedBuild = struct {
+    installed: bool = false,
+    channel: update_target.Channel = .stable,
+    version_buf: [update_target.max_version_bytes]u8 = undefined,
+    version_len: usize = 0,
+    revision_buf: [update_target.max_revision_bytes]u8 = undefined,
+    revision_len: usize = 0,
+    build: u32 = 0,
+
+    fn record(self: *StagedBuild, target: update_target.Target) void {
+        const version = target.version();
+        const revision = target.revision() orelse "";
+        @memcpy(self.version_buf[0..version.len], version);
+        @memcpy(self.revision_buf[0..revision.len], revision);
+        self.version_len = version.len;
+        self.revision_len = revision.len;
+        self.build = target.build();
+        self.channel = target.channel();
+        self.installed = true;
+    }
+
+    fn baseline(self: *const StagedBuild, current: update_target.CurrentBuild) update_target.CurrentBuild {
+        if (!self.installed) return current;
+        return .{
+            .channel = self.channel,
+            .version = self.version_buf[0..self.version_len],
+            .revision = self.revision_buf[0..self.revision_len],
+            .build = self.build,
+        };
+    }
+};
+
 pub fn shouldEnableForCurrentExecutable() bool {
     var exe_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const n = std.process.executablePath(io_mod.getIo(), &exe_buf) catch return true;
@@ -52,6 +91,15 @@ pub fn isDevelopmentBuildPath(path: []const u8) bool {
     return std.mem.find(u8, path, "/zig-out/bin/") != null or
         std.mem.find(u8, path, "\\zig-out\\bin\\") != null;
 }
+
+pub const RestartWait = enum {
+    none,
+    when_idle,
+    waiting,
+    releasing,
+};
+
+const restart_wait_label = "restart pending · ctrl+g cancel";
 
 pub const AutoUpgrade = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.idle)),
@@ -69,11 +117,15 @@ pub const AutoUpgrade = struct {
     selected_channel: update_target.Channel = .stable,
 
     transfer_interrupt: helpers.TransferInterrupt = .{},
-    /// Held across the final stop check and the install, so process exit can
-    /// wait out an install already under way and no install starts after it.
     install_mutex: std.Io.Mutex = .init,
 
     relaunch_request: ?RelaunchRequest = null,
+    restart: RestartWait = .none,
+    held_prompt_noted: bool = false,
+    releasing_noted: bool = false,
+    last_user_input_ms: ?i64 = null,
+    ready_since_ms: ?i64 = null,
+    auto_restart_failed: bool = false,
 
     pub fn configure_channel(self: *AutoUpgrade, selected: update_target.Channel) void {
         self.selected_channel = selected;
@@ -94,14 +146,9 @@ pub const AutoUpgrade = struct {
 
     fn requestStop(self: *AutoUpgrade) void {
         self.should_stop.store(true, .release);
-        // Wake a thread blocked in a transfer read so it can observe the
-        // cancel flag instead of stalling on the socket.
-        self.transfer_interrupt.interrupt();
+        _ = self.transfer_interrupt.interrupt();
     }
 
-    /// Stops the upgrade thread without joining it. Only an install already
-    /// under way is waited out, since it is a local copy; once this returns no
-    /// install can start, so process exit cannot interrupt one midway.
     pub fn stopForProcessExit(self: *AutoUpgrade) void {
         self.requestStop();
         self.install_mutex.lockUncancelable(io_mod.getIo());
@@ -118,9 +165,6 @@ pub const AutoUpgrade = struct {
         if (self.stopped.load(.acquire)) {
             t.join();
         } else {
-            // The thread is stuck in a network read; process exit reaps it.
-            // downloadAndInstall rechecks should_stop before touching the
-            // executable, so a late wake-up cannot install.
             debug_trace.logf("upgrade", "stop detaching upgrade thread mid-transfer", .{});
         }
         self.thread = null;
@@ -161,19 +205,31 @@ pub const AutoUpgrade = struct {
     pub fn takeRelaunchRequest(self: *AutoUpgrade) ?RelaunchRequest {
         const request = self.relaunch_request;
         self.relaunch_request = null;
+        if (self.restart != .none) {
+            if (request != null) debug_trace.logf("upgrade", "event=relaunch_dropped reason=exit_while_restart_waits", .{});
+            return null;
+        }
         return request;
     }
 
+    pub fn cancelRestart(self: *AutoUpgrade) void {
+        if (self.relaunch_request != null) debug_trace.logf("upgrade", "event=relaunch_dropped reason=restart_cancelled", .{});
+        self.relaunch_request = null;
+        self.restart = .none;
+    }
+
     pub fn statusLabel(self: *AutoUpgrade, buf: []u8) []const u8 {
+        if (self.restart == .waiting) return restart_wait_label;
+        if (self.restart == .when_idle) return "update ready · restarts when idle · ctrl+g cancels";
         const state = self.getState();
         switch (state) {
             .downloading => {
                 var ver_buf: [32]u8 = undefined;
                 const ver = self.getLatestVersion(&ver_buf);
-                return std.mem.print(buf, "upgrading to {s}...", .{ver}) catch "";
+                return std.mem.print(buf, "updating to {s}...", .{ver}) catch "";
             },
             .ready => return "update ready: ctrl+g to reload",
-            .failed => return "upgrade failed",
+            .failed => return "update failed",
             else => return "",
         }
     }
@@ -227,18 +283,15 @@ pub const AutoUpgrade = struct {
         current: update_target.CurrentBuild,
     ) void {
         defer self.stopped.store(true, .release);
+        const interval_ms = checkIntervalMs();
+        var staged: StagedBuild = .{};
         self.sleepInterruptible(initial_delay_ms);
 
         while (!self.should_stop.load(.acquire)) {
-            if (self.getState() == .ready) return;
-            self.setState(.checking);
-            self.runOnce(alloc, current);
-
-            const post_state = self.getState();
-            if (post_state == .ready) return;
-
-            if (post_state != .failed) self.setState(.waiting);
-            self.sleepInterruptible(check_interval_ms);
+            if (!staged.installed) self.setState(.checking);
+            self.runOnce(alloc, current, &staged);
+            if (!staged.installed and self.getState() != .failed) self.setState(.waiting);
+            self.sleepInterruptible(interval_ms);
         }
     }
 
@@ -246,24 +299,38 @@ pub const AutoUpgrade = struct {
         self: *AutoUpgrade,
         alloc: Allocator,
         current: update_target.CurrentBuild,
+        staged: *StagedBuild,
     ) void {
         const cdn_base = helpers.resolveCdnBase();
         if (helpers.cancelRequested(&self.should_stop)) return;
         var target = helpers.fetchTarget(alloc, self.selected_channel, cdn_base, self.transferControl()) catch return;
         defer target.deinit(alloc);
 
-        if (!target.shouldInstall(current)) return;
+        if (!target.shouldInstall(staged.baseline(current))) return;
 
         var label_buf: [64]u8 = undefined;
         const label = target.writeDisplayLabel(&label_buf) catch return;
-        self.setLatestVersion(label);
-        self.setState(.downloading);
+        if (!staged.installed) {
+            self.setLatestVersion(label);
+            self.setState(.downloading);
+        }
 
-        self.downloadAndInstall(alloc, target, cdn_base) catch {
+        self.downloadAndInstall(alloc, target, cdn_base) catch |err| {
+            if (staged.installed) {
+                debug_trace.logf("upgrade", "event=later_download_dropped target={s} err={s} kept=waiting_update", .{ label, @errorName(err) });
+                return;
+            }
+            if (!failureToShow(err)) return;
             self.setState(.failed);
             return;
         };
+        staged.record(target);
+        self.setLatestVersion(label);
         self.setState(.ready);
+    }
+
+    fn failureToShow(err: anyerror) bool {
+        return err != error.Cancelled;
     }
 
     const InstallError = error{
@@ -282,7 +349,7 @@ pub const AutoUpgrade = struct {
         target: update_target.Target,
         cdn_base: []const u8,
     ) InstallError!void {
-        var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+        var client = net_proxy.newClient(alloc);
         defer client.deinit();
 
         const tmp_base: []const u8 = io_mod.getenv("TMPDIR") orelse "/tmp";
@@ -329,9 +396,6 @@ pub const AutoUpgrade = struct {
         try self.installUnlessStopped(alloc, extracted_bin, self_exe);
     }
 
-    /// Holds install_mutex across the stop check and the copy, so
-    /// stopForProcessExit waits out an install already under way and no
-    /// install starts after it.
     fn installUnlessStopped(
         self: *AutoUpgrade,
         alloc: Allocator,
@@ -354,9 +418,6 @@ pub const AutoUpgrade = struct {
     }
 };
 
-/// Removes download directories in `tmp_base` left by upgrades whose process
-/// ended mid-download, such as an interactive exit that did not join the
-/// upgrade thread.
 fn sweepStaleDownloadDirs(tmp_base: []const u8, now_ns: i128) void {
     if (!std.Io.Dir.path.isAbsolute(tmp_base)) return;
     const zio = io_mod.getIo();
@@ -390,7 +451,6 @@ test "download sweep removes only stale upgrade directories" {
     sweepStaleDownloadDirs(base, created_ns + stale_download_dir_ns - 1);
     _ = try tmp.dir.statFile(zio, download_dir_prefix ++ "abandoned", .{});
 
-    // Far past every entry's age limit, only prefixed directories go.
     sweepStaleDownloadDirs(base, created_ns + 10 * stale_download_dir_ns);
     try std.testing.expectError(
         error.FileNotFound,
@@ -422,12 +482,85 @@ test "process-exit stop waits out an install already under way" {
 test "no install starts after a process-exit stop" {
     var au = AutoUpgrade{};
     au.stopForProcessExit();
-    // Without the stop check, the copy of these missing paths would fail
-    // with InstallFailed instead.
     try std.testing.expectError(
         error.Cancelled,
         au.installUnlessStopped(std.testing.allocator, "/nonexistent/fx-extracted", "/nonexistent/fx"),
     );
+}
+
+test "the check interval is thirty minutes unless a positive number of milliseconds is given" {
+    try std.testing.expectEqual(default_check_interval_ms, parseCheckIntervalMs(null));
+    try std.testing.expectEqual(@as(u64, 200), parseCheckIntervalMs("200"));
+    try std.testing.expectEqual(default_check_interval_ms, parseCheckIntervalMs("0"));
+    try std.testing.expectEqual(default_check_interval_ms, parseCheckIntervalMs("-5"));
+    try std.testing.expectEqual(default_check_interval_ms, parseCheckIntervalMs("soon"));
+    try std.testing.expectEqual(default_check_interval_ms, parseCheckIntervalMs("99999999999"));
+}
+
+test "a staged dev build is the baseline, so only a different revision replaces it" {
+    const alloc = std.testing.allocator;
+    const current: update_target.CurrentBuild = .{
+        .channel = .stable,
+        .version = "0.0.18",
+        .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    };
+    var first = try update_target.Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"1111111111111111111111111111111111111111\"}");
+    defer first.deinit(alloc);
+    var newest = try update_target.Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"2222222222222222222222222222222222222222\"}");
+    defer newest.deinit(alloc);
+
+    var staged: StagedBuild = .{};
+    try std.testing.expectEqualStrings(current.revision, staged.baseline(current).revision);
+    try std.testing.expect(first.shouldInstall(staged.baseline(current)));
+
+    staged.record(first);
+    try std.testing.expect(!first.shouldInstall(staged.baseline(current)));
+    try std.testing.expect(newest.shouldInstall(staged.baseline(current)));
+
+    staged.record(newest);
+    try std.testing.expect(!newest.shouldInstall(staged.baseline(current)));
+    try std.testing.expectEqual(update_target.Channel.dev, staged.baseline(current).channel);
+}
+
+test "a staged dev build keeps its build number, so a stale manifest cannot replace it" {
+    const alloc = std.testing.allocator;
+    const current: update_target.CurrentBuild = .{
+        .channel = .dev,
+        .version = "0.0.18",
+        .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        .build = 100,
+    };
+    var newer = try update_target.Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"2222222222222222222222222222222222222222\",\"build\":105}");
+    defer newer.deinit(alloc);
+    var stale = try update_target.Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"1111111111111111111111111111111111111111\",\"build\":103}");
+    defer stale.deinit(alloc);
+
+    var staged: StagedBuild = .{};
+    try std.testing.expect(newer.shouldInstall(staged.baseline(current)));
+    staged.record(newer);
+    try std.testing.expectEqual(@as(u32, 105), staged.baseline(current).build);
+    try std.testing.expect(stale.shouldInstall(current));
+    try std.testing.expect(!stale.shouldInstall(staged.baseline(current)));
+}
+
+test "a staged stable build is the baseline, so only a higher version replaces it" {
+    const alloc = std.testing.allocator;
+    const current: update_target.CurrentBuild = .{ .channel = .stable, .version = "0.0.18", .revision = "" };
+    var staged_target = try update_target.Target.initStable(alloc, "v0.0.19");
+    defer staged_target.deinit(alloc);
+    var same = try update_target.Target.initStable(alloc, "0.0.19");
+    defer same.deinit(alloc);
+    var older = try update_target.Target.initStable(alloc, "0.0.18");
+    defer older.deinit(alloc);
+    var higher = try update_target.Target.initStable(alloc, "0.0.20");
+    defer higher.deinit(alloc);
+
+    var staged: StagedBuild = .{};
+    staged.record(staged_target);
+    try std.testing.expectEqualStrings("0.0.19", staged.baseline(current).version);
+    try std.testing.expect(!same.shouldInstall(staged.baseline(current)));
+    try std.testing.expect(!older.shouldInstall(staged.baseline(current)));
+    try std.testing.expect(higher.shouldInstall(staged.baseline(current)));
 }
 
 test "statusLabel idle returns empty" {
@@ -458,8 +591,6 @@ test "stop detaches instead of blocking on a stuck upgrade thread" {
     var blocker = std.atomic.Value(bool).init(false);
     const t = try std.Thread.spawn(.{}, struct {
         fn run(block: *std.atomic.Value(bool)) void {
-            // Never reports stopped; simulates a thread wedged in a network
-            // read. The blocker keeps it alive until the test process moves on.
             while (!block.load(.acquire)) io_mod.sleep(std.time.ns_per_ms);
         }
     }.run, .{&blocker});
@@ -495,7 +626,7 @@ test "statusLabel downloading shows ellipsis" {
     au.setState(.downloading);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("upgrading to 0.3.0...", label);
+    try std.testing.expectEqualStrings("updating to 0.3.0...", label);
 }
 
 test "statusLabel ready explains ctrl+g reload" {
@@ -535,12 +666,48 @@ test "relaunch request owns its path and previous revision and is consumed once"
     try std.testing.expect(au.takeRelaunchRequest() == null);
 }
 
+test "an exit while the restart waits for turns drops the relaunch" {
+    var au = AutoUpgrade{};
+    try au.requestRelaunch("/tmp/fx");
+    au.restart = .waiting;
+    try std.testing.expect(au.takeRelaunchRequest() == null);
+    au.restart = .none;
+    try std.testing.expect(au.takeRelaunchRequest() == null);
+}
+
+test "a cancelled restart drops the relaunch it prepared" {
+    var au = AutoUpgrade{};
+    try au.requestRelaunch("/tmp/fx-upgraded");
+    au.restart = .waiting;
+    au.cancelRestart();
+    try std.testing.expectEqual(RestartWait.none, au.restart);
+    try std.testing.expect(au.takeRelaunchRequest() == null);
+}
+
+test "a waiting restart says how to cancel it" {
+    var au = AutoUpgrade{};
+    var buf: [64]u8 = undefined;
+    au.restart = .waiting;
+    try std.testing.expectEqualStrings("restart pending · ctrl+g cancel", au.statusLabel(&buf));
+    au.restart = .none;
+    try std.testing.expect(!std.mem.eql(u8, "restart pending · ctrl+g cancel", au.statusLabel(&buf)));
+}
+
 test "statusLabel waiting returns empty" {
     var au = AutoUpgrade{};
     au.setState(.waiting);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
     try std.testing.expectEqual(@as(usize, 0), label.len);
+}
+
+test "a restart a prompt put off until idle says so, and an exit before it drops its relaunch" {
+    var au = AutoUpgrade{};
+    var buf: [64]u8 = undefined;
+    try au.requestRelaunch("/tmp/fx-upgraded");
+    au.restart = .when_idle;
+    try std.testing.expectEqualStrings("update ready · restarts when idle · ctrl+g cancels", au.statusLabel(&buf));
+    try std.testing.expect(au.takeRelaunchRequest() == null);
 }
 
 test "statusLabel checking returns empty" {
@@ -551,12 +718,29 @@ test "statusLabel checking returns empty" {
     try std.testing.expectEqual(@as(usize, 0), label.len);
 }
 
-test "statusLabel failed shows upgrade failed" {
+test "a canceled install shows no failure, and another one does" {
+    try std.testing.expect(!AutoUpgrade.failureToShow(error.Cancelled));
+    try std.testing.expect(AutoUpgrade.failureToShow(error.DownloadFailed));
+    try std.testing.expect(AutoUpgrade.failureToShow(error.ChecksumFailed));
+}
+
+test "statusLabel failed shows update failed" {
     var au = AutoUpgrade{};
     au.setState(.failed);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("upgrade failed", label);
+    try std.testing.expectEqualStrings("update failed", label);
+}
+
+test "footer statuses for downloading, ready and failed all say update" {
+    var au = AutoUpgrade{};
+    au.setLatestVersion("v0.3.0");
+    var buf: [64]u8 = undefined;
+    for ([_]State{ .downloading, .ready, .failed }) |state| {
+        au.setState(state);
+        const label = au.statusLabel(&buf);
+        try std.testing.expect(std.mem.find(u8, label, "updat") != null);
+    }
 }
 
 test "getState returns the current atomic state" {

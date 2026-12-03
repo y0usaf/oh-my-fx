@@ -10,6 +10,7 @@ const transcript_runtime = @import("../transcript/runtime.zig");
 const approval_readiness = @import("approval_readiness.zig");
 const interaction_state = @import("interaction_state.zig");
 const picker_presentation = @import("picker_presentation.zig");
+const program_status = @import("../terminal/program_status.zig");
 const row_text = @import("row_text.zig");
 
 const Allocator = std.mem.Allocator;
@@ -23,12 +24,8 @@ const file_approval_screen_hint = "1–3 choose now    ↑↓ options    tab ame
 const file_approval_navigation_screen_hint = "1–3 choose now    ↑↓ or tab options    wheel scroll    enter confirm    esc cancel";
 const file_approval_hint_compact = "1–3 choose now    enter confirm    esc cancel";
 const file_approval_hint_minimal = "enter confirm    esc cancel";
-// Ordered widest-first; every variant keeps the Enter/Esc controls so narrow
-// terminals never lose the submit and cancel instructions.
 const file_approval_hint_variants = [_][]const u8{ file_approval_hint, file_approval_hint_compact, file_approval_hint_minimal };
 const file_approval_navigation_hint_variants = [_][]const u8{ file_approval_navigation_hint, file_approval_hint_compact, file_approval_hint_minimal };
-// The scrollable ladder keeps the wheel-scroll notice as long as it fits; it
-// is the only cue that the review document scrolls.
 const file_approval_screen_hint_variants = [_][]const u8{
     file_approval_screen_hint,
     "1–3 choose now    ↑↓ options    wheel scroll    enter confirm    esc cancel",
@@ -48,6 +45,7 @@ pub const FileApprovalScreenRowKind = union(enum) {
     divider,
     header,
     question,
+    reason,
     choice: u8,
     hint,
 };
@@ -57,8 +55,6 @@ pub const ComposedFileApprovalScreenRow = struct {
     complete: bool,
 };
 
-/// Reuses the footer's file-approval chrome in the alternate review screen.
-/// The caller owns `text`.
 pub fn composeFileApprovalScreenRow(
     alloc: Allocator,
     request: permission_request.FileApprovalRequest,
@@ -94,6 +90,14 @@ pub fn composeFileApprovalScreenRow(
                 alloc,
                 request,
                 projectFileApprovalHeader(request, width),
+                width,
+            ),
+            .complete = true,
+        },
+        .reason => .{
+            .text = try composeFileApprovalReasonRow(
+                alloc,
+                if (amendment) |projection| projection.request.explanation else null,
                 width,
             ),
             .complete = true,
@@ -201,9 +205,6 @@ fn approvalActionRowStart(row_count: u16) u16 {
     return if (row_count >= interaction_state.approval_panel_rows_spacious) 4 else 3;
 }
 
-/// Shared measure/paint projection of an approval's wrapped command target.
-/// The panel row count and the painted rows must agree exactly, so both
-/// entry points derive from this single encoding and segmentation.
 const InlineCommandProjection = struct {
     encoded: ProjectedCommandText,
     rows: u16,
@@ -213,9 +214,6 @@ const InlineCommandProjection = struct {
     }
 };
 
-/// Terminal-safe command text for approval surfaces. LF is retained as a
-/// structural row boundary; every other control and invalid byte follows the
-/// shared terminal-safe encoding policy.
 pub const ProjectedCommandText = struct {
     bytes: []u8,
 
@@ -261,10 +259,6 @@ fn projectInlineCommand(
     };
 }
 
-/// Walks the wrapped segments of an encoded command at the panel's content
-/// width. Measurement and painting share this segmentation so the row count
-/// cannot drift from the painted rows. Both inline and alternate review
-/// prefer word boundaries and retain terminal-safe hard-cut fallback.
 pub const CommandSegmentIterator = struct {
     remaining: []const u8,
     content_width: usize,
@@ -1192,34 +1186,30 @@ fn appendFileApprovalChoiceLabel(
             return;
         }
     }
+    var label: std.Io.Writer.Allocating = .fromArrayList(alloc, out);
+    defer out.* = label.toArrayList();
+    writeFileApprovalChoiceLabel(&label.writer, request, choice_index) catch return error.OutOfMemory;
+}
+
+fn writeFileApprovalChoiceLabel(
+    w: *std.Io.Writer,
+    request: permission_request.FileApprovalRequest,
+    choice_index: u8,
+) std.Io.Writer.Error!void {
     const verb = fileApprovalVerb(request);
     switch (choice_index) {
-        0 => {
-            try out.appendSlice(alloc, verb);
-            try out.appendSlice(alloc, " once");
-        },
+        0 => try w.print("{s} once", .{verb}),
         1 => {
-            try out.appendSlice(alloc, verb);
-            try out.appendSlice(alloc, " + allow ");
+            try w.print("{s} + allow ", .{verb});
             switch (request.scope) {
-                .workspace_files => try out.appendSlice(
-                    alloc,
-                    "workspace file access for this session",
-                ),
-                .external_tree => |root_tail| {
-                    try out.appendSlice(alloc, "file changes under ");
-                    try out.appendSlice(alloc, root_tail);
-                    try out.appendSlice(alloc, " for this session");
-                },
+                .workspace_files => try w.writeAll("workspace file access for this session"),
+                .external_tree => |root_tail| try w.print("file changes under {s} for this session", .{root_tail}),
             }
         },
-        2 => try out.appendSlice(
-            alloc,
-            if (request.intent == .equality_disclosure)
-                "Don't reveal"
-            else
-                "Don't apply",
-        ),
+        2 => try w.writeAll(if (request.intent == .equality_disclosure)
+            "Don't reveal"
+        else
+            "Don't apply"),
         else => {},
     }
 }
@@ -1337,6 +1327,29 @@ fn file_approval_hint_variants_for(
         &file_approval_hint_variants
     else
         &file_approval_navigation_hint_variants;
+}
+
+fn composeFileApprovalReasonRow(
+    alloc: Allocator,
+    explanation: ?[]const u8,
+    width: u16,
+) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    const text = explanation orelse return row;
+    const encoded = try alloc.print("{f}", .{text_utils.terminalSafe(text)});
+    defer alloc.free(encoded);
+    var remaining: usize = width;
+    try appendSpacesWithinWidth(
+        alloc,
+        &row,
+        file_approval_left_inset,
+        &remaining,
+    );
+    try row.appendSlice(alloc, ui_render.dim_style);
+    _ = try appendTerminalSafeClipped(alloc, &row, encoded, remaining);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
 }
 
 fn composeFileApprovalHintRowWithText(
@@ -1686,26 +1699,57 @@ fn writeApprovalPlaceholder(writer: *std.Io.Writer, placeholder: []const u8) !vo
 }
 
 fn approvalChoiceLabel(approval: ApprovalProjection, choice: u8) []const u8 {
-    if (approval.request.confirmation_only) return switch (choice) {
+    if (!approval.request.confirmation_only and approval.amendmentChoice() == choice) return approvalAmendmentLabel(choice);
+    return requestChoiceLabel(approval.request, choice);
+}
+
+fn requestChoiceLabel(request: permission_request.PermissionRequest, choice: u8) []const u8 {
+    if (request.confirmation_only) return switch (choice) {
         0 => "1. Confirm",
         1 => "2. Cancel",
         else => "",
     };
-    if (approval.amendmentChoice() == choice) return approvalAmendmentLabel(choice);
-    if (approval.request.tool_arguments_preview != null) {
+    if (request.tool_arguments_preview != null) {
         return switch (choice) {
             0 => "1. Allow once",
-            1 => approvalAlwaysChoice(approval, approval.request.label),
+            1 => approvalAlwaysChoice(request),
             2 => "3. Deny",
             else => "",
         };
     }
     return switch (choice) {
         0 => interaction_state.approval_once_label,
-        1 => approvalAlwaysChoice(approval, approval.request.label),
+        1 => approvalAlwaysChoice(request),
         2 => interaction_state.approval_deny_label,
         else => "",
     };
+}
+
+pub fn programStatusMessage(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) []const u8 {
+    addProgramStatusChoices(request, message);
+    return message.finish(null, request.label);
+}
+
+fn addProgramStatusChoices(request: permission_request.PermissionRequest, message: *program_status.MessageBuilder) void {
+    const choice_count: u8 = if (request.confirmation_only) 2 else 3;
+    for (0..choice_count) |index| {
+        const choice: u8 = @intCast(index);
+        if (request.file) |file| {
+            var buffer: [2 * program_status.max_choice_label_bytes]u8 = undefined;
+            var label: std.Io.Writer = .fixed(&buffer);
+            writeFileApprovalChoiceLabel(&label, file, choice) catch {
+                const written = label.buffered();
+                const end = text_utils.utf8BackwardBoundary(written, written.len -| program_status.cut_marker.len);
+                @memcpy(buffer[end..][0..program_status.cut_marker.len], program_status.cut_marker);
+                message.addChoice(buffer[0 .. end + program_status.cut_marker.len], false);
+                continue;
+            };
+            message.addChoice(label.buffered(), false);
+            continue;
+        }
+        const numbered = requestChoiceLabel(request, choice);
+        message.addChoice(if (std.mem.find(u8, numbered, ". ")) |end| numbered[end + 2 ..] else numbered, false);
+    }
 }
 
 fn approvalAmendmentLabel(choice: u8) []const u8 {
@@ -1893,7 +1937,12 @@ fn approvalReasonLine(
     const dim = ui_render.dim_style;
     const r = ui_render.reset_style;
     if (explanation) |text| {
-        return std.mem.print(buf, "  {s}{s}{s}", .{ dim, text, r }) catch "  Auto agent couldn’t approve because this request needs your review.";
+        const lead = std.mem.print(buf, "  {s}", .{dim}) catch return "";
+        if (buf.len - lead.len < r.len) return "";
+        const shown = text_utils.writeTerminalSafePrefix(buf[lead.len .. buf.len - r.len], text);
+        const end = lead.len + shown.len;
+        @memcpy(buf[end..][0..r.len], r);
+        return buf[0 .. end + r.len];
     }
     if (approvalAnnotation(target)) |annotation| {
         return std.mem.print(buf, "  {s}Reason:{s} {s}", .{ dim, r, annotation }) catch "  Reason: permission required";
@@ -1962,11 +2011,11 @@ pub fn commandTargetForApproval(label: []const u8, command: ?[]const u8) ?[]cons
     return command orelse commandTarget(label);
 }
 
-fn approvalAlwaysChoice(approval: ApprovalProjection, label: []const u8) []const u8 {
-    if (approval.request.tool_arguments_preview != null) {
+fn approvalAlwaysChoice(request: permission_request.PermissionRequest) []const u8 {
+    if (request.tool_arguments_preview != null) {
         return "2. Allow this MCP tool for this session";
     }
-    if (commandLabelPrefix(label) != null) return "2. Yes, and don't ask again for this exact command";
+    if (commandLabelPrefix(request.label) != null) return "2. Yes, and don't ask again for this exact command";
     return "2. Yes, and don't ask again for this request";
 }
 
@@ -2023,6 +2072,61 @@ fn firstUrlHost(text: []const u8) ?[]const u8 {
         }
     }
     return null;
+}
+
+fn expectProgramStatusChoices(request: permission_request.PermissionRequest, expected: []const u8) !void {
+    var message: program_status.MessageBuilder = .{};
+    try std.testing.expectEqualStrings(expected, programStatusMessage(request, &message));
+}
+
+test "program status permission choices match the prompt's numbered choices" {
+    try expectProgramStatusChoices(
+        .{ .label = "shell.run git push" },
+        "shell.run git push [1] Yes [2] Yes, and don't ask again for this exact command [3] No",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "write_file notes.md" },
+        "write_file notes.md [1] Yes [2] Yes, and don't ask again for this request [3] No",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "mcp docs.search", .tool_arguments_preview = "{\"q\":\"x\"}" },
+        "mcp docs.search [1] Allow once [2] Allow this MCP tool for this session [3] Deny",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "Remember allow for this saved session", .confirmation_only = true },
+        "Remember allow for this saved session [1] Confirm [2] Cancel",
+    );
+
+    const preview = diff_mod.FileChangePreview{ .path = "note.txt", .lines = &.{}, .additions = 0, .deletions = 0, .truncated = false };
+    try expectProgramStatusChoices(
+        .{ .label = "edit_file note.txt", .file = .{ .kind = .edit, .intent = .mutation, .preview = preview, .scope = .workspace_files } },
+        "edit_file note.txt [1] Apply once [2] Apply + allow workspace file access for this session [3] Don't apply",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "write_file …/external/a.txt", .file = .{ .kind = .write, .intent = .equality_disclosure, .preview = preview, .scope = .{ .external_tree = "…/external" } } },
+        "write_file …/external/a.txt [1] Reveal once [2] Reveal + allow file changes under …/external for this session [3] Don't reveal",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "write_file /sp/a.txt", .file = .{ .kind = .write, .intent = .mutation, .preview = preview, .scope = .{ .external_tree = text_utils.repeat(" ", 290) ++ "dir" } } },
+        "write_file /sp/a.txt [1] Apply once [2] Apply + allow file changes under ... [3] Don't apply",
+    );
+    try expectProgramStatusChoices(
+        .{ .label = "write_file /sp/a.txt", .file = .{ .kind = .write, .intent = .mutation, .preview = preview, .scope = .{ .external_tree = "/sp/" ++ text_utils.repeat("é", 200) } } },
+        "write_file /sp/a.txt [1] Apply once [2] Apply + allow file changes under /sp/" ++ text_utils.repeat("é", 60) ++ "... [3] Don't apply",
+    );
+
+    const projection: ApprovalProjection = .{
+        .request = .{ .label = "shell.run git push" },
+        .choice_index = 0,
+        .amendment_choice = null,
+        .allow_draft = "",
+        .allow_draft_cursor = 0,
+        .deny_draft = "",
+        .deny_draft_cursor = 0,
+        .review = null,
+    };
+    try std.testing.expectEqualStrings("1. Yes", approvalChoiceLabel(projection, 0));
+    try std.testing.expectEqualStrings("3. No", approvalChoiceLabel(projection, 2));
 }
 
 test "file approval full frame uses canonical vertical copy and spacing" {
@@ -2194,6 +2298,25 @@ test "file approval affirmative readiness requires settled committed geometry" {
     try std.testing.expect(fileApprovalAffirmativeReady(&shell, prompt.projection().?));
 }
 
+test "inline file approval stays answerable through footer work but not a pending approval change" {
+    const alloc = std.testing.allocator;
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(alloc);
+    const preview = diff_mod.FileChangePreview{ .path = "note.txt", .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }}, .additions = 1, .deletions = 0, .truncated = false };
+    try std.testing.expect(try prompt.syncRequest(alloc, .{ .id = 41, .label = "ignored", .file = .{ .kind = .edit, .intent = .mutation, .preview = preview, .scope = .workspace_files } }));
+    var shell = TranscriptRuntime{ .layout = .{ .rows = 24, .cols = 96, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+    defer shell.deinit(alloc);
+    shell.footer_viewport.has_frame = true;
+    shell.footer_viewport.geometry = .{ .top = 1, .top_divider = 1, .input_base = 2, .bottom_divider = fileApprovalDesiredRows(preview), .hint = fileApprovalDesiredRows(preview) };
+    try std.testing.expect(fileApprovalAffirmativeReady(&shell, prompt.projection().?));
+
+    shell.render_requests.request(.footer);
+    try std.testing.expect(fileApprovalAffirmativeReady(&shell, prompt.projection().?));
+
+    shell.render_requests.request(.modal);
+    try std.testing.expect(!fileApprovalAffirmativeReady(&shell, prompt.projection().?));
+}
+
 test "approval panel renders request context and numbered choices" {
     var prompt = ApprovalPrompt{};
     defer prompt.deinit(std.testing.allocator);
@@ -2341,6 +2464,54 @@ test "scrollable file approval hint keeps the wheel notice and Esc at 80 columns
     try std.testing.expect(std.mem.find(u8, row.text.items, "wheel scroll") != null);
     try std.testing.expect(std.mem.find(u8, row.text.items, "esc cancel") != null);
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(row.text.items) <= 80);
+}
+
+test "approval panel shows control bytes in an explanation as text" {
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{
+        .label = "shell.run touch marker.txt",
+        .explanation = "Safety review unavailable: \x1b]0;PLANTED\x07\x1b[5i(HTTP 400).",
+    }));
+    var reason_buf: [512]u8 = undefined;
+    const reason = buildApprovalPanelLine(
+        &reason_buf,
+        prompt.projection().?,
+        3,
+        interaction_state.approval_panel_rows_spacious,
+        120,
+    );
+    try std.testing.expect(std.mem.find(u8, reason, "\x1b]") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "\x07") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "\x1b[5i") == null);
+    try std.testing.expect(std.mem.find(u8, reason, "PLANTED") != null);
+    try std.testing.expect(std.mem.find(u8, reason, "(HTTP 400).") != null);
+}
+
+test "approval panel keeps the start of an explanation whose escapes outgrow the row" {
+    var explanation: [227]u8 = undefined;
+    const start = "Safety review unavailable: ";
+    @memcpy(explanation[0..start.len], start);
+    @memset(explanation[start.len..], 0x1b);
+    var prompt = ApprovalPrompt{};
+    defer prompt.deinit(std.testing.allocator);
+    try std.testing.expect(try prompt.syncRequest(std.testing.allocator, .{
+        .label = "shell.run touch marker.txt",
+        .explanation = &explanation,
+    }));
+    var reason_buf: [row_text.max_top_row_len]u8 = undefined;
+    const reason = buildApprovalPanelLine(
+        &reason_buf,
+        prompt.projection().?,
+        3,
+        interaction_state.approval_panel_rows_spacious,
+        120,
+    );
+    try std.testing.expect(std.mem.find(u8, reason, start ++ "\\x1b\\x1b") != null);
+    try std.testing.expect(std.mem.find(u8, reason, "\x1b\x1b") == null);
+    try std.testing.expect(std.mem.endsWith(u8, reason, ui_render.reset_style));
+    const shown = reason[0 .. reason.len - ui_render.reset_style.len];
+    try std.testing.expect(std.mem.endsWith(u8, shown, "\\x1b"));
 }
 
 test "approval panel renders the shared auto-permission explanation as its reason row" {

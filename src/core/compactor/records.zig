@@ -1,29 +1,10 @@
-//! Turns, tool calls and earlier compactions saved by context compaction, and
-//! search over them.
-//!
-//! Each is one file in the session's tool-results store: tool call T12 with
-//! its input and output unchanged in `compacted-T12.txt`, turn 12 word for
-//! word in `compacted-M12.txt`, and the first compaction a later one folded
-//! away, whole, in `compacted-L1.txt`. The first line of every file is an index line
-//! that says what it is, so a match there counts more. Conversation archives
-//! written by the previous compactor are searched too, one message or tool
-//! result at a time.
-//!
-//! Search is plain word matching; singular and plural count as one word.
-//! Rare words count more than common ones (BM25), and a query's words found
-//! together in its order count more still.
-//! Each result shows the whole record when it is short, otherwise the lines
-//! that match best.
-
 const std = @import("std");
 const text_utils = @import("../shared/text_utils.zig");
 const trace = @import("trace.zig");
+const sort_utils = @import("../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Where records are kept: plain named files that fx-compactor's caller
-/// provides, such as a session's tool-results folder. The store checks names
-/// and reports missing files as `FileNotFound`.
 pub const Store = struct {
     context: *anyopaque,
     vtable: *const VTable,
@@ -31,11 +12,8 @@ pub const Store = struct {
     pub const Error = error{ FileNotFound, StoreFailed, OutOfMemory };
 
     pub const VTable = struct {
-        /// Saves `content` as `name`, replacing any file of that name.
         write: *const fn (context: *anyopaque, alloc: Allocator, name: []const u8, content: []const u8) Error!void,
-        /// The name of every file. `arena` owns the list.
         list: *const fn (context: *anyopaque, arena: Allocator) Error![]const []const u8,
-        /// Up to `max_bytes` from the start of `name`. `arena` owns them.
         read: *const fn (context: *anyopaque, arena: Allocator, name: []const u8, max_bytes: usize) Error![]const u8,
     };
 
@@ -55,7 +33,6 @@ pub const Store = struct {
 pub const Kind = enum {
     tool,
     turn,
-    /// An earlier compaction, saved whole when the next one folds it.
     ledger,
 
     fn letter(kind: Kind) u8 {
@@ -76,8 +53,6 @@ pub const Kind = enum {
     }
 };
 
-/// T12 is tool call 12; M12 is turn 12; L2 is the second compaction, saved
-/// when the third one folded it.
 pub const Id = struct {
     kind: Kind,
     number: usize,
@@ -85,11 +60,8 @@ pub const Id = struct {
 
 const file_prefix = "compacted-";
 const file_suffix = ".txt";
-/// Only this much of one file is searched; it bounds memory.
 const max_file_bytes = 8 * 1024 * 1024;
-/// A result shows at most this much of its record.
 const shown_bytes = 3000;
-/// A word in an index line counts as often as this many in the body.
 const index_line_weight = 3;
 const max_terms = 32;
 const archive_heading = "### ";
@@ -99,9 +71,7 @@ pub const search_result_limit = 5;
 pub const max_search_phrases = 3;
 pub const max_file_name_bytes = file_prefix.len + 1 + 20 + file_suffix.len;
 
-/// `compacted-T<number>.txt` or `compacted-M<number>.txt` in `buffer`.
 pub fn fileName(buffer: *[max_file_name_bytes]u8, id: Id) []const u8 {
-    // The buffer holds any usize in decimal.
     const digits_start = file_prefix.len + 1;
     buffer[0..file_prefix.len].* = file_prefix.*;
     buffer[file_prefix.len] = id.kind.letter();
@@ -110,8 +80,6 @@ pub fn fileName(buffer: *[max_file_name_bytes]u8, id: Id) []const u8 {
     return buffer[0 .. end + file_suffix.len];
 }
 
-/// Parses an ID the agent types: "T12", "M12", "L2", or lowercase. Zero is
-/// not an ID.
 pub fn parseId(text: []const u8) ?Id {
     if (text.len < 2) return null;
     const kind: Kind = switch (text[0]) {
@@ -137,20 +105,13 @@ fn parseNumber(digits: []const u8) ?usize {
     return if (number == 0) null else number;
 }
 
-/// Saves one record unchanged. A committed compaction never saves an ID it
-/// already used, so replacing an existing file only ever overwrites leftovers
-/// from a compaction that did not commit.
 pub fn save(alloc: Allocator, store: Store, id: Id, content: []const u8) Store.Error!void {
     var buffer: [max_file_name_bytes]u8 = undefined;
     return store.write(alloc, fileName(&buffer, id), content);
 }
 
-/// No session numbers this many turns, tool calls or compactions. A saved
-/// number above it is damage, and numbering on from it would overflow.
 pub const max_number: usize = 1 << 30;
 
-/// The highest turn, tool call and ledger numbers saved; zero when there are
-/// none.
 pub const Highest = struct { turns: usize = 0, tools: usize = 0, ledgers: usize = 0 };
 
 pub fn highestSaved(arena: Allocator, store: Store) Store.Error!Highest {
@@ -170,12 +131,9 @@ pub fn highestSaved(arena: Allocator, store: Store) Store.Error!Highest {
     return highest;
 }
 
-/// The whole of file `name` when it is exactly `bytes` long and no larger
-/// than a searched file, else null. `arena` owns the bytes.
 pub fn readExact(arena: Allocator, store: Store, name: []const u8, bytes: usize) Allocator.Error!?[]const u8 {
     const problem: []const u8 = problem: {
         if (bytes > max_file_bytes) break :problem "ResultSizeUnsupported";
-        // One byte more than expected shows a file that grew.
         const content = store.read(arena, name, bytes + 1) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => break :problem @errorName(err),
@@ -187,26 +145,17 @@ pub fn readExact(arena: Allocator, store: Store, name: []const u8, bytes: usize)
     return null;
 }
 
-/// One searchable record: a saved turn or tool call, or one turn of an
-/// earlier conversation archive.
 const Doc = struct {
-    /// Null for part of an archive.
     id: ?Id,
-    /// The archive's file name, for parts of an archive.
     archive: []const u8 = "",
-    /// The index line; empty for archive parts.
     title: []const u8,
     body: []const u8,
-    /// Where `body` starts in its file.
     offset: usize,
     file_bytes: usize,
     length: usize = 0,
     score: f64 = 0,
-    /// Bit `n` is set when the record holds every word of query `n`.
     complete: u32 = 0,
 
-    /// On equal scores the conversation outranks tool output, which outranks
-    /// a saved ledger repeating both; then newer first.
     fn better(_: void, a: Doc, b: Doc) bool {
         if (a.score != b.score) return a.score > b.score;
         if (a.rank() != b.rank()) return a.rank() < b.rank();
@@ -223,26 +172,19 @@ const Doc = struct {
     }
 };
 
-/// The searched words, lowercase and distinct, and each multi-word query as
-/// a sequence of those words.
 const Query = struct {
     terms: []const []const u8,
     phrases: []const []const usize,
-    /// Each query with any words, as typed, and its words.
     texts: []const []const u8 = &.{},
     words: []const []const usize = &.{},
 };
 
-/// Only this many queries are told apart by `Doc.complete`.
 const max_counted_queries = 32;
 
 comptime {
     std.debug.assert(max_search_phrases <= max_counted_queries);
 }
 
-/// Searches every saved turn and tool call, and earlier conversation
-/// archives, for `queries` and returns the best `limit` results as text for
-/// the agent. Caller owns the returned text.
 pub fn search(alloc: Allocator, store: Store, queries: []const []const u8, limit: usize) ![]u8 {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -256,7 +198,6 @@ pub fn search(alloc: Allocator, store: Store, queries: []const []const u8, limit
         const id = parseFileName(name);
         if (id == null and !isEarlierArchive(name)) continue;
         const content = store.read(arena, name, max_file_bytes) catch |err| switch (err) {
-            // Removed between listing and opening.
             error.FileNotFound => continue,
             else => return err,
         };
@@ -270,15 +211,12 @@ pub fn search(alloc: Allocator, store: Store, queries: []const []const u8, limit
     }
     const weights = try score(arena, docs.items, query);
 
-    std.mem.sort(Doc, docs.items, {}, Doc.better);
+    sort_utils.sort(Doc, docs.items, {}, Doc.better);
     var found: usize = 0;
     while (found < @min(limit, docs.items.len) and docs.items[found].score > 0) found += 1;
     return formatResults(alloc, arena, queries, query, weights, docs.items, found);
 }
 
-/// For each query, how many records hold all of its words, and the first and
-/// last of each kind. IDs count up in time order, so this finds the earliest
-/// and latest of look-alike records even when the best matches are others.
 fn writeCoverage(writer: *std.Io.Writer, query: Query, docs: []const Doc) !void {
     var any = false;
     for (query.texts, 0..) |text, query_index| {
@@ -298,7 +236,7 @@ fn writeCoverage(writer: *std.Io.Writer, query: Query, docs: []const Doc) !void 
             span.last = @max(span.last, id.number);
         }
         try writer.writeAll("Every word of ");
-        try std.json.Stringify.value(text, .{}, writer);
+        try text_utils.writeJsonCompact(text, writer);
         var parts: usize = 0;
         for ([_]Kind{ .turn, .tool, .ledger }) |kind| {
             const span = spans.get(kind);
@@ -324,14 +262,10 @@ fn writeCoverage(writer: *std.Io.Writer, query: Query, docs: []const Doc) !void 
     if (any) try writer.writeAll("IDs count up in time order: a lower number came earlier.\n");
 }
 
-/// Transcripts of earlier conversation saved by the previous compactor. They
-/// hold what came before fx saved numbered turns and tool calls.
 fn isEarlierArchive(name: []const u8) bool {
     return std.mem.startsWith(u8, name, "result-source-") and std.mem.endsWith(u8, name, file_suffix);
 }
 
-/// Splits an archive into one record per message and per tool result, at
-/// their headings. Tool calls stay with the message that made them.
 fn appendArchiveParts(arena: Allocator, docs: *std.ArrayList(Doc), name: []const u8, content: []const u8) !void {
     var start: usize = 0;
     var at: usize = 0;
@@ -347,10 +281,6 @@ fn appendArchiveParts(arena: Allocator, docs: *std.ArrayList(Doc), name: []const
     if (start < content.len) try docs.append(arena, .{ .id = null, .archive = name, .title = "", .body = content[start..], .offset = start, .file_bytes = content.len });
 }
 
-/// Letters (and any non-ASCII bytes) and digits form separate words, so
-/// "2GB" and "2 GB" both read as "2", "gb". An escaped `\n`, `\t` or `\r`
-/// separates words too, as it does inside saved shell results, which are
-/// JSON.
 const Tokens = struct {
     text: []const u8,
     index: usize = 0,
@@ -413,8 +343,6 @@ fn termIndex(terms: []const []const u8, token: []const u8) ?usize {
     return null;
 }
 
-/// A word without a plain plural `s`, so "sessions" matches "session". Short
-/// words and words ending in "ss" stay as they are.
 fn singular(word: []const u8) []const u8 {
     if (word.len <= 3) return word;
     const last = std.ascii.toLower(word[word.len - 1]);
@@ -422,8 +350,6 @@ fn singular(word: []const u8) []const u8 {
     return if (last == 's' and before != 's') word[0 .. word.len - 1] else word;
 }
 
-/// Counts query words in `text`, adding `weight` for each, and marks which
-/// phrases appear in it. Returns the number of words in `text`.
 fn countTerms(text: []const u8, query: Query, weight: u32, counts: []u32, phrase_hits: []bool) usize {
     var progress: [max_search_phrases]usize = @splat(0);
     var length: usize = 0;
@@ -448,8 +374,6 @@ fn countTerms(text: []const u8, query: Query, weight: u32, counts: []u32, phrase
     return length;
 }
 
-/// BM25 over all records, plus the weight of each phrase found whole.
-/// Returns each query word's weight.
 fn score(arena: Allocator, docs: []Doc, query: Query) ![]const f64 {
     if (docs.len == 0) return &.{};
     const terms = query.terms.len;
@@ -496,7 +420,6 @@ fn score(arena: Allocator, docs: []Doc, query: Query) ![]const f64 {
     return weights;
 }
 
-/// How much each word counts: more the fewer records contain it.
 fn termWeights(arena: Allocator, doc_count: usize, counts: []const u32, terms: usize) ![]f64 {
     const weights = try arena.alloc(f64, terms);
     const n: f64 = @floatFromInt(doc_count);
@@ -510,15 +433,13 @@ fn termWeights(arena: Allocator, doc_count: usize, counts: []const u32, terms: u
     return weights;
 }
 
-/// The best `found` of `all`, which is sorted best first, after the coverage
-/// of each query over all of them.
 fn formatResults(alloc: Allocator, arena: Allocator, queries: []const []const u8, query: Query, weights: []const f64, all: []const Doc, found: usize) ![]u8 {
     const docs = all[0..found];
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     const writer = &out.writer;
     try writer.writeAll("<saved_search query=");
-    try std.json.Stringify.value(queries, .{}, writer);
+    try text_utils.writeJsonCompact(queries, writer);
     try writer.print(" matches=\"{d}\">\n", .{docs.len});
     if (docs.len == 0) try writer.writeAll("(no saved turns or tool calls match)\n") else try writeCoverage(writer, query, all);
     for (docs, 1..) |doc, rank| {
@@ -549,10 +470,6 @@ fn formatResults(alloc: Allocator, arena: Allocator, queries: []const []const u8
 
 const Hit = struct { at: usize, term: usize };
 
-/// All of `body` when it is short. Otherwise the `shown_bytes` that hold the
-/// most query words, weighted by rarity, wherever they are. Shell results are
-/// one JSON line with their line breaks escaped, so each end moves to a nearby
-/// newline or escaped `\n` when there is one. Never splits a UTF-8 character.
 fn excerpt(arena: Allocator, body: []const u8, query: Query, weights: []const f64) ![]const u8 {
     if (body.len <= shown_bytes) return body;
     var hits: std.ArrayList(Hit) = .empty;
@@ -562,7 +479,6 @@ fn excerpt(arena: Allocator, body: []const u8, query: Query, weights: []const f6
     }
     if (hits.items.len == 0) return body[0..text_utils.utf8BackwardBoundary(body, shown_bytes)];
 
-    // Slide over the hits, keeping room around the words for context.
     const span = shown_bytes * 3 / 4;
     var counts: [max_terms]u32 = @splat(0);
     var covered: f64 = 0;
@@ -585,7 +501,6 @@ fn excerpt(arena: Allocator, body: []const u8, query: Query, weights: []const f6
         if (counts[hit.term] == 0) covered -= weights[hit.term];
     }
 
-    // Center the matching words, then move each end to a nearby line break.
     const words_start = hits.items[best_first].at;
     const words_end = hits.items[best_last].at;
     var to = @min(body.len, ((words_start + words_end) / 2 -| shown_bytes / 2) + shown_bytes);
@@ -603,7 +518,6 @@ fn excerpt(arena: Allocator, body: []const u8, query: Query, weights: []const f6
     return body[from..to];
 }
 
-/// Offset just past the first line break in `text`.
 fn breakAfter(text: []const u8) ?usize {
     for (text, 0..) |byte, index| {
         if (byte == '\n') return index + 1;
@@ -612,7 +526,6 @@ fn breakAfter(text: []const u8) ?usize {
     return null;
 }
 
-/// Offset just past the last line break in `text`.
 fn breakBefore(text: []const u8) ?usize {
     var index = text.len;
     while (index > 0) {
@@ -625,11 +538,9 @@ fn breakBefore(text: []const u8) ?usize {
 
 const testing = std.testing;
 
-/// Files kept in memory, standing in for a session's folder in tests.
 pub const MemoryStore = struct {
     alloc: Allocator,
     files: std.array_hash_map.String([]u8) = .empty,
-    /// Every write fails, like a store that cannot be written.
     fail: bool = false,
 
     pub fn deinit(self: *MemoryStore) void {
@@ -644,7 +555,6 @@ pub const MemoryStore = struct {
         return .{ .context = self, .vtable = &.{ .write = write, .list = list, .read = read } };
     }
 
-    /// The saved record `number` of `kind`, or null.
     pub fn find(self: *const MemoryStore, kind: Kind, number: usize) ?[]const u8 {
         var buffer: [max_file_name_bytes]u8 = undefined;
         return self.files.get(fileName(&buffer, .{ .kind = kind, .number = number }));
@@ -725,14 +635,11 @@ test "words match in any form and order, and rare words count more" {
     const found = try search(alloc, store, &.{"2gb limit"}, 5);
     defer alloc.free(found);
     try testing.expect(std.mem.find(u8, found, "matches=\"2\"") != null);
-    // The turn has every word; the tool only repeats the common one.
     const turn = std.mem.find(u8, found, "[1] M21 turn:").?;
     try testing.expect(turn < std.mem.find(u8, found, "[2] T7 shell").?);
-    // Short records are shown whole.
     try testing.expect(std.mem.find(u8, found, "Nothing happens: 2GB is not a limit in the disk-reserve design.") != null);
     try testing.expect(std.mem.find(u8, found, "result-shell") == null);
 
-    // Singular and plural are the same word.
     const plural = try search(alloc, store, &.{"limits"}, 5);
     defer alloc.free(plural);
     try testing.expect(std.mem.find(u8, plural, "matches=\"2\"") != null);
@@ -774,7 +681,6 @@ test "each search says which records hold all its words, first and last, beyond 
     try save(alloc, store, .{ .kind = .tool, .number = 5 }, "T5 shell: zig build test\nResult:\ntests failed, tests failed, tests failed\n");
     try save(alloc, store, .{ .kind = .turn, .number = 1 }, "M1 turn: fix it\nUser 1:\nfix it\n\nAssistant, final reply:\nThe tests failed twice.\n");
 
-    // The best match is the latest look-alike; the first one is still named.
     const found = try search(alloc, store, &.{ "tests failed", "zebra" }, 1);
     defer alloc.free(found);
     try testing.expect(std.mem.find(u8, found, "[1] T5 shell") != null);
@@ -782,7 +688,6 @@ test "each search says which records hold all its words, first and last, beyond 
     try testing.expect(std.mem.find(u8, found, "Every word of \"tests failed\" is in 1 turn (M1), 3 tool calls (first T2, last T5).\n") != null);
     try testing.expect(std.mem.find(u8, found, "Every word of \"zebra\" is in no saved record.\n") != null);
     try testing.expect(std.mem.find(u8, found, "IDs count up in time order: a lower number came earlier.\n") != null);
-    // The coverage comes before the results.
     try testing.expect(std.mem.find(u8, found, "Every word of").? < std.mem.find(u8, found, "[1] T5").?);
 
     const none = try search(alloc, store, &.{"zebra"}, 5);
@@ -829,18 +734,14 @@ test "earlier conversation archives are searched one message at a time" {
 
     const found = try search(alloc, store, &.{"2 GB is not a limit"}, 5);
     defer alloc.free(found);
-    // The reply is one record with the tool call it made; the tool result is
-    // another.
     const start = std.mem.find(u8, archive_text, "### Original assistant\nNothing").?;
     const end = std.mem.find(u8, archive_text, "### Tool result").?;
     const expected = try alloc.print("[1] Earlier conversation archive result-source-aaaa-bbbb.txt, bytes {d}–{d}\n### Original assistant\nNothing special happens at 2 GB.", .{ start + 1, end });
     defer alloc.free(expected);
     try testing.expect(std.mem.find(u8, found, expected) != null);
     try testing.expect(std.mem.find(u8, found, "argument_excerpt=df -h") != null);
-    // Only matching parts are shown, not the rest of the archive.
     try testing.expect(std.mem.find(u8, found, "64 MB") == null);
 
-    // The archive's name is not searched.
     const by_name = try search(alloc, store, &.{"aaaa"}, 5);
     defer alloc.free(by_name);
     try testing.expect(std.mem.find(u8, by_name, "matches=\"0\"") != null);
@@ -877,7 +778,6 @@ test "long shell results show the matching part of their one JSON line" {
     const arena = arena_state.allocator();
     const body = "{\"session_id\":null,\"output_delta\":\"" ++ text_utils.repeat("noise row here\\n", 400) ++ "total sessions: 11,355\\n" ++ text_utils.repeat("more noise\\n", 400) ++ "\"}";
     const query = try prepareQuery(arena, &.{"total sessions"});
-    // A word right after an escaped newline is still that word.
     var counts: [max_terms]u32 = @splat(0);
     var phrase_hits: [max_search_phrases]bool = @splat(false);
     _ = countTerms(body, query, 1, counts[0..query.terms.len], phrase_hits[0..query.phrases.len]);
@@ -888,7 +788,6 @@ test "long shell results show the matching part of their one JSON line" {
     try testing.expect(shown.len <= shown_bytes);
     try testing.expect(std.mem.find(u8, shown, "total sessions: 11,355") != null);
     try testing.expect(std.mem.find(u8, shown, "session_id") == null);
-    // Both ends fall on escaped line breaks.
     try testing.expect(std.mem.startsWith(u8, shown, "noise row here\\n"));
     try testing.expect(std.mem.endsWith(u8, shown, "more noise\\n"));
 }

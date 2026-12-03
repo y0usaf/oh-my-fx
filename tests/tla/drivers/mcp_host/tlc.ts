@@ -1,6 +1,3 @@
-// TLC for the MCP host models in tests/tla/mcp_host/: the TLC that ../lib/tlc.ts
-// finds, one run per call in a fresh work folder, and the run's verdict. Nothing
-// here downloads anything or calls a model.
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -29,19 +26,21 @@ export interface TlcRun {
   distinct?: number;
   queued?: number;
   violated?: string;
+  action?: string;
   temporal: boolean;
   completed: boolean;
 }
 
-/** Runs TLC on `module` with `cfgText` in a fresh folder under `outDir`; `files` replaces model files (planted bugs, TraceObs). */
 export async function runTlc(opts: {
   outDir: string; label: string; module: string; cfgText: string;
   files?: Record<string, string>; extraArgs?: string[]; workers?: number; timeoutMs?: number;
+  specDir?: string;
 }): Promise<TlcRun> {
   const { java, jar } = tools();
   const work = join(opts.outDir, opts.label);
   mkdirSync(join(work, "tmp"), { recursive: true, mode: 0o700 });
-  for (const name of readdirSync(tlaDir)) if (/\.(tla|cfg)$/.test(name)) cpSync(join(tlaDir, name), join(work, name));
+  const specDir = opts.specDir ?? tlaDir;
+  for (const name of readdirSync(specDir)) if (/\.(tla|cfg)$/.test(name)) cpSync(join(specDir, name), join(work, name));
   for (const [name, text] of Object.entries(opts.files ?? {})) writeFileSync(join(work, name), text);
   const cfgName = `${opts.label}.run.cfg`;
   writeFileSync(join(work, cfgName), opts.cfgText);
@@ -64,12 +63,12 @@ export async function runTlc(opts: {
     label: opts.label, module: opts.module, config: cfgName, command, exit, seconds: (Date.now() - started) / 1000, log, output,
     generated: num(stats?.[1]), distinct: num(stats?.[2]), queued: num(stats?.[3]),
     violated: /Invariant (\w+) is violated/.exec(output)?.[1],
+    action: /Action property (\w+) is violated/.exec(output)?.[1],
     temporal: output.includes("Temporal properties were violated"),
     completed: output.includes("Model checking completed. No error has been found."),
   };
 }
 
-/** Config text keeping the invariants, with PROPERTY limited to `keep` (or none). */
 export function configWith(cfgText: string, change: { onlyProperty?: string; invariants?: string[] }): string {
   const lines = cfgText.split("\n");
   const out: string[] = [];

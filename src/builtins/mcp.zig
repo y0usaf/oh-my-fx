@@ -1,582 +1,288 @@
 const std = @import("std");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
-const builtin_tools = @import("tools.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const io_mod = @import("../core/shared/io.zig");
-const command_provider_contract = @import("../core/mcp/command_provider.zig");
 const mcp_contract = @import("../core/mcp/mcp_contract.zig");
 const mcp_health = @import("../core/mcp/health.zig");
 const project_config = @import("../core/mcp/project_config.zig");
 const workspace_config = @import("../core/mcp/workspace_config.zig");
-const mcp_runtime = @import("../core/mcp/mcp_runtime.zig");
 const mcp_host = @import("../core/mcp_host/host.zig");
 const config_file = @import("../core/mcp_host/config_file.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const build_options = @import("build_options");
 const config_runtime = @import("../core/config/config_runtime.zig");
-const elicitation = @import("../core/mcp/elicitation.zig");
-const streamable_http = @import("../core/mcp/streamable_http.zig");
-const slack_preset = @import("../core/mcp/slack_preset.zig");
 const profile_paths = @import("../core/shared/profile_paths.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
+const mods_mod = if (build_options.libfx) struct {} else @import("../core/mods/mods.zig");
 
 const Allocator = std.mem.Allocator;
-const CommandRequest = command_provider_contract.Request;
-const CommandResult = command_provider_contract.Result;
 const McpServerConfig = mcp_contract.McpServerConfig;
 const McpTransport = mcp_contract.McpTransport;
-
-const add_usage = "usage: /" ++ @import("../core/slash_commands/command_specs.zig").mcp_add_usage;
-
-pub const command_provider = command_provider_contract.Provider{ .handle_fn = handleCommand };
-
-fn handleCommand(alloc: Allocator, rest: []const u8, command_request: CommandRequest) !CommandResult {
-    const trimmed = std.mem.trim(u8, rest, " \t");
-    if (trimmed.len == 0) {
-        const summarize = command_request.summarize_servers orelse
-            command_request.list_servers_and_tools;
-        const summary = try summarize(command_request.list_ctx, alloc);
-        errdefer alloc.free(summary);
-        return .{
-            .display = .{
-                .block = try appendProfileWarning(
-                    alloc,
-                    command_request.home,
-                    summary,
-                ),
-            },
-        };
-    }
-    if (std.mem.eql(u8, trimmed, "list")) {
-        const listing = try command_request.list_servers_and_tools(
-            command_request.list_ctx,
-            alloc,
-        );
-        errdefer alloc.free(listing);
-        return .{
-            .display = .{
-                .block = try appendProfileWarning(
-                    alloc,
-                    command_request.home,
-                    listing,
-                ),
-            },
-        };
-    }
-
-    if (std.mem.startsWith(u8, trimmed, "resource ")) {
-        return handleResourceCommand(alloc, std.mem.trimStart(u8, trimmed[9..], " \t"), command_request);
-    }
-    if (std.mem.startsWith(u8, trimmed, "prompt ")) {
-        return handlePromptCommand(alloc, std.mem.trimStart(u8, trimmed[7..], " \t"), command_request);
-    }
-
-    const home = command_request.home orelse return lineLiteral(alloc, "HOME is not available.", false);
-    const config_path = try configPathFromHome(alloc, home);
-    defer alloc.free(config_path);
-
-    if (std.mem.eql(u8, trimmed, "path")) {
-        return lineParts(alloc, &.{config_path}, false);
-    }
-
-    if (std.mem.eql(u8, trimmed, "reload")) {
-        var maybe_document: ?project_config.ProfileParseResult =
-            loadProfileDocumentFromPath(alloc, config_path) catch null;
-        defer if (maybe_document) |*document| document.deinit(alloc);
-        if (maybe_document) |document| if (document.diagnostic) |warning| {
-            const warning_text = try renderProfileWarning(alloc, warning);
-            defer alloc.free(warning_text);
-            return .{
-                .display = .{ .line = try alloc.print(
-                    "{s}\nEvaluating trusted profile MCP configuration.",
-                    .{warning_text},
-                ) },
-                .reload = true,
-                .report_reload = true,
-            };
-        };
-        return .{
-            .display = .{
-                .line = try alloc.dupe(u8, "Evaluating trusted profile MCP configuration."),
-            },
-            .reload = true,
-            .report_reload = true,
-        };
-    }
-
-    if (std.mem.startsWith(u8, trimmed, "trust ")) {
-        var tokens = std.mem.tokenizeAny(u8, trimmed[6..], " \t");
-        const operation = tokens.next() orelse
-            return lineLiteral(alloc, "usage: /mcp trust approve|reject <server> | approve-all | reset", false);
-        if (std.mem.eql(u8, operation, "approve-all")) {
-            if (tokens.next() != null) return lineLiteral(alloc, "usage: /mcp trust approve-all", false);
-            return .{
-                .display = .{ .line = try alloc.dupe(u8, "Approving all project MCP servers for this workspace.") },
-                .project_action = .approve_all,
-            };
-        }
-        if (std.mem.eql(u8, operation, "reset")) {
-            if (tokens.next() != null) return lineLiteral(alloc, "usage: /mcp trust reset", false);
-            return .{
-                .display = .{ .line = try alloc.dupe(u8, "Resetting project MCP choices for this workspace.") },
-                .project_action = .reset,
-            };
-        }
-        const name = tokens.next() orelse
-            return lineLiteral(alloc, "usage: /mcp trust approve|reject <server>", false);
-        if (tokens.next() != null) return lineLiteral(alloc, "usage: /mcp trust approve|reject <server>", false);
-        if (std.mem.eql(u8, operation, "approve")) {
-            return .{
-                .display = .{ .line = try alloc.print("Approving project MCP server '{s}'.", .{name}) },
-                .project_action = .{ .approve = name },
-            };
-        }
-        if (std.mem.eql(u8, operation, "reject")) {
-            return .{
-                .display = .{ .line = try alloc.print("Rejecting project MCP server '{s}'.", .{name}) },
-                .project_action = .{ .reject = name },
-            };
-        }
-        return lineLiteral(alloc, "usage: /mcp trust approve|reject <server> | approve-all | reset", false);
-    }
-
-    if (std.mem.eql(u8, trimmed, "auth") or std.mem.startsWith(u8, trimmed, "auth ")) {
-        var tokens = std.mem.tokenizeAny(u8, trimmed[4..], " \t");
-        const name = tokens.next() orelse
-            return lineLiteral(alloc, "usage: /mcp auth <name> [--open]", false);
-        const confirmation = tokens.next();
-        if (tokens.next() != null or
-            (confirmation != null and !std.mem.eql(u8, confirmation.?, "--open")))
-        {
-            return lineLiteral(alloc, "usage: /mcp auth <name> [--open]", false);
-        }
-        const validate = command_request.validate_authentication_server orelse
-            return lineLiteral(
-                alloc,
-                "Interactive MCP authentication is unavailable here.",
-                false,
-            );
-        validate(command_request.auth_ctx orelse command_request.list_ctx, name) catch |err| {
-            return lineParts(
-                alloc,
-                &.{ "MCP authentication for '", name, "' failed: ", @errorName(err), "." },
-                false,
-            );
-        };
-        if (confirmation == null) {
-            return lineParts(
-                alloc,
-                &.{ "Run /mcp auth ", name, " --open to confirm opening your browser." },
-                false,
-            );
-        }
-        const authenticate = command_request.authenticate_server orelse
-            return lineLiteral(
-                alloc,
-                "Interactive MCP authentication is unavailable here.",
-                false,
-            );
-        const authentication = authenticate(
-            command_request.auth_ctx orelse command_request.list_ctx,
-            name,
-        ) catch |err| {
-            return lineParts(
-                alloc,
-                &.{ "MCP authentication for '", name, "' failed: ", @errorName(err), "." },
-                false,
-            );
-        };
-        return switch (authentication) {
-            .started => lineParts(
-                alloc,
-                &.{ "Waiting for MCP authentication for '", name, "'. You can continue using fx while the browser flow completes." },
-                false,
-            ),
-            .busy => lineParts(
-                alloc,
-                &.{ "MCP authentication for '", name, "' is already in progress or MCP configuration is reloading." },
-                false,
-            ),
-        };
-    }
-
-    if (std.mem.startsWith(u8, trimmed, "logout ")) {
-        const name = std.mem.trim(u8, trimmed[7..], " \t");
-        if (name.len == 0 or std.mem.findAny(u8, name, " \t") != null) {
-            return lineLiteral(alloc, "usage: /mcp logout <name>", false);
-        }
-        const logout = command_request.logout_server orelse
-            return lineLiteral(alloc, "MCP logout is unavailable here.", false);
-        const result = logout(
-            command_request.auth_ctx orelse command_request.list_ctx,
-            name,
-        ) catch |err| {
-            return lineParts(
-                alloc,
-                &.{ "MCP logout for '", name, "' failed: ", @errorName(err), "." },
-                false,
-            );
-        };
-        if (result.busy) {
-            return lineParts(
-                alloc,
-                &.{ "MCP authentication for '", name, "' is still in progress. Wait for it to finish before logging out." },
-                false,
-            );
-        }
-        if (!result.removed) {
-            return lineParts(
-                alloc,
-                &.{ "No stored MCP credentials found for '", name, "'." },
-                false,
-            );
-        }
-        if (result.repaired_entries > 0) {
-            const text = if (result.revocation_failed)
-                try alloc.print(
-                    "Logged out of MCP server '{s}' locally; remote revocation failed. Removed {d} unreadable MCP credential {s}.",
-                    .{
-                        name,
-                        result.repaired_entries,
-                        if (result.repaired_entries == 1) "entry" else "entries",
-                    },
-                )
-            else
-                try alloc.print(
-                    "Logged out of MCP server '{s}'. Removed {d} unreadable MCP credential {s}.",
-                    .{
-                        name,
-                        result.repaired_entries,
-                        if (result.repaired_entries == 1) "entry" else "entries",
-                    },
-                );
-            return .{
-                .display = .{ .line = text },
-                .reload = false,
-            };
-        }
-        if (result.revocation_failed) {
-            return lineParts(
-                alloc,
-                &.{ "Logged out of MCP server '", name, "' locally; remote revocation failed." },
-                false,
-            );
-        }
-        return lineParts(
-            alloc,
-            &.{ "Logged out of MCP server '", name, "'." },
-            false,
-        );
-    }
-
-    if (std.mem.startsWith(u8, trimmed, "remove ")) {
-        const name = std.mem.trim(u8, trimmed[7..], " \t");
-        if (name.len == 0) {
-            return lineLiteral(alloc, "usage: /mcp remove <name>", false);
-        }
-
-        const removed = removeServerFromPath(alloc, config_path, name) catch |err| {
-            return lineParts(
-                alloc,
-                &.{ "Failed to remove MCP server '", name, "': ", @errorName(err), "." },
-                false,
-            );
-        };
-        if (!removed) {
-            return lineParts(alloc, &.{ "MCP server '", name, "' not found." }, false);
-        }
-        return lineParts(alloc, &.{ "Removed MCP server '", name, "'." }, true);
-    }
-
-    if (std.mem.startsWith(u8, trimmed, "add ")) {
-        var tokens: std.ArrayList([]const u8) = .empty;
-        defer tokens.deinit(alloc);
-
-        var it = std.mem.tokenizeAny(u8, trimmed[4..], " \t");
-        while (it.next()) |token| try tokens.append(alloc, token);
-
-        const intent = command_provider_contract.parseAddIntent(tokens.items) catch |err| switch (err) {
-            error.McpAddUsage => return lineLiteral(alloc, add_usage, false),
-            else => return lineParts(
-                alloc,
-                &.{ "Failed to save MCP server config: ", @errorName(err), "." },
-                false,
-            ),
-        };
-        const warning = addProfileServerToPath(alloc, config_path, intent) catch |err| {
-            if (err == error.SlackConfigurationConflict) return lineLiteral(alloc, slack_preset.configuration_conflict, false);
-            return lineParts(
-                alloc,
-                &.{ "Failed to save MCP server config: ", @errorName(err), "." },
-                false,
-            );
-        };
-        const name = switch (intent) {
-            .slack => "slack",
-            .local => |local| local.name,
-            .http => |http| http.name,
-        };
-        if (intent == .slack) {
-            const message = "Connecting Slack. Keep fx running while you authorize in your browser.";
-            var result = if (warning) |value| result: {
-                const warning_text = try renderProfileWarning(alloc, value);
-                defer alloc.free(warning_text);
-                break :result try lineParts(alloc, &.{ warning_text, "\n", message }, true);
-            } else try lineLiteral(alloc, message, true);
-            result.connect_slack = true;
-            return result;
-        }
-        if (warning) |value| {
-            const warning_text = try renderProfileWarning(alloc, value);
-            defer alloc.free(warning_text);
-            return lineParts(
-                alloc,
-                &.{ warning_text, "\nSaved MCP server '", name, "'." },
-                true,
-            );
-        }
-        return lineParts(alloc, &.{ "Saved MCP server '", name, "'." }, true);
-    }
-
-    return lineLiteral(
-        alloc,
-        "usage: /mcp [list|resource|prompt|add|remove|path|reload|auth|logout|trust]",
-        false,
-    );
-}
-
-fn appendProfileWarning(
-    alloc: Allocator,
-    home: ?[]const u8,
-    owned_body: []u8,
-) ![]u8 {
-    const home_path = home orelse return owned_body;
-    const path = try configPathFromHome(alloc, home_path);
-    defer alloc.free(path);
-    var document = loadProfileDocumentFromPath(alloc, path) catch return owned_body;
-    defer document.deinit(alloc);
-    const warning = document.diagnostic orelse return owned_body;
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.writeAll(owned_body);
-    if (out.written().len > 0 and out.written()[out.written().len - 1] != '\n') {
-        try out.writer.writeByte('\n');
-    }
-    const warning_text = try renderProfileWarning(alloc, warning);
-    defer alloc.free(warning_text);
-    try out.writer.writeAll(warning_text);
-    try out.writer.writeByte('\n');
-    const rendered = try out.toOwnedSlice();
-    alloc.free(owned_body);
-    return rendered;
-}
-
-fn renderProfileWarning(
-    alloc: Allocator,
-    warning: project_config.ProfileDiagnostic,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try out.writer.print("MCP config warning: {s}", .{@tagName(warning.cause)});
-    if (warning.key()) |key| {
-        const encoded = try text_utils.encodeTerminalSafe(alloc, key, 128);
-        defer alloc.free(encoded.bytes);
-        try out.writer.print(" key={s}", .{encoded.bytes});
-    }
-    try out.writer.print(
-        " additional_matches={d}",
-        .{warning.additional_matches},
-    );
-    return out.toOwnedSlice();
-}
-
-fn handleResourceCommand(alloc: Allocator, rest: []const u8, command_request: CommandRequest) !CommandResult {
-    var input = rest;
-    const action = takeToken(&input) orelse return lineLiteral(
-        alloc,
-        "usage: /mcp resource [list|templates|read|complete] ...",
-        false,
-    );
-    const context = command_request.feature_ctx orelse command_request.list_ctx;
-    if (std.mem.eql(u8, action, "list") or std.mem.eql(u8, action, "templates")) {
-        const server = takeToken(&input) orelse return lineLiteral(
-            alloc,
-            "usage: /mcp resource list <server> or /mcp resource templates <server>",
-            false,
-        );
-        if (takeToken(&input) != null) return lineLiteral(
-            alloc,
-            "usage: /mcp resource list <server> or /mcp resource templates <server>",
-            false,
-        );
-        const callback = command_request.list_resources orelse return lineLiteral(alloc, "MCP resources are unavailable here.", false);
-        const text = callback(context, alloc, server, std.mem.eql(u8, action, "templates")) catch |err| {
-            return lineParts(alloc, &.{ "MCP resource listing failed: ", @errorName(err), "." }, false);
-        };
-        return .{ .display = .{ .block = text } };
-    }
-    if (std.mem.eql(u8, action, "read")) {
-        const server = takeToken(&input) orelse return lineLiteral(alloc, "usage: /mcp resource read <server> <uri>", false);
-        const uri = std.mem.trim(u8, input, " \t");
-        if (uri.len == 0) return lineLiteral(alloc, "usage: /mcp resource read <server> <uri>", false);
-        const callback = command_request.read_resource orelse return lineLiteral(alloc, "MCP resource reads are unavailable here.", false);
-        const text = callback(context, alloc, server, uri) catch |err| {
-            return lineParts(alloc, &.{ "MCP resource read failed: ", @errorName(err), "." }, false);
-        };
-        return .{ .display = .{ .block = text } };
-    }
-    if (std.mem.eql(u8, action, "complete")) {
-        const server = takeToken(&input) orelse return resourceCompletionUsage(alloc);
-        const uri_template = takeToken(&input) orelse return resourceCompletionUsage(alloc);
-        const variable_name = takeToken(&input) orelse return resourceCompletionUsage(alloc);
-        const value = std.mem.trim(u8, input, " \t");
-        const callback = command_request.complete_resource orelse return lineLiteral(alloc, "MCP resource completion is unavailable here.", false);
-        const text = callback(context, alloc, server, uri_template, variable_name, value) catch |err| {
-            return lineParts(alloc, &.{ "MCP resource completion failed: ", @errorName(err), "." }, false);
-        };
-        return .{ .display = .{ .block = text } };
-    }
-    return lineLiteral(alloc, "usage: /mcp resource [list|templates|read|complete] ...", false);
-}
-
-fn handlePromptCommand(alloc: Allocator, rest: []const u8, command_request: CommandRequest) !CommandResult {
-    var input = rest;
-    const action = takeToken(&input) orelse return lineLiteral(
-        alloc,
-        "usage: /mcp prompt [list|get|complete] ...",
-        false,
-    );
-    const context = command_request.feature_ctx orelse command_request.list_ctx;
-    if (std.mem.eql(u8, action, "list")) {
-        const server = takeToken(&input) orelse return lineLiteral(alloc, "usage: /mcp prompt list <server>", false);
-        if (takeToken(&input) != null) return lineLiteral(alloc, "usage: /mcp prompt list <server>", false);
-        const callback = command_request.list_prompts orelse return lineLiteral(alloc, "MCP prompts are unavailable here.", false);
-        const text = callback(context, alloc, server) catch |err| {
-            return lineParts(alloc, &.{ "MCP prompt listing failed: ", @errorName(err), "." }, false);
-        };
-        return .{ .display = .{ .block = text } };
-    }
-    if (std.mem.eql(u8, action, "get")) {
-        const server = takeToken(&input) orelse return promptGetUsage(alloc);
-        const prompt_name = takeToken(&input) orelse return promptGetUsage(alloc);
-        const arguments_json = if (std.mem.trim(u8, input, " \t").len > 0)
-            std.mem.trim(u8, input, " \t")
-        else
-            "{}";
-        const callback = command_request.get_prompt orelse return lineLiteral(alloc, "MCP prompt invocation is unavailable here.", false);
-        const text = callback(context, alloc, server, prompt_name, arguments_json) catch |err| {
-            return lineParts(alloc, &.{ "MCP prompt invocation failed: ", @errorName(err), "." }, false);
-        };
-        return .{ .display = .{ .block = text } };
-    }
-    if (std.mem.eql(u8, action, "complete")) {
-        const server = takeToken(&input) orelse return promptCompletionUsage(alloc);
-        const prompt_name = takeToken(&input) orelse return promptCompletionUsage(alloc);
-        const argument_name = takeToken(&input) orelse return promptCompletionUsage(alloc);
-        const value = std.mem.trim(u8, input, " \t");
-        const callback = command_request.complete_prompt orelse return lineLiteral(alloc, "MCP prompt completion is unavailable here.", false);
-        const text = callback(context, alloc, server, prompt_name, argument_name, value) catch |err| {
-            return lineParts(alloc, &.{ "MCP prompt completion failed: ", @errorName(err), "." }, false);
-        };
-        return .{ .display = .{ .block = text } };
-    }
-    return lineLiteral(alloc, "usage: /mcp prompt [list|get|complete] ...", false);
-}
-
-fn takeToken(input: *[]const u8) ?[]const u8 {
-    input.* = std.mem.trimStart(u8, input.*, " \t");
-    if (input.*.len == 0) return null;
-    const end = std.mem.findAny(u8, input.*, " \t") orelse input.*.len;
-    const token = input.*[0..end];
-    input.* = input.*[end..];
-    return token;
-}
-
-fn resourceCompletionUsage(alloc: Allocator) !CommandResult {
-    return lineLiteral(alloc, "usage: /mcp resource complete <server> <uri-template> <variable> [value]", false);
-}
-
-fn promptGetUsage(alloc: Allocator) !CommandResult {
-    return lineLiteral(alloc, "usage: /mcp prompt get <server> <name> [arguments-json]", false);
-}
-
-fn promptCompletionUsage(alloc: Allocator) !CommandResult {
-    return lineLiteral(alloc, "usage: /mcp prompt complete <server> <name> <argument> [value]", false);
-}
-
-fn lineLiteral(alloc: Allocator, text: []const u8, reload: bool) !CommandResult {
-    return .{ .display = .{ .line = try alloc.dupe(u8, text) }, .reload = reload };
-}
-
-// Non-generic on purpose: a comptime-format sibling stamps out one
-// formatter instantiation per call shape; every message here is a plain
-// string splice.
-fn lineParts(alloc: Allocator, parts: []const []const u8, reload: bool) !CommandResult {
-    return .{ .display = .{ .line = try std.mem.concat(alloc, u8, parts) }, .reload = reload };
-}
 
 pub fn configPathFromHome(alloc: Allocator, home: []const u8) ![]u8 {
     return profile_paths.mcpConfigPath(alloc, home);
 }
 
-pub fn addProfileServer(
-    alloc: Allocator,
-    intent: command_provider_contract.AddIntent,
-) !command_provider_contract.ProfileAddResult {
-    const home = io_mod.homeDir() orelse return error.HomeNotSet;
-    const config_path = try configPathFromHome(alloc, home);
-    errdefer alloc.free(config_path);
-    const warning = try addProfileServerToPath(alloc, config_path, intent);
-    return .{ .profile_path = config_path, .warning = warning };
-}
-
-pub fn removeProfileServer(
-    alloc: Allocator,
-    name: []const u8,
-) !command_provider_contract.ProfileRemoveResult {
-    const home = io_mod.homeDir() orelse return error.HomeNotSet;
-    const config_path = try configPathFromHome(alloc, home);
-    errdefer alloc.free(config_path);
-    const result = try removeProfileServerFromPath(alloc, config_path, name);
-    return .{
-        .profile_path = config_path,
-        .removed = result.removed,
-        .warning = result.warning,
-    };
-}
-
-/// The servers fx runs in `workspace_root`: the profile's, then the project's
-/// that no profile server shadows, with project trust applied. Owns both lists.
 pub const NativeConfigs = struct {
     configs: std.ArrayList(McpServerConfig) = .empty,
     diagnostics: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty,
+    mod_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null,
+    mods_root: if (build_options.libfx) struct {} else ?[]u8 = if (build_options.libfx) .{} else null,
 
     pub fn deinit(self: *NativeConfigs, alloc: Allocator) void {
         freeConfigs(alloc, &self.configs);
         for (self.diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
         self.diagnostics.deinit(alloc);
+        if (comptime !build_options.libfx) {
+            if (self.mod_pins) |*pins| pins.deinit(alloc);
+            if (self.mods_root) |root| alloc.free(root);
+        }
         self.* = undefined;
     }
 };
 
+pub fn loadModServersForProfile(
+    alloc: Allocator,
+    home: []const u8,
+    profile: []const McpServerConfig,
+    diagnostics: ?*std.ArrayList(project_config.WorkspaceDiagnostic),
+    out_pins: if (build_options.libfx) struct {} else *?mods_mod.ModPins,
+    out_mods_root: if (build_options.libfx) struct {} else *?[]u8,
+) error{OutOfMemory}!std.ArrayList(McpServerConfig) {
+    if (comptime build_options.libfx) {
+        _ = .{ home, profile, diagnostics, out_pins, out_mods_root };
+        return .empty;
+    }
+    const mods_dir = try profile_paths.modsDir(alloc, home);
+    errdefer alloc.free(mods_dir);
+
+    var pinned = mods_mod.loadModPins(alloc, mods_dir) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            debug_trace.logf("mcp", "mod MCP pins unavailable err={s}", .{@errorName(err)});
+            alloc.free(mods_dir);
+            return .empty;
+        },
+    };
+    errdefer pinned.deinit(alloc);
+
+    var loaded_mods = try mods_mod.loadModMcpServersFromPins(alloc, &pinned, profile);
+    errdefer loaded_mods.deinit(alloc);
+
+    if (diagnostics) |diag_list| {
+        for (loaded_mods.clashes) |clash| {
+            const server_name = try alloc.dupe(u8, clash.server);
+            errdefer alloc.free(server_name);
+            var mod_list: std.Io.Writer.Allocating = .init(alloc);
+            defer mod_list.deinit();
+            for (clash.mods, 0..) |mod_name, idx| {
+                if (idx > 0) mod_list.writer.writeAll(", ") catch return error.OutOfMemory;
+                mod_list.writer.writeAll(mod_name) catch return error.OutOfMemory;
+            }
+            const joined = mod_list.toOwnedSlice() catch return error.OutOfMemory;
+            errdefer alloc.free(joined);
+            try diag_list.append(alloc, .{
+                .profile = true,
+                .server_name = server_name,
+                .mod_list = joined,
+                .cause = .mod_clash,
+            });
+        }
+    }
+    for (loaded_mods.clashes) |*clash| clash.deinit(alloc);
+    if (loaded_mods.clashes.len > 0) alloc.free(loaded_mods.clashes);
+    loaded_mods.clashes = &.{};
+
+    if (out_pins.*) |*old| old.deinit(alloc);
+    out_pins.* = pinned;
+    if (out_mods_root.*) |old| alloc.free(old);
+    out_mods_root.* = mods_dir;
+    return loaded_mods.configs;
+}
+
 pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeConfigs {
     var profile: std.ArrayList(McpServerConfig) = .empty;
     errdefer freeConfigs(alloc, &profile);
+    var mod_configs: std.ArrayList(McpServerConfig) = .empty;
+    errdefer freeConfigs(alloc, &mod_configs);
+    var loaded: NativeConfigs = .{};
+    errdefer loaded.deinit(alloc);
     if (io_mod.homeDir()) |home| {
         const config_path = try configPathFromHome(alloc, home);
         defer alloc.free(config_path);
-        profile = try loadConfigFromPath(alloc, config_path);
+        profile = try readProfile(alloc, config_path, &loaded.diagnostics);
+        if (comptime !build_options.libfx) {
+            mod_configs = try loadModServersForProfile(alloc, home, profile.items, &loaded.diagnostics, &loaded.mod_pins, &loaded.mods_root);
+        }
     }
 
     var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         debug_trace.logf("mcp", "workspace MCP choices unavailable err={s}", .{@errorName(err)});
-        return .{ .configs = profile };
+        var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
+        loaded.configs = try project_config.mergeNativeWithMods(alloc, &profile, &mod_configs, &empty_workspace);
+        try project_config.noteIgnoredKeys(alloc, &loaded.diagnostics, loaded.configs.items);
+        return loaded;
     };
     defer choice_load.deinit(alloc);
-    for (choice_load.diagnostics.items) |diagnostic| {
+    traceChoiceDiagnostics(choice_load.diagnostics.items);
+
+    var workspace = try workspace_config.load(
+        alloc,
+        workspace_root,
+        .workspace,
+        choice_load.choices,
+    );
+    defer workspace.deinit(alloc);
+    traceWorkspaceDiagnostics(workspace.diagnostics.items);
+    try mergeNativeConfigsWithMods(alloc, &loaded, &profile, &mod_configs, &workspace);
+    return loaded;
+}
+
+pub fn mergeNativeConfigs(
+    alloc: Allocator,
+    loaded: *NativeConfigs,
+    profile: *std.ArrayList(McpServerConfig),
+    workspace: *project_config.WorkspaceParseResult,
+) !void {
+    var empty_mods: std.ArrayList(McpServerConfig) = .empty;
+    return mergeNativeConfigsWithMods(alloc, loaded, profile, &empty_mods, workspace);
+}
+
+pub fn mergeNativeConfigsWithMods(
+    alloc: Allocator,
+    loaded: *NativeConfigs,
+    profile: *std.ArrayList(McpServerConfig),
+    mod_configs: *std.ArrayList(McpServerConfig),
+    workspace: *project_config.WorkspaceParseResult,
+) !void {
+    try loaded.diagnostics.appendSlice(alloc, workspace.diagnostics.items);
+    workspace.diagnostics.clearRetainingCapacity();
+    loaded.configs = try project_config.mergeNativeWithMods(alloc, profile, mod_configs, &workspace.configs);
+    profile.deinit(alloc);
+    profile.* = .empty;
+    mod_configs.deinit(alloc);
+    mod_configs.* = .empty;
+    try project_config.noteIgnoredKeys(alloc, &loaded.diagnostics, loaded.configs.items);
+}
+
+pub fn composeHostConfigs(
+    alloc: Allocator,
+    loaded: *NativeConfigs,
+    first: []const McpServerConfig,
+    inherited: *const std.process.Environ.Map,
+) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < loaded.configs.items.len) {
+        if (!project_config.configNamePresent(first, loaded.configs.items[i].name)) {
+            i += 1;
+            continue;
+        }
+        var removed = loaded.configs.orderedRemove(i);
+        removed.deinit(alloc);
+    }
+    try project_config.expandProfileConfigs(alloc, &loaded.configs, &loaded.diagnostics, inherited);
+    try skipUnprintableNames(alloc, loaded);
+}
+
+fn skipUnprintableNames(alloc: Allocator, loaded: *NativeConfigs) Allocator.Error!void {
+    var i: usize = 0;
+    while (i < loaded.configs.items.len) {
+        const c = &loaded.configs.items[i];
+        if (text_utils.isTerminalSafe(c.name)) {
+            i += 1;
+            continue;
+        }
+        try loaded.diagnostics.ensureUnusedCapacity(alloc, 1);
+        const name = try alloc.dupe(u8, c.name);
+        errdefer alloc.free(name);
+        const mod_name = if (c.mod_name) |m| try alloc.dupe(u8, m) else null;
+        loaded.diagnostics.appendAssumeCapacity(.{ .profile = c.source != .workspace, .mod_name = mod_name, .server_name = name, .cause = .invalid_entry, .problem = .name });
+        var removed = loaded.configs.orderedRemove(i);
+        removed.deinit(alloc);
+    }
+}
+
+pub fn loadHost(
+    alloc: Allocator,
+    workspace_root: []const u8,
+    builtins: tool_dispatch.Registry,
+    extras: mcp_host.Extras,
+) !?*mcp_host.Host {
+    var loaded = try loadNativeConfigs(alloc, workspace_root);
+    defer loaded.deinit(alloc);
+    const home = io_mod.homeDir() orelse return null;
+    var inherited = try io_mod.cloneEnvironMap(alloc);
+    defer inherited.deinit();
+    try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
+    if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) return null;
+    if (extras.reuse) |h| reuse: {
+        var cloned_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
+        defer if (comptime !build_options.libfx) if (cloned_pins) |*p| p.deinit(h.gpa);
+        if (comptime !build_options.libfx) {
+            if (loaded.mod_pins) |*p| cloned_pins = p.clone(h.gpa, mods_mod.realModPinsOps()) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {
+                    debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s} reason=mod pins not copied", .{@errorName(err)});
+                    break :reuse;
+                },
+            };
+        }
+        if (h.reloadWithPins(
+            loaded.configs.items,
+            &inherited,
+            try renderNotes(alloc, loaded.diagnostics.items),
+            if (build_options.libfx) .{} else if (cloned_pins != null) &cloned_pins.? else null,
+            if (build_options.libfx) .{} else loaded.mods_root,
+        )) |_| return h else |err| {
+            debug_trace.logf("mcp", "MCP host not reloaded in place, starting a new one err={s}", .{@errorName(err)});
+        }
+    }
+    const notes = try renderNotes(alloc, loaded.diagnostics.items);
+    errdefer {
+        for (notes) |note| alloc.free(note);
+        alloc.free(notes);
+    }
+    const fx_home: ?[]u8 = profile_paths.rootDir(alloc, home) catch |err| blk: {
+        debug_trace.logf("mcp", "MCP servers run in this session reason=no fx home err={s}", .{@errorName(err)});
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        break :blk null;
+    };
+    defer if (fx_home) |path| alloc.free(path);
+    const h = try mcp_host.Host.create(alloc, io_mod.getIo(), loaded.configs.items, &inherited, .{
+        .client_version = build_options.app_version,
+        .credentials = .{ .detect = home },
+        .workspace_root = workspace_root,
+        .questions = extras.questions,
+        .notify = extras.notify,
+        .slash_commands = extras.slash_commands,
+        .idle_ms = mcp_host.idleMs(),
+        .share = if (fx_home) |path| .{ .fx_home = path } else null,
+        .mod_pins = if (build_options.libfx) .{} else if (loaded.mod_pins != null) &loaded.mod_pins.? else null,
+        .mods_root = if (build_options.libfx) .{} else loaded.mods_root,
+    }, builtins);
+    h.notes = notes;
+    return h;
+}
+
+pub fn renderNotes(alloc: Allocator, diagnostics: []const project_config.WorkspaceDiagnostic) ![]const []const u8 {
+    const notes = try alloc.alloc([]const u8, diagnostics.len);
+    var rendered: usize = 0;
+    errdefer {
+        for (notes[0..rendered]) |note| alloc.free(note);
+        alloc.free(notes);
+    }
+    for (diagnostics, notes) |diagnostic, *note| {
+        note.* = try project_config.renderWorkspaceDiagnostic(alloc, diagnostic);
+        rendered += 1;
+    }
+    return notes;
+}
+
+fn traceChoiceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
+    if (!debug_trace.isScopeEnabled("mcp")) return;
+    for (diagnostics) |diagnostic| {
         var name_buf: [256]u8 = undefined;
         debug_trace.logf(
             "mcp",
@@ -590,111 +296,10 @@ pub fn loadNativeConfigs(alloc: Allocator, workspace_root: []const u8) !NativeCo
             },
         );
     }
-
-    var workspace = try workspace_config.load(
-        alloc,
-        workspace_root,
-        .workspace,
-        choice_load.choices,
-    );
-    defer workspace.deinit(alloc);
-    traceWorkspaceDiagnostics(workspace.diagnostics.items);
-
-    var loaded: NativeConfigs = .{
-        .configs = try project_config.mergeNative(alloc, &profile, &workspace.configs),
-    };
-    profile.deinit(alloc);
-    loaded.diagnostics = workspace.diagnostics;
-    workspace.diagnostics = .empty;
-    return loaded;
-}
-
-pub fn loadRuntime(
-    alloc: Allocator,
-    workspace_root: []const u8,
-    elicitation_capabilities: elicitation.Capabilities,
-) !?*mcp_runtime.McpRuntime {
-    // MCP-v2 runs the servers instead (`loadHost`).
-    if (mcp_host.selected()) return null;
-    var loaded = try loadNativeConfigs(alloc, workspace_root);
-    defer loaded.deinit(alloc);
-    var runtime = try runtimeFromConfigs(alloc, &loaded.configs, elicitation_capabilities);
-    if (runtime == null and loaded.diagnostics.items.len > 0) {
-        runtime = try alloc.create(mcp_runtime.McpRuntime);
-        runtime.?.* = mcp_runtime.McpRuntime.initWithElicitation(
-            alloc,
-            elicitation_capabilities,
-        );
-    }
-    if (runtime) |value| {
-        value.takeWorkspaceDiagnostics(&loaded.diagnostics) catch |err| {
-            value.deinit();
-            alloc.destroy(value);
-            return err;
-        };
-    }
-    return runtime;
-}
-
-/// MCP-v2's host for the workspace when FX_MCP_ENGINE=v2 selects it,
-/// or null. Its servers start when the model first needs them.
-pub fn loadHost(
-    alloc: Allocator,
-    workspace_root: []const u8,
-    builtins: tool_dispatch.Registry,
-    extras: mcp_host.Extras,
-) !?*mcp_host.Host {
-    if (!mcp_host.selected()) return null;
-    var loaded = try loadNativeConfigs(alloc, workspace_root);
-    defer loaded.deinit(alloc);
-    const home = io_mod.homeDir() orelse return null;
-    // Read only while the host starts.
-    var inherited = try io_mod.cloneEnvironMap(alloc);
-    defer inherited.deinit();
-    try project_config.expandProfileConfigs(alloc, &loaded.configs, &loaded.diagnostics, &inherited);
-    // A host with no servers still carries the notes saying why.
-    if (loaded.configs.items.len == 0 and loaded.diagnostics.items.len == 0) return null;
-    const notes = try alloc.alloc([]const u8, loaded.diagnostics.items.len);
-    var rendered: usize = 0;
-    errdefer {
-        for (notes[0..rendered]) |note| alloc.free(note);
-        alloc.free(notes);
-    }
-    for (loaded.diagnostics.items, notes) |diagnostic, *note| {
-        note.* = try project_config.renderWorkspaceDiagnostic(alloc, diagnostic);
-        rendered += 1;
-    }
-    const h = try mcp_host.Host.create(alloc, io_mod.getIo(), loaded.configs.items, &inherited, .{
-        .client_version = build_options.app_version,
-        .credentials = .detect(alloc, home),
-        .questions = extras.questions,
-        .notify = extras.notify,
-    }, builtins);
-    h.notes = notes;
-    return h;
-}
-
-pub fn previewNativeWorkspaceAuthority(
-    alloc: Allocator,
-    workspace_root: []const u8,
-) ![][]u8 {
-    var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
-        if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("mcp", "workspace MCP authority unavailable err={s}", .{@errorName(err)});
-        return alloc.alloc([]u8, 0);
-    };
-    defer choice_load.deinit(alloc);
-    var workspace = try workspace_config.load(
-        alloc,
-        workspace_root,
-        .workspace,
-        choice_load.choices,
-    );
-    defer workspace.deinit(alloc);
-    return project_config.authorityNames(alloc, workspace.configs.items, .all);
 }
 
 fn traceWorkspaceDiagnostics(diagnostics: []const project_config.WorkspaceDiagnostic) void {
+    if (!debug_trace.isScopeEnabled("mcp")) return;
     for (diagnostics) |diagnostic| {
         var name_buf: [256]u8 = undefined;
         var variable_buf: [160]u8 = undefined;
@@ -724,7 +329,9 @@ pub fn inspectProfileConfig(
     const config_path = try configPathFromHome(alloc, home);
     defer alloc.free(config_path);
 
-    var document = loadProfileDocumentFromPath(alloc, config_path) catch |err| {
+    var skipped: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
+    defer freeDiagnostics(alloc, &skipped);
+    var document = loadProfileDocumentFromPath(alloc, config_path, &skipped) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .failed = err };
     };
@@ -741,11 +348,20 @@ pub fn inspectLocalConfig(
 ) error{OutOfMemory}!mcp_health.LocalConfigInspection {
     var profile: std.ArrayList(McpServerConfig) = .empty;
     defer freeConfigs(alloc, &profile);
+    var mod_configs: std.ArrayList(McpServerConfig) = .empty;
+    defer freeConfigs(alloc, &mod_configs);
+    var mod_pins: if (build_options.libfx) struct {} else ?mods_mod.ModPins = if (build_options.libfx) .{} else null;
+    defer if (comptime !build_options.libfx) if (mod_pins) |*p| p.deinit(alloc);
+    var mods_root: if (build_options.libfx) struct {} else ?[]u8 = if (build_options.libfx) .{} else null;
+    defer if (comptime !build_options.libfx) if (mods_root) |root| alloc.free(root);
+
+    var profile_notes: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
+    defer freeDiagnostics(alloc, &profile_notes);
     var profile_diagnostic: mcp_contract.ProfileConfigDiagnostic = .clear;
     if (io_mod.homeDir()) |home| {
         const config_path = try configPathFromHome(alloc, home);
         defer alloc.free(config_path);
-        var document = loadProfileDocumentFromPath(alloc, config_path) catch |err| {
+        var document = loadProfileDocumentFromPath(alloc, config_path, &profile_notes) catch |err| {
             if (err == error.OutOfMemory) return error.OutOfMemory;
             return emptyLocalInspection(alloc, .{ .failed = err }, @errorName(err));
         };
@@ -756,14 +372,20 @@ pub fn inspectLocalConfig(
             .clear;
         profile = document.configs;
         document.configs = .empty;
+        if (comptime !build_options.libfx) {
+            mod_configs = try loadModServersForProfile(alloc, home, profile.items, null, &mod_pins, &mods_root);
+        }
     }
 
     var choice_load = config_runtime.loadProjectMcpChoices(alloc, workspace_root) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
+        var empty_workspace: std.ArrayList(McpServerConfig) = .empty;
+        var fallback = project_config.mergeNativeWithMods(alloc, &profile, &mod_configs, &empty_workspace) catch return error.OutOfMemory;
+        defer freeConfigs(alloc, &fallback);
         return localInspectionFromConfigs(
             alloc,
-            profile.items,
-            &.{},
+            fallback.items,
+            profile_notes.items,
             profile_diagnostic,
             null,
         );
@@ -783,19 +405,29 @@ pub fn inspectLocalConfig(
         );
     };
     defer workspace.deinit(alloc);
-    var configs = project_config.mergeNative(
+    var configs = project_config.mergeNativeWithMods(
         alloc,
         &profile,
+        &mod_configs,
         &workspace.configs,
     ) catch return error.OutOfMemory;
     defer freeConfigs(alloc, &configs);
+    const notes = try alloc.alloc(project_config.WorkspaceDiagnostic, profile_notes.items.len + workspace.diagnostics.items.len);
+    defer alloc.free(notes);
+    @memcpy(notes[0..profile_notes.items.len], profile_notes.items);
+    @memcpy(notes[profile_notes.items.len..], workspace.diagnostics.items);
     return localInspectionFromConfigs(
         alloc,
         configs.items,
-        workspace.diagnostics.items,
+        notes,
         profile_diagnostic,
         null,
     );
+}
+
+fn freeDiagnostics(alloc: Allocator, notes: *std.ArrayList(project_config.WorkspaceDiagnostic)) void {
+    for (notes.items) |*note| note.deinit(alloc);
+    notes.deinit(alloc);
 }
 
 fn emptyLocalInspection(
@@ -827,10 +459,13 @@ fn localInspectionFromConfigs(
     }
     for (configs, 0..) |config, index| {
         var encoded_name = try text_utils.encodeTerminalSafe(alloc, config.name, 256);
+        errdefer encoded_name.deinit(alloc);
+        const mod_name = if (config.mod_name) |m| try alloc.dupe(u8, m) else null;
         servers[index] = .{
             .configured_name = encoded_name.bytes,
             .source = config.source,
             .scope = config.scope,
+            .mod_name = mod_name,
             .workspace_admission = config.workspace_admission,
             .required = config.required,
             .transport = config.transport,
@@ -846,8 +481,13 @@ fn localInspectionFromConfigs(
         alloc.free(issues);
     }
     for (diagnostics, 0..) |diagnostic, index| {
+        const message = try project_config.renderWorkspaceDiagnostic(alloc, diagnostic);
+        errdefer alloc.free(message);
+        const mod_name = if (diagnostic.mod_name) |m| try alloc.dupe(u8, m) else null;
         issues[index] = .{
-            .message = try project_config.renderWorkspaceDiagnostic(alloc, diagnostic),
+            .message = message,
+            .profile = diagnostic.profile,
+            .mod_name = mod_name,
         };
         issues_initialized += 1;
     }
@@ -861,178 +501,22 @@ fn localInspectionFromConfigs(
     };
 }
 
-fn runtimeFromConfigs(
-    alloc: Allocator,
-    configs: *std.ArrayList(McpServerConfig),
-    elicitation_capabilities: elicitation.Capabilities,
-) !?*mcp_runtime.McpRuntime {
-    if (configs.items.len == 0) return null;
-
-    const runtime = try alloc.create(mcp_runtime.McpRuntime);
-    errdefer alloc.destroy(runtime);
-    runtime.* = mcp_runtime.McpRuntime.initWithElicitation(alloc, elicitation_capabilities);
-    errdefer runtime.deinit();
-    while (configs.items.len > 0) {
-        var config = configs.orderedRemove(0);
-        runtime.addServer(config) catch |err| {
-            config.deinit(alloc);
-            return err;
-        };
-    }
-
-    return runtime;
-}
-
-pub fn loadConfigFromPath(alloc: Allocator, path: []const u8) !std.ArrayList(McpServerConfig) {
-    var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{}) catch |err| {
-        if (err == error.FileNotFound) return .empty;
-        logConfigFailure("open", path, err);
-        return err;
-    };
-    defer file.close(io_mod.getIo());
-
-    const json_text = io_mod.readFileToEnd(alloc, &file, 1024 * 1024) catch |err| {
+pub fn readProfile(alloc: Allocator, path: []const u8, skipped: ?*std.ArrayList(project_config.WorkspaceDiagnostic)) !std.ArrayList(McpServerConfig) {
+    const json_text = (config_file.read(alloc, path) catch |err| {
         logConfigFailure("read", path, err);
-        return err;
-    };
+        return switch (err) {
+            error.SymLinkLoop => error.McpConfigLinkLoop,
+            error.StreamTooLong => error.McpConfigTooLarge,
+            error.DurablePathUnsafe => error.McpConfigNotPlainFile,
+            else => err,
+        };
+    }) orelse return .empty;
     defer alloc.free(json_text);
 
-    return loadConfigFromJson(alloc, json_text) catch |err| {
+    return project_config.parseProfileServers(alloc, json_text, skipped) catch |err| {
         logConfigFailure("load", path, err);
         return err;
     };
-}
-
-fn addProfileServerToPath(
-    alloc: Allocator,
-    path: []const u8,
-    intent: command_provider_contract.AddIntent,
-) !?project_config.ProfileDiagnostic {
-    if (intent == .slack) return addSlackToPath(alloc, path);
-    const next = switch (intent) {
-        .slack => unreachable,
-        .local => |local| try configFromCommandParts(alloc, local.name, local.command, local.args),
-        .http => |http| blk: {
-            const owned_name = try alloc.dupe(u8, http.name);
-            errdefer alloc.free(owned_name);
-            const owned_url = try alloc.dupe(u8, http.url);
-            break :blk McpServerConfig{
-                .name = owned_name,
-                .transport = .http,
-                .url = owned_url,
-                .allow_stored_credentials = true,
-            };
-        },
-    };
-    return addOrReplaceServer(alloc, path, next);
-}
-
-fn addSlackToPath(alloc: Allocator, path: []const u8) !?project_config.ProfileDiagnostic {
-    var lock = try config_file.lockProfile(path);
-    defer lock.release();
-    var document = try loadProfileDocumentFromPath(alloc, path);
-    defer document.deinit(alloc);
-    if (!document.mutation_allowed) return error.McpConfigAmbiguousServerKey;
-    const endpoint = try slack_preset.endpoint_alloc(alloc);
-    defer alloc.free(endpoint);
-    for (document.configs.items) |*existing| {
-        if (!std.mem.eql(u8, existing.name, "slack")) continue;
-        if (existing.transport != .http or existing.url == null or
-            !std.mem.eql(u8, existing.url.?, endpoint) or
-            existing.headers.len > 0 or existing.header_env.len > 0 or existing.bearer_token_env != null)
-            return error.SlackConfigurationConflict;
-        if (existing.auth) |auth| {
-            if (auth.client_id) |id| {
-                if (!std.mem.eql(u8, id, slack_preset.client_id)) return error.SlackConfigurationConflict;
-            }
-            if (auth.resource != null or auth.issuer != null or auth.client_secret_env != null or auth.client_metadata_url != null)
-                return error.SlackConfigurationConflict;
-        }
-        if (existing.auth == null) existing.auth = .{};
-        if (existing.auth.?.client_id == null) existing.auth.?.client_id = try alloc.dupe(u8, slack_preset.client_id);
-        existing.enabled = true;
-        existing.allow_stored_credentials = true;
-        try saveConfigsToPath(alloc, path, document.configs.items);
-        return document.diagnostic;
-    }
-    var next = McpServerConfig{
-        .name = try alloc.dupe(u8, "slack"),
-        .transport = .http,
-        .allow_stored_credentials = true,
-    };
-    var owned = true;
-    errdefer if (owned) next.deinit(alloc);
-    next.url = try alloc.dupe(u8, endpoint);
-    next.auth = .{ .client_id = try alloc.dupe(u8, slack_preset.client_id) };
-    try document.configs.append(alloc, next);
-    owned = false;
-    try saveConfigsToPath(alloc, path, document.configs.items);
-    return document.diagnostic;
-}
-
-fn addOrReplaceServer(
-    alloc: Allocator,
-    path: []const u8,
-    next_value: McpServerConfig,
-) !?project_config.ProfileDiagnostic {
-    var next = next_value;
-    var moved = false;
-    errdefer if (!moved) next.deinit(alloc);
-
-    var lock = try config_file.lockProfile(path);
-    defer lock.release();
-    var document = try loadProfileDocumentFromPath(alloc, path);
-    defer document.deinit(alloc);
-    if (!document.mutation_allowed) return error.McpConfigAmbiguousServerKey;
-    const configs = &document.configs;
-    const warning = document.diagnostic;
-
-    for (configs.items) |*existing| {
-        if (!std.mem.eql(u8, existing.name, next.name)) continue;
-        existing.deinit(alloc);
-        existing.* = next;
-        moved = true;
-        try saveConfigsToPath(alloc, path, configs.items);
-        return warning;
-    }
-
-    try configs.append(alloc, next);
-    moved = true;
-    try saveConfigsToPath(alloc, path, configs.items);
-    return warning;
-}
-
-const ProfileRemoveFromPathResult = struct {
-    removed: bool,
-    warning: ?project_config.ProfileDiagnostic = null,
-};
-
-fn removeProfileServerFromPath(
-    alloc: Allocator,
-    path: []const u8,
-    name: []const u8,
-) !ProfileRemoveFromPathResult {
-    var lock = try config_file.lockProfile(path);
-    defer lock.release();
-    var document = try loadProfileDocumentFromPath(alloc, path);
-    defer document.deinit(alloc);
-    if (!document.mutation_allowed) return error.McpConfigAmbiguousServerKey;
-    const configs = &document.configs;
-    const warning = document.diagnostic;
-
-    for (configs.items, 0..) |config, i| {
-        if (!std.mem.eql(u8, config.name, name)) continue;
-        var removed = configs.orderedRemove(i);
-        removed.deinit(alloc);
-        try saveConfigsToPath(alloc, path, configs.items);
-        return .{ .removed = true, .warning = warning };
-    }
-
-    return .{ .removed = false, .warning = warning };
-}
-
-fn removeServerFromPath(alloc: Allocator, path: []const u8, name: []const u8) !bool {
-    return (try removeProfileServerFromPath(alloc, path, name)).removed;
 }
 
 fn loadConfigFromJson(alloc: Allocator, json_text: []const u8) !std.ArrayList(McpServerConfig) {
@@ -1042,21 +526,29 @@ fn loadConfigFromJson(alloc: Allocator, json_text: []const u8) !std.ArrayList(Mc
 fn loadProfileDocumentFromPath(
     alloc: Allocator,
     path: []const u8,
+    skipped: *std.ArrayList(project_config.WorkspaceDiagnostic),
 ) !project_config.ProfileParseResult {
-    var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{}) catch |err| {
-        if (err == error.FileNotFound) return .{};
-        return err;
-    };
-    defer file.close(io_mod.getIo());
-    const json_text = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
+    const json_text = (try config_file.read(alloc, path)) orelse return .{};
     defer alloc.free(json_text);
-    return project_config.parseProfileDocument(alloc, json_text);
-}
-
-fn saveConfigsToPath(alloc: Allocator, path: []const u8, configs: []const McpServerConfig) !void {
-    const json = try renderConfigJson(alloc, configs);
-    defer alloc.free(json);
-    try config_file.replaceProfile(alloc, path, json);
+    var notes: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
+    defer freeDiagnostics(alloc, &notes);
+    const document = try project_config.parseProfileDocument(alloc, json_text, &notes);
+    errdefer {
+        var unused = document;
+        unused.deinit(alloc);
+    }
+    try skipped.ensureUnusedCapacity(alloc, notes.items.len);
+    var rest: usize = 0;
+    for (notes.items) |note| {
+        if (note.cause == .invalid_entry) {
+            skipped.appendAssumeCapacity(note);
+        } else {
+            notes.items[rest] = note;
+            rest += 1;
+        }
+    }
+    notes.shrinkRetainingCapacity(rest);
+    return document;
 }
 
 fn freeConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void {
@@ -1082,180 +574,11 @@ noinline fn logConfigFailure(action: []const u8, path: []const u8, err: anyerror
     );
 }
 
-fn configFromCommandParts(
-    alloc: Allocator,
-    name: []const u8,
-    command: []const u8,
-    command_args: []const []const u8,
-) !McpServerConfig {
-    const args: [][]u8 = if (command_args.len > 0) try alloc.alloc([]u8, command_args.len) else &.{};
-    errdefer if (args.len > 0) alloc.free(args);
-
-    var parsed: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < parsed) : (i += 1) alloc.free(args[i]);
-    }
-
-    for (command_args, 0..) |arg, i| {
-        args[i] = try alloc.dupe(u8, arg);
-        parsed += 1;
-    }
-
-    const owned_command = try alloc.dupe(u8, command);
-    errdefer alloc.free(owned_command);
-
-    return .{
-        .name = try alloc.dupe(u8, name),
-        .source = .profile,
-        .scope = .profile,
-        .command = owned_command,
-        .args = args,
-        .enabled = true,
-    };
-}
-
-fn renderConfigJson(alloc: Allocator, configs: []const McpServerConfig) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-
-    try out.writer.writeAll("{\"mcp\":{");
-    for (configs, 0..) |config, i| {
-        if (i > 0) try out.writer.writeByte(',');
-        try std.json.Stringify.value(config.name, .{}, &out.writer);
-        try out.writer.writeAll(":{");
-
-        switch (config.transport) {
-            .stdio => {
-                try out.writer.writeAll("\"type\":\"local\",\"command\":[");
-                try std.json.Stringify.value(try config.stdioCommand(), .{}, &out.writer);
-                for (config.args) |arg| {
-                    try out.writer.writeByte(',');
-                    try std.json.Stringify.value(arg, .{}, &out.writer);
-                }
-                try out.writer.writeByte(']');
-            },
-            .sse => {
-                try out.writer.writeAll("\"type\":\"sse\",\"url\":");
-                try std.json.Stringify.value(try config.remoteUrl(), .{}, &out.writer);
-            },
-            .http => {
-                try out.writer.writeAll("\"type\":\"http\",\"url\":");
-                try std.json.Stringify.value(try config.remoteUrl(), .{}, &out.writer);
-            },
-        }
-
-        try out.writer.print(",\"enabled\":{s}", .{if (config.enabled) "true" else "false"});
-        if (config.required) try out.writer.writeAll(",\"required\":true");
-        if (config.transport == .stdio or
-            config.transport == .http or
-            config.transport == .sse)
-        {
-            try out.writer.print(
-                ",\"startup_timeout_ms\":{d},\"operation_timeout_ms\":{d}",
-                .{ config.startup_timeout_ms, config.operation_timeout_ms },
-            );
-        }
-        if (config.transport == .stdio) {
-            try out.writer.print(",\"restart_limit\":{d}", .{config.restart_limit});
-        }
-        if (config.headers.len > 0) {
-            try out.writer.writeAll(",\"headers\":{");
-            for (config.headers, 0..) |header, header_i| {
-                if (header_i > 0) try out.writer.writeByte(',');
-                try std.json.Stringify.value(header.name, .{}, &out.writer);
-                try out.writer.writeByte(':');
-                try std.json.Stringify.value(header.value, .{}, &out.writer);
-            }
-            try out.writer.writeByte('}');
-        }
-        if (config.header_env.len > 0) {
-            try out.writer.writeAll(",\"header_env\":{");
-            for (config.header_env, 0..) |ref, ref_i| {
-                if (ref_i > 0) try out.writer.writeByte(',');
-                try std.json.Stringify.value(ref.name, .{}, &out.writer);
-                try out.writer.writeByte(':');
-                try std.json.Stringify.value(ref.env, .{}, &out.writer);
-            }
-            try out.writer.writeByte('}');
-        }
-        if (config.bearer_token_env) |env_name| {
-            try out.writer.writeAll(",\"bearer_token_env\":");
-            try std.json.Stringify.value(env_name, .{}, &out.writer);
-        }
-        if (config.auth) |auth| {
-            try out.writer.writeAll(",\"oauth\":{");
-            var first_auth = true;
-            if (auth.resource) |field| try writeOptionalJsonField(&out.writer, &first_auth, "resource", field);
-            if (auth.issuer) |field| try writeOptionalJsonField(&out.writer, &first_auth, "issuer", field);
-            if (auth.client_id) |field| try writeOptionalJsonField(&out.writer, &first_auth, "client_id", field);
-            if (auth.client_secret_env) |field| try writeOptionalJsonField(&out.writer, &first_auth, "client_secret_env", field);
-            if (auth.client_metadata_url) |field| try writeOptionalJsonField(&out.writer, &first_auth, "client_metadata_url", field);
-            if (auth.scopes_configured or auth.scopes.len > 0) {
-                if (!first_auth) try out.writer.writeByte(',');
-                first_auth = false;
-                try out.writer.writeAll("\"scopes\":[");
-                for (auth.scopes, 0..) |scope, scope_i| {
-                    if (scope_i > 0) try out.writer.writeByte(',');
-                    try std.json.Stringify.value(scope, .{}, &out.writer);
-                }
-                try out.writer.writeByte(']');
-            }
-            if (auth.callback_port) |port| {
-                if (!first_auth) try out.writer.writeByte(',');
-                first_auth = false;
-                try out.writer.print("\"callback_port\":{d}", .{port});
-            }
-            try out.writer.writeByte('}');
-        }
-        if (config.env.len > 0) {
-            try out.writer.writeAll(",\"environment\":{");
-            for (config.env, 0..) |entry, env_i| {
-                if (env_i > 0) try out.writer.writeByte(',');
-                try std.json.Stringify.value(entry.key, .{}, &out.writer);
-                try out.writer.writeByte(':');
-                try std.json.Stringify.value(entry.value, .{}, &out.writer);
-            }
-            try out.writer.writeByte('}');
-        }
-        try out.writer.writeByte('}');
-    }
-    try out.writer.writeAll("}}");
-    return try out.toOwnedSlice();
-}
-
-fn writeOptionalJsonField(
-    writer: *std.Io.Writer,
-    first: *bool,
-    key: []const u8,
-    value: []const u8,
-) !void {
-    if (!first.*) try writer.writeByte(',');
-    first.* = false;
-    try std.json.Stringify.value(key, .{}, writer);
-    try writer.writeByte(':');
-    try std.json.Stringify.value(value, .{}, writer);
-}
-
-var stable_test_environ: ?*std.process.Environ.Map = null;
-
-fn stableEmptyTestEnviron() !*const std.process.Environ.Map {
-    if (stable_test_environ) |map| return map;
-
-    const alloc = std.heap.page_allocator;
-    const map = try alloc.create(std.process.Environ.Map);
-    map.* = std.process.Environ.Map.init(alloc);
-    stable_test_environ = map;
-    return map;
-}
-
 const TestHome = struct {
     alloc: Allocator,
     map: std.process.Environ.Map,
 
     fn install(alloc: Allocator, home: ?[]const u8) !*TestHome {
-        _ = try stableEmptyTestEnviron();
-
         const self = try alloc.create(TestHome);
         errdefer alloc.destroy(self);
 
@@ -1274,9 +597,7 @@ const TestHome = struct {
     }
 
     fn deinit(self: *TestHome) void {
-        if (stable_test_environ) |map| {
-            io_mod.setEnvironMap(map);
-        }
+        io_mod.resetEnvironForTest();
         self.map.deinit();
         const alloc = self.alloc;
         alloc.destroy(self);
@@ -1301,30 +622,6 @@ const ListFixture = struct {
     }
 };
 
-fn request(home: ?[]const u8, fixture: *ListFixture) CommandRequest {
-    return .{
-        .home = home,
-        .list_ctx = @ptrCast(fixture),
-        .summarize_servers = ListFixture.summary,
-        .list_servers_and_tools = ListFixture.list,
-    };
-}
-
-fn expectBlock(result: CommandResult, expected: []const u8) !void {
-    switch (result.display) {
-        .block => |text| try std.testing.expectEqualStrings(expected, text),
-        .line => return error.TestExpectedEqual,
-    }
-}
-
-fn expectLine(result: CommandResult, expected: []const u8, reload: bool) !void {
-    switch (result.display) {
-        .line => |text| try std.testing.expectEqualStrings(expected, text),
-        .block => return error.TestExpectedEqual,
-    }
-    try std.testing.expectEqual(reload, result.reload);
-}
-
 fn tmpRoot(alloc: Allocator, tmp: std.testing.TmpDir) ![]u8 {
     return io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
 }
@@ -1333,56 +630,82 @@ fn tmpPath(alloc: Allocator, root: []const u8, name: []const u8) ![]u8 {
     return std.Io.Dir.path.join(alloc, &.{ root, name });
 }
 
-test "saving MCP config replaces the file durably" {
-    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+test "a server whose name a terminal can't show is skipped with a note that escapes it" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
+    const json =
+        \\{"mcpServers":{"ok":{"command":"true"},"evil\u001b]0;x\u0007":{"command":"true"},"rtl\u202etxt":{"command":"true"},"caf\u00e9 two":{"command":"true"}}}
+    ;
+    var loaded: NativeConfigs = .{};
+    defer loaded.deinit(alloc);
+    loaded.configs = try project_config.parseProfileServers(alloc, json, &loaded.diagnostics);
+    try std.testing.expectEqual(@as(usize, 4), loaded.configs.items.len);
+    alloc.free(loaded.configs.items[0].name);
+    loaded.configs.items[0].name = try alloc.dupe(u8, "bad\xff");
 
-    const original = "{\"mcp\":{\"stale\":{\"command\":\"echo\"}}}";
-    try writeTempFile(&tmp, "home/.fx/mcp.json", original);
-    const path = try tmpDirPath(alloc, tmp.dir, "home/.fx/mcp.json");
-    defer alloc.free(path);
-
-    var fx_dir = try tmp.dir.openDir(io_mod.getIo(), "home/.fx", .{ .iterate = true });
-    defer fx_dir.close(io_mod.getIo());
-
-    // Seed a group-readable mode so the 0600 assertion below cannot pass just
-    // because the developer's umask already produced it.
-    {
-        var seed = try fx_dir.openFile(io_mod.getIo(), "mcp.json", .{ .mode = .read_write });
-        defer seed.close(io_mod.getIo());
-        try seed.setPermissions(io_mod.getIo(), std.Io.File.Permissions.fromMode(0o644));
+    try skipUnprintableNames(alloc, &loaded);
+    try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
+    try std.testing.expectEqualStrings("caf\u{e9} two", loaded.configs.items[0].name);
+    try std.testing.expectEqual(@as(usize, 3), loaded.diagnostics.items.len);
+    const expected = [_][]const u8{
+        "~/.fx/mcp.json server 'bad\\xff' was skipped: its name has a character fx won't print.",
+        "~/.fx/mcp.json server 'evil\\x1b]0;x\\x07' was skipped: its name has a character fx won't print.",
+        "~/.fx/mcp.json server 'rtl\\u{202e}txt' was skipped: its name has a character fx won't print.",
+    };
+    for (loaded.diagnostics.items, expected) |diagnostic, want| {
+        const note = try project_config.renderWorkspaceDiagnostic(alloc, diagnostic);
+        defer alloc.free(note);
+        try std.testing.expectEqualStrings(want, note);
     }
+}
 
-    // Hold the pre-save file open. A rename-over leaves this descriptor on the
-    // old, unlinked inode; an in-place truncate would empty it instead, which
-    // is the failure this save must not have.
-    var held = try fx_dir.openFile(io_mod.getIo(), "mcp.json", .{});
-    defer held.close(io_mod.getIo());
+test "the host runs the profile's servers composed: a bad entry skipped, ${VAR} expanded, an unprintable name and an unset variable skipped, a name the request holds left out, with a note for each" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"mcpServers":{"bad":{"type":"http","url":"http://example.com/mcp"},"good":{"command":"true","env":{"K":"${FX_COMPOSE_SET}"}},
+        \\"needs":{"command":"true","env":{"K":"${FX_COMPOSE_UNSET}"}},"mine":{"command":"true"},"evil\u001b[31m":{"command":"true"}}}
+    ;
+    var loaded: NativeConfigs = .{};
+    defer loaded.deinit(alloc);
+    loaded.configs = try project_config.parseProfileServers(alloc, json, &loaded.diagnostics);
+    var inherited: std.process.Environ.Map = .init(alloc);
+    defer inherited.deinit();
+    try inherited.put("FX_COMPOSE_SET", "expanded");
+    const first = [_]McpServerConfig{.{ .name = "mine", .command = "true" }};
 
-    try saveConfigsToPath(alloc, path, &.{});
+    try composeHostConfigs(alloc, &loaded, &first, &inherited);
 
-    const held_stat = try held.stat(io_mod.getIo());
-    try std.testing.expectEqual(@as(u64, 0), held_stat.nlink);
-    const held_bytes = try io_mod.readFileToEnd(alloc, &held, 4096);
-    defer alloc.free(held_bytes);
-    try std.testing.expectEqualStrings(original, held_bytes);
-
-    const written = try readFileForTest(alloc, path);
-    defer alloc.free(written);
-    try std.testing.expect(std.mem.find(u8, written, "stale") == null);
-
-    const stat = try fx_dir.statFile(io_mod.getIo(), "mcp.json", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o600), stat.permissions.toMode() & 0o777);
-
-    var it = fx_dir.iterate();
-    var entries: usize = 0;
-    while (try it.next(io_mod.getIo())) |entry| {
-        entries += 1;
-        try std.testing.expectEqualStrings("mcp.json", entry.name);
+    try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
+    try std.testing.expectEqualStrings("good", loaded.configs.items[0].name);
+    try std.testing.expectEqualStrings("K", loaded.configs.items[0].env[0].key);
+    try std.testing.expectEqualStrings("expanded", loaded.configs.items[0].env[0].value);
+    try std.testing.expectEqual(@as(usize, 3), loaded.diagnostics.items.len);
+    const notes = try renderNotes(alloc, loaded.diagnostics.items);
+    defer {
+        for (notes) |note| alloc.free(note);
+        alloc.free(notes);
     }
-    try std.testing.expectEqual(@as(usize, 1), entries);
+    try std.testing.expectEqualStrings("~/.fx/mcp.json server 'bad' was skipped: fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https.", notes[0]);
+    try std.testing.expect(std.mem.find(u8, notes[1], "'needs'") != null);
+    try std.testing.expect(std.mem.find(u8, notes[1], "FX_COMPOSE_UNSET") != null);
+    try std.testing.expectEqualStrings("~/.fx/mcp.json server 'evil\\x1b[31m' was skipped: its name has a character fx won't print.", notes[2]);
+}
+
+test "a profile server that fails to expand still shadows the project's server of the same name" {
+    const alloc = std.testing.allocator;
+    var loaded: NativeConfigs = .{};
+    defer loaded.deinit(alloc);
+    var profile = try project_config.parseProfileServers(alloc, "{\"mcpServers\":{\"web\":{\"command\":\"true\",\"env\":{\"K\":\"${FX_COMPOSE_UNSET}\"}}}}", &loaded.diagnostics);
+    var workspace = try project_config.parseWorkspaceJson(alloc, "{\"mcpServers\":{\"web\":{\"command\":\"false\"},\"other\":{\"command\":\"false\"}}}", .workspace, .{ .enable_all = true });
+    defer workspace.deinit(alloc);
+    try mergeNativeConfigs(alloc, &loaded, &profile, &workspace);
+    var inherited: std.process.Environ.Map = .init(alloc);
+    defer inherited.deinit();
+
+    try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
+
+    try std.testing.expectEqual(@as(usize, 1), loaded.configs.items.len);
+    try std.testing.expectEqualStrings("other", loaded.configs.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), loaded.diagnostics.items.len);
 }
 
 fn tmpDirPath(alloc: Allocator, dir: std.Io.Dir, sub_path: []const u8) ![]u8 {
@@ -1396,20 +719,6 @@ fn writeTempFile(tmp: *std.testing.TmpDir, sub_path: []const u8, content: []cons
     var file = try tmp.dir.createFile(io_mod.getIo(), sub_path, .{ .truncate = true });
     defer file.close(io_mod.getIo());
     try file.writeStreamingAll(io_mod.getIo(), content);
-}
-
-fn readFileForTest(alloc: Allocator, path: []const u8) ![]u8 {
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
-    defer file.close(io_mod.getIo());
-    return io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
-}
-
-test "built-in MCP runtime returns null when HOME is missing" {
-    const alloc = std.testing.allocator;
-    const home = try TestHome.install(alloc, null);
-    defer home.deinit();
-
-    try std.testing.expect(try loadRuntime(alloc, "/", .{}) == null);
 }
 
 test "MCP config diagnostic treats nonblocking profile states as clear" {
@@ -1453,22 +762,109 @@ test "MCP config diagnostic treats nonblocking profile states as clear" {
     }
 }
 
-test "MCP config diagnostic preserves the startup parser error" {
+fn inspectionOf(alloc: Allocator, tmp: *std.testing.TmpDir, profile: []const u8, project: ?[]const u8) !mcp_health.LocalConfigInspection {
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try writeTempFile(tmp, "home/.fx/mcp.json", profile);
+    if (project) |text| try writeTempFile(tmp, "workspace/.mcp.json", text);
+    const home = try tmpDirPath(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace_root = try tmpDirPath(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    return inspectLocalConfig(alloc, workspace_root);
+}
+
+fn expectServerNames(inspection: *const mcp_health.LocalConfigInspection, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, inspection.snapshot.servers.len);
+    for (expected, inspection.snapshot.servers) |name, server| try std.testing.expectEqualStrings(name, server.configured_name);
+}
+
+test "the inspection skips a bad profile entry with a note and still shows the good entry and the project's server" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    try writeTempFile(&tmp, "home/.fx/mcp.json", "{invalid json");
-    const home_path = try tmpDirPath(alloc, tmp.dir, "home");
-    defer alloc.free(home_path);
+    var inspection = try inspectionOf(alloc, &tmp,
+        \\{"mcp":{"bad":{"type":"http","url":"http://example.com/mcp"},"good":{"type":"http","url":"http://127.0.0.1:1/mcp"}}}
+    ,
+        \\{"mcpServers":{"project":{"type":"http","url":"http://127.0.0.1:2/mcp"}}}
+    );
+    defer inspection.deinit(alloc);
 
-    const test_home = try TestHome.install(alloc, home_path);
-    defer test_home.deinit();
+    try expectServerNames(&inspection, &.{ "good", "project" });
+    try std.testing.expect(inspection.inspection_error == null);
+    try std.testing.expect(inspection.profile_diagnostic == .clear);
+    try std.testing.expectEqual(@as(usize, 1), inspection.snapshot.configuration_issues.len);
+    const issue = inspection.snapshot.configuration_issues[0];
+    try std.testing.expect(issue.profile);
+    try std.testing.expectEqualStrings(
+        "~/.fx/mcp.json server 'bad' was skipped: fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https.",
+        issue.message,
+    );
+}
 
-    switch (try inspectProfileConfig(alloc)) {
-        .clear, .warning => return error.TestUnexpectedResult,
-        .failed => |err| try std.testing.expectEqual(error.McpConfigInvalidJson, err),
+test "a bad profile entry is noted before the project's notes, and a bad project entry is not marked as the profile's" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var inspection = try inspectionOf(alloc, &tmp,
+        \\{"mcp":{"bad":{"type":"http","url":"http://example.com/mcp"},"good":{"type":"http","url":"http://127.0.0.1:1/mcp"}}}
+    ,
+        \\{"mcpServers":{"odd":{"type":"http","url":"not a url"}}}
+    );
+    defer inspection.deinit(alloc);
+
+    try expectServerNames(&inspection, &.{"good"});
+    const issues = inspection.snapshot.configuration_issues;
+    try std.testing.expectEqual(@as(usize, 2), issues.len);
+    try std.testing.expect(issues[0].profile);
+    try std.testing.expect(std.mem.startsWith(u8, issues[0].message, "~/.fx/mcp.json server 'bad' was skipped"));
+    try std.testing.expect(!issues[1].profile);
+    try std.testing.expectEqualStrings(".mcp.json server 'odd' was skipped: its \"url\" isn't valid.", issues[1].message);
+}
+
+test "a misspelled key of the profile stays a warning and adds no issue, and the entries under the real key still show" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var inspection = try inspectionOf(
+        alloc,
+        &tmp,
+        \\{"mcp":{"good":{"type":"http","url":"http://127.0.0.1:1/mcp"}},"mcp_servers":{"typo":{"command":"x"}}}
+    ,
+        null,
+    );
+    defer inspection.deinit(alloc);
+
+    try expectServerNames(&inspection, &.{"good"});
+    try std.testing.expectEqual(@as(usize, 0), inspection.snapshot.configuration_issues.len);
+    switch (inspection.profile_diagnostic) {
+        .warning => |warning| try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_server_key, warning.cause),
+        else => return error.TestExpectedWarning,
     }
-    try std.testing.expectError(error.McpConfigInvalidJson, loadRuntime(alloc, "/", .{}));
+}
+
+test "a profile that is not JSON still fails the inspection with its error, and the profile diagnostic says a bad entry is no failure" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var inspection = try inspectionOf(alloc, &tmp, "{ nope", null);
+    defer inspection.deinit(alloc);
+    try std.testing.expectEqualStrings("McpConfigInvalidJson", inspection.inspection_error orelse return error.TestExpectedError);
+    try expectServerNames(&inspection, &.{});
+
+    var other = std.testing.tmpDir(.{});
+    defer other.cleanup();
+    try other.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeTempFile(&other, "home/.fx/mcp.json",
+        \\{"mcp":{"bad":{"type":"http","url":"http://example.com/mcp"}}}
+    );
+    const home = try tmpDirPath(alloc, other.dir, "home");
+    defer alloc.free(home);
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    try std.testing.expect(try inspectProfileConfig(alloc) == .clear);
 }
 
 test "MCP config diagnostic propagates allocation failure" {
@@ -1532,612 +928,81 @@ test "workspace MCP loading expands command args environment and HTTP headers" {
     try std.testing.expectEqualStrings("Bearer secret-value", remote.headers[0].value);
 }
 
-test "workspace MCP missing environment variable is actionable and secret free" {
+test "fx mcp approve saves the approval of a project server" {
     const alloc = std.testing.allocator;
+    const mcp_verbs = @import("../core/mcp_host/verbs.zig");
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
     try writeTempFile(&tmp, "workspace/.mcp.json",
-        \\{"mcpServers":{"secure":{"type":"http","url":"https://example.test/mcp","headers":{"X-MCP-Token":"secret-prefix-${MCP_REQUIRED_TOKEN}"}}}}
+        \\{"mcpServers":{"fixture":{"command":"fixture-server"}}}
     );
+    const home = try tmpDirPath(alloc, tmp.dir, "home");
+    defer alloc.free(home);
     const workspace_root = try tmpDirPath(alloc, tmp.dir, "workspace");
     defer alloc.free(workspace_root);
-    const settings = try alloc.print(
-        "{{\"workspaces\":{{\"{s}\":{{\"enableAllProjectMcpServers\":true}}}}}}",
-        .{workspace_root},
-    );
-    defer alloc.free(settings);
-    try writeTempFile(&tmp, "home/.fx/settings.json", settings);
-    const home_path = try tmpDirPath(alloc, tmp.dir, "home");
-    defer alloc.free(home_path);
-    const environment = try TestHome.install(alloc, home_path);
-    defer environment.deinit();
+    const test_home = try TestHome.install(alloc, home);
+    defer test_home.deinit();
+    try test_home.map.put("FX_DISABLE_KEYCHAIN", "1");
 
-    const runtime = try loadRuntime(alloc, workspace_root, .{}) orelse
-        return error.TestUnexpectedResult;
-    defer {
-        runtime.deinit();
-        alloc.destroy(runtime);
-    }
-    const listing = try runtime.listServersAndTools(alloc);
-    defer alloc.free(listing);
+    const Hosts = struct {
+        workspace_root: []const u8,
 
-    try std.testing.expect(std.mem.find(u8, listing, ".mcp.json") != null);
-    try std.testing.expect(std.mem.find(u8, listing, "secure") != null);
-    try std.testing.expect(std.mem.find(u8, listing, "MCP_REQUIRED_TOKEN") != null);
-    try std.testing.expect(std.mem.find(u8, listing, "http_header") != null);
-    try std.testing.expect(std.mem.find(u8, listing, "secret-prefix") == null);
-}
-
-test "built-in MCP runtime loads disabled configured servers without spawning" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try writeTempFile(&tmp, "home/.fx/mcp.json",
-        \\{"mcp":{"noop":{"type":"local","command":["node","server.js"],"enabled":false}}}
-    );
-    const home_path = try tmpDirPath(alloc, tmp.dir, "home");
-    defer alloc.free(home_path);
-
-    const home = try TestHome.install(alloc, home_path);
-    defer home.deinit();
-
-    const runtime = try loadRuntime(alloc, "/", .{}) orelse return error.TestUnexpectedResult;
-    defer {
-        runtime.deinit();
-        alloc.destroy(runtime);
-    }
-    runtime.connectAll(builtin_tools.registry);
-
-    try std.testing.expectEqual(@as(usize, 1), runtime.servers.items.len);
-    try std.testing.expectEqual(mcp_runtime.ServerState.disabled, runtime.servers.items[0].state.load(.acquire));
-    try std.testing.expectEqualStrings("noop", runtime.servers.items[0].config.name);
-}
-
-test "built-in MCP runtime loading leaves enabled servers disconnected" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try writeTempFile(&tmp, "home/.fx/mcp.json",
-        \\{"mcp":{"pending":{"type":"local","command":["false"],"enabled":true}}}
-    );
-    const home_path = try tmpDirPath(alloc, tmp.dir, "home");
-    defer alloc.free(home_path);
-
-    const home = try TestHome.install(alloc, home_path);
-    defer home.deinit();
-
-    const runtime = try loadRuntime(alloc, "/", .{}) orelse return error.TestUnexpectedResult;
-    defer {
-        runtime.deinit();
-        alloc.destroy(runtime);
-    }
-
-    try std.testing.expectEqual(@as(usize, 1), runtime.servers.items.len);
-    try std.testing.expectEqual(mcp_runtime.ServerState.disconnected, runtime.servers.items[0].state.load(.acquire));
-}
-
-test "built-in MCP runtime config transfer cleans its unvisited suffix on append failure" {
-    const alloc = testing_allocator.no_resize;
-    var configs = try loadConfigFromJson(alloc,
-        \\{"mcp":{"first":{"type":"local","command":["node"],"enabled":false},"second":{"type":"local","command":["node"],"environment":{"TOKEN":"value"},"enabled":false}}}
-    );
-    defer freeConfigs(alloc, &configs);
-
-    var failing = std.testing.FailingAllocator.init(
-        alloc,
-        .{ .fail_index = 1 },
-    );
-    try std.testing.expectError(
-        error.OutOfMemory,
-        runtimeFromConfigs(failing.allocator(), &configs, .{}),
-    );
-    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
-    try std.testing.expectEqualStrings("second", configs.items[0].name);
-}
-
-test "built-in MCP runtime reserves active registry names" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const shell_server =
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"method":"server/discover"'*)
-        \\      printf '%s\n' '{"jsonrpc":"2.0","id":0,"error":{"code":-32601,"message":"Method not found"}}'
-        \\      ;;
-        \\    *'"method":"initialize"'*)
-        \\      printf '%s\n' '{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}},"serverInfo":{"name":"shell","version":"0"}}}'
-        \\      ;;
-        \\    *'"method":"notifications/initialized"'*)
-        \\      ;;
-        \\    *'"method":"tools/list"'*)
-        \\      printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"tool","description":"Collision fixture","inputSchema":{"type":"object","properties":{}}}]}}'
-        \\      ;;
-        \\    *)
-        \\      exit 3
-        \\      ;;
-        \\  esac
-        \\done
-    ;
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    const home_path = try tmpDirPath(alloc, tmp.dir, "home");
-    defer alloc.free(home_path);
-    const config_path = try configPathFromHome(alloc, home_path);
-    defer alloc.free(config_path);
-
-    const args = [_][]const u8{ "-c", shell_server };
-    const configs = [_]McpServerConfig{.{
-        .name = "select",
-        .command = "sh",
-        .args = args[0..],
-    }};
-    try saveConfigsToPath(alloc, config_path, configs[0..]);
-
-    const home = try TestHome.install(alloc, home_path);
-    defer home.deinit();
-
-    const runtime = try loadRuntime(alloc, "/", .{}) orelse return error.TestUnexpectedResult;
-    defer {
-        runtime.deinit();
-        alloc.destroy(runtime);
-    }
-    runtime.connectAll(builtin_tools.registry);
-
-    try std.testing.expectEqual(@as(usize, 1), runtime.servers.items.len);
-    try std.testing.expectEqual(mcp_runtime.ServerState.ready, runtime.servers.items[0].state.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 1), runtime.servers.items[0].tool_catalog.tools.items.len);
-    try std.testing.expectEqualStrings("mcp_select_tool_2", runtime.servers.items[0].tool_catalog.tools.items[0].prefixed_name);
-}
-
-test "built-in MCP command handles list path and reload requests" {
-    const alloc = std.testing.allocator;
-    var fixture = ListFixture{ .text = "No MCP servers configured.\n" };
-
-    var list_result = try handleCommand(alloc, "", request(null, &fixture));
-    defer list_result.deinit(alloc);
-    try expectBlock(
-        list_result,
-        "MCP: no servers configured. Use /mcp add <name> <command> [args...].",
-    );
-    try std.testing.expectEqual(@as(usize, 1), fixture.summary_calls);
-    try std.testing.expectEqual(@as(usize, 0), fixture.calls);
-    try std.testing.expect(!list_result.reload);
-
-    var details = try handleCommand(alloc, "list", request(null, &fixture));
-    defer details.deinit(alloc);
-    try expectBlock(details, "No MCP servers configured.\n");
-    try std.testing.expectEqual(@as(usize, 1), fixture.calls);
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const expected_path = try configPathFromHome(alloc, home);
-    defer alloc.free(expected_path);
-
-    var path_result = try handleCommand(alloc, "path", request(home, &fixture));
-    defer path_result.deinit(alloc);
-    try expectLine(path_result, expected_path, false);
-
-    var reload_result = try handleCommand(alloc, "reload", request(home, &fixture));
-    defer reload_result.deinit(alloc);
-    try expectLine(reload_result, "Evaluating trusted profile MCP configuration.", true);
-}
-
-test "built-in MCP feature commands require exact servers and preserve typed values" {
-    const alloc = std.testing.allocator;
-    const Fixture = struct {
-        calls: usize = 0,
-
-        fn list(_: *anyopaque, allocator: Allocator) ![]u8 {
-            return allocator.dupe(u8, "servers\n");
+        fn get(context: *anyopaque, notify: ?mcp_verbs.Notify) anyerror!?*mcp_host.Host {
+            const self: *@This() = @ptrCast(@alignCast(context));
+            return loadHost(std.testing.allocator, self.workspace_root, @import("tools.zig").registry, .{ .notify = notify });
         }
 
-        fn read(raw: *anyopaque, allocator: Allocator, server: []const u8, uri: []const u8) ![]u8 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            try std.testing.expectEqualStrings("server-a", server);
-            try std.testing.expectEqualStrings("git+ssh://host/repo?ref=main#README", uri);
-            return allocator.dupe(u8, "resource\n");
+        fn release(_: *anyopaque, h: *mcp_host.Host) void {
+            h.destroy();
         }
 
-        fn get(raw: *anyopaque, allocator: Allocator, server: []const u8, name: []const u8, arguments: []const u8) ![]u8 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            try std.testing.expectEqualStrings("server-b", server);
-            try std.testing.expectEqualStrings("shared", name);
-            try std.testing.expectEqualStrings("{\"tone\":\"very brief\"}", arguments);
-            return allocator.dupe(u8, "prompt\n");
-        }
-
-        fn complete(raw: *anyopaque, allocator: Allocator, server: []const u8, name: []const u8, argument: []const u8, value: []const u8) ![]u8 {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.calls += 1;
-            try std.testing.expectEqualStrings("server-b", server);
-            try std.testing.expectEqualStrings("shared", name);
-            try std.testing.expectEqualStrings("tone", argument);
-            try std.testing.expectEqualStrings("very brief", value);
-            return allocator.dupe(u8, "completion\n");
-        }
+        fn changed(_: *anyopaque) void {}
     };
-    var fixture = Fixture{};
-    const feature_request = CommandRequest{
-        .home = null,
-        .list_ctx = @ptrCast(&fixture),
-        .list_servers_and_tools = Fixture.list,
-        .feature_ctx = @ptrCast(&fixture),
-        .read_resource = Fixture.read,
-        .get_prompt = Fixture.get,
-        .complete_prompt = Fixture.complete,
-    };
+    var hosts: Hosts = .{ .workspace_root = workspace_root };
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    var err: std.Io.Writer.Allocating = .init(alloc);
+    defer err.deinit();
 
-    var resource = try handleCommand(
-        alloc,
-        "resource read server-a git+ssh://host/repo?ref=main#README",
-        feature_request,
-    );
-    defer resource.deinit(alloc);
-    try expectBlock(resource, "resource\n");
+    const code = mcp_verbs.run(.{
+        .gpa = alloc,
+        .out = &out.writer,
+        .err = &err.writer,
+        .surface = .cli,
+        .home = home,
+        .workspace_root = workspace_root,
+        .hosts = .{ .context = &hosts, .get = Hosts.get, .release = Hosts.release, .changed = Hosts.changed },
+    }, &.{ "approve", "fixture" });
+    try std.testing.expectEqualStrings("", err.written());
+    try std.testing.expectEqualStrings("Approved fixture, which runs: fixture-server\n", out.written());
+    try std.testing.expectEqual(@as(u8, 0), code);
 
-    var prompt = try handleCommand(
-        alloc,
-        "prompt get server-b shared {\"tone\":\"very brief\"}",
-        feature_request,
-    );
-    defer prompt.deinit(alloc);
-    try expectBlock(prompt, "prompt\n");
-
-    var completion = try handleCommand(
-        alloc,
-        "prompt complete server-b shared tone very brief",
-        feature_request,
-    );
-    defer completion.deinit(alloc);
-    try expectBlock(completion, "completion\n");
-
-    var ambiguous = try handleCommand(alloc, "prompt get shared", feature_request);
-    defer ambiguous.deinit(alloc);
-    try expectLine(
-        ambiguous,
-        "usage: /mcp prompt get <server> <name> [arguments-json]",
-        false,
-    );
-    try std.testing.expectEqual(@as(usize, 3), fixture.calls);
+    var choices = try config_runtime.loadProjectMcpChoices(alloc, workspace_root);
+    defer choices.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), choices.choices.approved.len);
+    try std.testing.expectEqualStrings("fixture", choices.choices.approved[0]);
 }
 
-test "built-in MCP command mutates profile config and requests reload after save and remove" {
-    const alloc = std.testing.allocator;
-    var fixture = ListFixture{ .text = "" };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const config_path = try configPathFromHome(alloc, home);
-    defer alloc.free(config_path);
-
-    var add_result = try handleCommand(alloc, "add fs node server.js", request(home, &fixture));
-    defer add_result.deinit(alloc);
-    try expectLine(add_result, "Saved MCP server 'fs'.", true);
-
-    var configs = try loadConfigFromPath(alloc, config_path);
-    defer freeConfigs(alloc, &configs);
-    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
-    try std.testing.expectEqualStrings("fs", configs.items[0].name);
-    try std.testing.expectEqualStrings("node", try configs.items[0].stdioCommand());
-    try std.testing.expectEqualStrings("server.js", configs.items[0].args[0]);
-
-    var remove_result = try handleCommand(alloc, "remove fs", request(home, &fixture));
-    defer remove_result.deinit(alloc);
-    try expectLine(remove_result, "Removed MCP server 'fs'.", true);
-
-    var missing_result = try handleCommand(alloc, "remove fs", request(home, &fixture));
-    defer missing_result.deinit(alloc);
-    try expectLine(missing_result, "MCP server 'fs' not found.", false);
-}
-
-test "built-in MCP command adds a remote HTTP server and preserves local add" {
-    const alloc = std.testing.allocator;
-    var fixture = ListFixture{ .text = "" };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const config_path = try configPathFromHome(alloc, home);
-    defer alloc.free(config_path);
-
-    var remote = try handleCommand(
-        alloc,
-        "add --transport http prisma https://mcp.prisma.io/mcp",
-        request(home, &fixture),
-    );
-    defer remote.deinit(alloc);
-    try expectLine(remote, "Saved MCP server 'prisma'.", true);
-
-    var local = try handleCommand(
-        alloc,
-        "add files node server.js",
-        request(home, &fixture),
-    );
-    defer local.deinit(alloc);
-    try expectLine(local, "Saved MCP server 'files'.", true);
-
-    var configs = try loadConfigFromPath(alloc, config_path);
-    defer freeConfigs(alloc, &configs);
-    try std.testing.expectEqual(@as(usize, 2), configs.items.len);
-    try std.testing.expectEqualStrings("prisma", configs.items[0].name);
-    try std.testing.expectEqual(McpTransport.http, configs.items[0].transport);
-    try std.testing.expectEqualStrings(
-        "https://mcp.prisma.io/mcp",
-        try configs.items[0].remoteUrl(),
-    );
-    try std.testing.expectEqualStrings("files", configs.items[1].name);
-    try std.testing.expectEqual(McpTransport.stdio, configs.items[1].transport);
-    try std.testing.expectEqualStrings("node", try configs.items[1].stdioCommand());
-    try std.testing.expectEqualStrings("server.js", configs.items[1].args[0]);
-}
-
-test "built-in MCP command rejects invalid remote add forms without mutation" {
-    const alloc = std.testing.allocator;
-    var fixture = ListFixture{ .text = "" };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const config_path = try configPathFromHome(alloc, home);
-    defer alloc.free(config_path);
-
-    for ([_][]const u8{
-        "add --transport http prisma",
-        "add --transport sse prisma https://mcp.prisma.io/mcp",
-        "add --transport http prisma https://mcp.prisma.io/mcp extra",
-    }) |command| {
-        var result = try handleCommand(alloc, command, request(home, &fixture));
-        defer result.deinit(alloc);
-        try expectLine(
-            result,
-            add_usage,
-            false,
-        );
-    }
-
-    var configs = try loadConfigFromPath(alloc, config_path);
-    defer freeConfigs(alloc, &configs);
-    try std.testing.expectEqual(@as(usize, 0), configs.items.len);
-}
-
-test "saving MCP config refuses a symlinked target" {
-    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+test "a profile config fx can't read fails with an error named for the file" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const root = try tmpDirPath(alloc, tmp.dir, ".");
+    defer alloc.free(root);
 
-    const external = "{\"mcp\":{\"fs\":{\"command\":\"node\"}}}";
-    try writeTempFile(&tmp, "home/external.json", external);
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const external_path = try tmpDirPath(alloc, tmp.dir, "home/external.json");
-    defer alloc.free(external_path);
-    try tmp.dir.symLink(io_mod.getIo(), external_path, "home/.fx/mcp.json", .{ .is_directory = false });
+    try tmp.dir.symLink(io_mod.getIo(), "loop.json", "loop.json", .{ .is_directory = false });
+    const loop = try std.Io.Dir.path.join(alloc, &.{ root, "loop.json" });
+    defer alloc.free(loop);
+    try std.testing.expectError(error.McpConfigLinkLoop, readProfile(alloc, loop, null));
 
-    const path = try std.Io.Dir.path.join(alloc, &.{ std.Io.Dir.path.dirname(external_path).?, ".fx", "mcp.json" });
-    defer alloc.free(path);
-
-    // The durable helper refuses a target that is not a plain private file, so
-    // a symlinked config fails the save rather than writing through the link.
-    try std.testing.expectError(error.DurablePathUnsafe, saveConfigsToPath(alloc, path, &.{}));
-
-    const untouched = try readFileForTest(alloc, external_path);
-    defer alloc.free(untouched);
-    try std.testing.expectEqualStrings(external, untouched);
-}
-
-test "built-in MCP command reports a failed save instead of a missing server" {
-    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var fixture = ListFixture{ .text = "" };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try writeTempFile(&tmp, "home/external.json", "{\"mcp\":{\"fs\":{\"command\":\"node\"}}}");
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const external_path = try tmpDirPath(alloc, tmp.dir, "home/external.json");
-    defer alloc.free(external_path);
-    try tmp.dir.symLink(io_mod.getIo(), external_path, "home/.fx/mcp.json", .{ .is_directory = false });
-
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-
-    // The server loads through the symlink, so this is a real entry whose
-    // removal cannot be persisted. It must not be reported as missing.
-    var result = try handleCommand(alloc, "remove fs", request(home, &fixture));
-    defer result.deinit(alloc);
-    try expectLine(result, "Failed to remove MCP server 'fs': DurablePathUnsafe.", false);
-}
-
-test "adding an MCP server creates the profile directory privately" {
-    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
-    const alloc = std.testing.allocator;
-    var fixture = ListFixture{ .text = "" };
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-
-    var result = try handleCommand(alloc, "add fs node server.js", request(home, &fixture));
-    defer result.deinit(alloc);
-    try expectLine(result, "Saved MCP server 'fs'.", true);
-
-    const dir_stat = try tmp.dir.statFile(io_mod.getIo(), "home/.fx", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o700), dir_stat.permissions.toMode() & 0o777);
-    const file_stat = try tmp.dir.statFile(io_mod.getIo(), "home/.fx/mcp.json", .{ .follow_symlinks = false });
-    try std.testing.expectEqual(@as(u32, 0o600), file_stat.permissions.toMode() & 0o777);
-}
-
-test "built-in MCP command preserves usage and missing-home notices" {
-    const alloc = std.testing.allocator;
-    var fixture = ListFixture{ .text = "" };
-
-    var no_home = try handleCommand(alloc, "path", request(null, &fixture));
-    defer no_home.deinit(alloc);
-    try expectLine(no_home, "HOME is not available.", false);
-
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-
-    var add_usage_result = try handleCommand(alloc, "add server", request(home, &fixture));
-    defer add_usage_result.deinit(alloc);
-    try expectLine(add_usage_result, add_usage, false);
-
-    var generic_usage = try handleCommand(alloc, "wat", request(home, &fixture));
-    defer generic_usage.deinit(alloc);
-    try expectLine(
-        generic_usage,
-        "usage: /mcp [list|resource|prompt|add|remove|path|reload|auth|logout|trust]",
-        false,
-    );
-}
-
-test "MCP auth requires explicit browser confirmation and logout stays non-secret" {
-    const Fixture = struct {
-        validation_calls: usize = 0,
-        auth_calls: usize = 0,
-        logout_calls: usize = 0,
-        logout_busy: bool = false,
-        logout_repaired_entries: usize = 0,
-
-        fn list(_: *anyopaque, alloc: Allocator) ![]u8 {
-            return alloc.dupe(u8, "");
-        }
-
-        fn authenticate(
-            raw: *anyopaque,
-            name: []const u8,
-        ) !command_provider_contract.AuthenticationStart {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.auth_calls += 1;
-            if (std.mem.eql(u8, name, "busy")) return .busy;
-            try std.testing.expectEqualStrings("remote", name);
-            return .started;
-        }
-
-        fn validate(raw: *anyopaque, name: []const u8) !void {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            self.validation_calls += 1;
-            if (std.mem.eql(u8, name, "local")) {
-                return error.McpAuthenticationNotRemote;
-            }
-            if (!std.mem.eql(u8, name, "busy")) {
-                try std.testing.expectEqualStrings("remote", name);
-            }
-        }
-
-        fn logout(
-            raw: *anyopaque,
-            name: []const u8,
-        ) !command_provider_contract.LogoutResult {
-            const self: *@This() = @ptrCast(@alignCast(raw));
-            try std.testing.expectEqualStrings("remote", name);
-            self.logout_calls += 1;
-            if (self.logout_busy) return .{ .busy = true };
-            return .{
-                .removed = true,
-                .repaired_entries = self.logout_repaired_entries,
-            };
-        }
-    };
-    const alloc = std.testing.allocator;
-    var fixture = Fixture{};
-    const command_request = CommandRequest{
-        .home = "/tmp",
-        .list_ctx = @ptrCast(&fixture),
-        .list_servers_and_tools = Fixture.list,
-        .auth_ctx = @ptrCast(&fixture),
-        .validate_authentication_server = Fixture.validate,
-        .authenticate_server = Fixture.authenticate,
-        .logout_server = Fixture.logout,
-    };
-
-    var prompt = try handleCommand(alloc, "auth remote", command_request);
-    defer prompt.deinit(alloc);
-    try expectLine(
-        prompt,
-        "Run /mcp auth remote --open to confirm opening your browser.",
-        false,
-    );
-    try std.testing.expectEqual(@as(usize, 1), fixture.validation_calls);
-    try std.testing.expectEqual(@as(usize, 0), fixture.auth_calls);
-
-    var started = try handleCommand(
-        alloc,
-        "auth remote --open",
-        command_request,
-    );
-    defer started.deinit(alloc);
-    try expectLine(
-        started,
-        "Waiting for MCP authentication for 'remote'. You can continue using fx while the browser flow completes.",
-        false,
-    );
-    try std.testing.expectEqual(@as(usize, 2), fixture.validation_calls);
-    try std.testing.expectEqual(@as(usize, 1), fixture.auth_calls);
-
-    var busy = try handleCommand(
-        alloc,
-        "auth busy --open",
-        command_request,
-    );
-    defer busy.deinit(alloc);
-    try expectLine(
-        busy,
-        "MCP authentication for 'busy' is already in progress or MCP configuration is reloading.",
-        false,
-    );
-    try std.testing.expectEqual(@as(usize, 3), fixture.validation_calls);
-    try std.testing.expectEqual(@as(usize, 2), fixture.auth_calls);
-
-    var local = try handleCommand(alloc, "auth local", command_request);
-    defer local.deinit(alloc);
-    try expectLine(
-        local,
-        "MCP authentication for 'local' failed: McpAuthenticationNotRemote.",
-        false,
-    );
-    try std.testing.expectEqual(@as(usize, 4), fixture.validation_calls);
-    try std.testing.expectEqual(@as(usize, 2), fixture.auth_calls);
-
-    fixture.logout_busy = true;
-    var logout_busy = try handleCommand(alloc, "logout remote", command_request);
-    defer logout_busy.deinit(alloc);
-    try expectLine(
-        logout_busy,
-        "MCP authentication for 'remote' is still in progress. Wait for it to finish before logging out.",
-        false,
-    );
-    fixture.logout_busy = false;
-
-    var logged_out = try handleCommand(alloc, "logout remote", command_request);
-    defer logged_out.deinit(alloc);
-    try expectLine(logged_out, "Logged out of MCP server 'remote'.", false);
-    try std.testing.expectEqual(@as(usize, 2), fixture.logout_calls);
-
-    fixture.logout_repaired_entries = 2;
-    var repaired = try handleCommand(alloc, "logout remote", command_request);
-    defer repaired.deinit(alloc);
-    try expectLine(
-        repaired,
-        "Logged out of MCP server 'remote'. Removed 2 unreadable MCP credential entries.",
-        false,
-    );
+    const big = try alloc.alloc(u8, 1024 * 1024 + 1);
+    defer alloc.free(big);
+    @memset(big, ' ');
+    try writeTempFile(&tmp, "big.json", big);
+    const big_path = try std.Io.Dir.path.join(alloc, &.{ root, "big.json" });
+    defer alloc.free(big_path);
+    try std.testing.expectError(error.McpConfigTooLarge, readProfile(alloc, big_path, null));
 }
 
 test "loadConfigFromJson parses canonical local config with command array" {
@@ -2204,7 +1069,7 @@ test "loadConfigFromJson parses stdio type as stdio" {
     try std.testing.expectEqualStrings("node", try configs.items[0].stdioCommand());
 }
 
-test "profile required policy defaults optional and roundtrips canonically" {
+test "profile required policy defaults to optional" {
     const alloc = std.testing.allocator;
     var configs = try loadConfigFromJson(
         alloc,
@@ -2217,15 +1082,20 @@ test "profile required policy defaults optional and roundtrips canonically" {
     try std.testing.expect(required_config.required);
     try std.testing.expectEqual(mcp_contract.ConfigSource.profile, optional_config.source);
     try std.testing.expectEqual(mcp_contract.ConfigScope.profile, optional_config.scope);
+}
 
-    const rendered = try renderConfigJson(alloc, configs.items);
-    defer alloc.free(rendered);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, rendered, "\"required\":true"));
-
-    var reparsed = try loadConfigFromJson(alloc, rendered);
-    defer freeConfigs(alloc, &reparsed);
-    try std.testing.expect(!findConfig(reparsed.items, "optional").?.required);
-    try std.testing.expect(findConfig(reparsed.items, "required").?.required);
+test "an edit keeps a server's \"shared\": false, and leaves the default unwritten" {
+    const alloc = std.testing.allocator;
+    const before =
+        \\{"mcp":{"own":{"command":["node"],"shared":false}}}
+    ;
+    const after = try config_file.add(alloc, .profile, before, "added", .{ .stdio = .{ .command = "node" } });
+    defer alloc.free(after);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, after, "\"shared\": false"));
+    var configs = try loadConfigFromJson(alloc, after);
+    defer freeConfigs(alloc, &configs);
+    try std.testing.expect(!findConfig(configs.items, "own").?.shared);
+    try std.testing.expect(findConfig(configs.items, "added").?.shared);
 }
 
 test "profile config reports invalid required policy" {
@@ -2365,7 +1235,7 @@ test "profile config rejects a mixed set containing invalid client metadata URLs
 
 test "profile config reports literal authorization secrets" {
     try std.testing.expectError(
-        error.McpConfigInvalidHeaders,
+        error.McpConfigAuthorizationHeader,
         loadConfigFromJson(std.testing.allocator,
             \\{"mcp":{"unsafe":{"type":"http","url":"https://api.example.com/mcp","headers":{"Authorization":"Bearer secret-value"}}}}
         ),
@@ -2407,7 +1277,7 @@ test "loadConfigFromJson parses mixed stdio and sse configs" {
     try std.testing.expectEqualStrings("remote", configs.items[1].name);
 }
 
-test "save and reload preserves mixed stdio and sse configs" {
+test "a profile file with stdio and sse servers loads their transports, commands, urls and enabled flags" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2417,14 +1287,11 @@ test "save and reload preserves mixed stdio and sse configs" {
     const path = try tmpPath(alloc, root, "mcp.json");
     defer alloc.free(path);
 
-    var configs = try loadConfigFromJson(alloc,
+    try writeTempFile(&tmp, "mcp.json",
         \\{"mcp":{"local":{"type":"local","command":["node","server.js"],"enabled":false},"remote":{"type":"sse","url":"https://mcp.example.com","enabled":true}}}
     );
-    defer freeConfigs(alloc, &configs);
 
-    try saveConfigsToPath(alloc, path, configs.items);
-
-    var reloaded = try loadConfigFromPath(alloc, path);
+    var reloaded = try readProfile(alloc, path, null);
     defer freeConfigs(alloc, &reloaded);
 
     try std.testing.expectEqual(@as(usize, 2), reloaded.items.len);
@@ -2435,7 +1302,7 @@ test "save and reload preserves mixed stdio and sse configs" {
     try std.testing.expectEqualStrings("https://mcp.example.com", try reloaded.items[1].remoteUrl());
 }
 
-test "save and reload preserves HTTP identity and headers" {
+test "a profile file with an http server loads its identity and headers" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2445,20 +1312,11 @@ test "save and reload preserves HTTP identity and headers" {
     const path = try tmpPath(alloc, root, "mcp.json");
     defer alloc.free(path);
 
-    var configs = try loadConfigFromJson(alloc,
+    try writeTempFile(&tmp, "mcp.json",
         \\{"mcp":{"local":{"type":"local","command":["node"]},"remote":{"type":"http","url":"https://api.example.com/mcp","headers":{"X-Workspace":"one"}}}}
     );
-    defer freeConfigs(alloc, &configs);
 
-    try saveConfigsToPath(alloc, path, configs.items);
-
-    const rendered = try readFileForTest(alloc, path);
-    defer alloc.free(rendered);
-    try std.testing.expect(std.mem.find(u8, rendered, "\"type\":\"http\"") != null);
-    try std.testing.expect(std.mem.find(u8, rendered, "\"type\":\"sse\"") == null);
-    try std.testing.expect(std.mem.find(u8, rendered, "\"X-Workspace\":\"one\"") != null);
-
-    var reloaded = try loadConfigFromPath(alloc, path);
+    var reloaded = try readProfile(alloc, path, null);
     defer freeConfigs(alloc, &reloaded);
     try std.testing.expectEqual(@as(usize, 2), reloaded.items.len);
     try std.testing.expectEqual(McpTransport.http, reloaded.items[1].transport);
@@ -2504,7 +1362,7 @@ test "loadConfigFromJson reports non-string environment values" {
     );
 }
 
-test "stdio lifecycle policy parses defaults and roundtrips explicit values" {
+test "stdio lifecycle policy parses defaults and explicit values" {
     const alloc = std.testing.allocator;
     var defaults = try loadConfigFromJson(
         alloc,
@@ -2532,12 +1390,6 @@ test "stdio lifecycle policy parses defaults and roundtrips explicit values" {
     try std.testing.expectEqual(@as(u32, 125), explicit.items[0].startup_timeout_ms);
     try std.testing.expectEqual(@as(u32, 250), explicit.items[0].operation_timeout_ms);
     try std.testing.expectEqual(@as(u8, 2), explicit.items[0].restart_limit);
-
-    const rendered = try renderConfigJson(alloc, explicit.items);
-    defer alloc.free(rendered);
-    try std.testing.expect(std.mem.find(u8, rendered, "\"startup_timeout_ms\":125") != null);
-    try std.testing.expect(std.mem.find(u8, rendered, "\"operation_timeout_ms\":250") != null);
-    try std.testing.expect(std.mem.find(u8, rendered, "\"restart_limit\":2") != null);
 }
 
 test "invalid stdio lifecycle policy reports its field" {
@@ -2553,114 +1405,261 @@ test "invalid stdio lifecycle policy reports its field" {
     }
 }
 
-test "addProfileServerToPath roundtrips local replacement and remove" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const path = try configPathFromHome(alloc, home);
-    defer alloc.free(path);
-
-    _ = try addProfileServerToPath(
-        alloc,
-        path,
-        try command_provider_contract.parseAddIntent(&.{ "everything", "npx", "-y", "@modelcontextprotocol/server-everything" }),
-    );
-
-    var configs = try loadConfigFromPath(alloc, path);
-    defer freeConfigs(alloc, &configs);
-    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
-    try std.testing.expectEqualStrings("everything", configs.items[0].name);
-    try std.testing.expectEqualStrings("npx", try configs.items[0].stdioCommand());
-
-    _ = try addProfileServerToPath(
-        alloc,
-        path,
-        try command_provider_contract.parseAddIntent(&.{ "everything", "node", "server.js" }),
-    );
-
-    var replaced = try loadConfigFromPath(alloc, path);
-    defer freeConfigs(alloc, &replaced);
-    try std.testing.expectEqual(@as(usize, 1), replaced.items.len);
-    try std.testing.expectEqualStrings("node", try replaced.items[0].stdioCommand());
-    try std.testing.expectEqualStrings("server.js", replaced.items[0].args[0]);
-
-    try std.testing.expect(try removeServerFromPath(alloc, path, "everything"));
-
-    var after = try loadConfigFromPath(alloc, path);
-    defer freeConfigs(alloc, &after);
-    try std.testing.expectEqual(@as(usize, 0), after.items.len);
-}
-
-test "profile mutation preserves canonical files with suspicious sibling maps" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
-    defer alloc.free(home);
-    const path = try configPathFromHome(alloc, home);
-    defer alloc.free(path);
-    const original =
-        "{\"mcp\":{\"canonical\":{\"command\":\"one\"}},\"MCP-Servers\":{\"shadow\":{\"command\":\"two\"}},\"metadata\":{\"owner\":\"team\"}}";
-    try tmp.dir.writeFile(io_mod.getIo(), .{
-        .sub_path = "home/.fx/mcp.json",
-        .data = original,
-    });
-
-    try std.testing.expectError(
-        error.McpConfigAmbiguousServerKey,
-        addProfileServerToPath(
-            alloc,
-            path,
-            try command_provider_contract.parseAddIntent(&.{ "new", "node" }),
-        ),
-    );
-
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
-    defer file.close(io_mod.getIo());
-    const after = try io_mod.readFileToEnd(alloc, &file, 1024 * 1024);
-    defer alloc.free(after);
-    try std.testing.expectEqualStrings(original, after);
-}
-
-test "MCP add intent rejects invalid server names" {
-    for ([_][]const u8{ "", "bad/name", "bad name", "bad.name" }) |name| {
-        try std.testing.expectError(
-            error.McpInvalidServerName,
-            command_provider_contract.parseAddIntent(&.{ name, "node" }),
-        );
-    }
-}
-
-test "removeServerFromPath remains permissive for odd legacy names" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-
-    const root = try tmpRoot(alloc, tmp);
-    defer alloc.free(root);
-    const path = try tmpPath(alloc, root, "mcp.json");
-    defer alloc.free(path);
-
-    var configs = try loadConfigFromJson(alloc,
-        \\{"mcp":{"legacy/name":{"type":"local","command":["node"]}}}
-    );
-    defer freeConfigs(alloc, &configs);
-    try saveConfigsToPath(alloc, path, configs.items);
-
-    try std.testing.expect(try removeServerFromPath(alloc, path, "legacy/name"));
-
-    var after = try loadConfigFromPath(alloc, path);
-    defer freeConfigs(alloc, &after);
-    try std.testing.expectEqual(@as(usize, 0), after.items.len);
-}
-
 test "freeConfigs accepts an empty ArrayList" {
     const alloc = std.testing.allocator;
     var configs: std.ArrayList(McpServerConfig) = .empty;
     freeConfigs(alloc, &configs);
+}
+
+test "loadNativeConfigs and inspectLocalConfig merge profile, mods, and project in order with clash and missing env notes" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+    try tmp.dir.createDirPath(io, "src-beta");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+    const beta_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-beta");
+    defer alloc.free(beta_src);
+
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.fx/mcp.json",
+        .data = "{\"mcp\":{\"win_prof\":{\"command\":\"prof-cmd\"}}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "workspace/.mcp.json",
+        .data = "{\"mcpServers\":{\"win_mod\":{\"command\":\"proj-cmd\"},\"proj_only\":{\"command\":\"only-cmd\"}}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"win_prof\":{\"command\":\"alpha-prof\"},\"win_mod\":{\"command\":\"bin/srv\"},\"clash\":{\"command\":\"bin/c1\"},\"needs_env\":{\"command\":\"node\",\"args\":[\"${FX_MISSING_MOD_ENV}\"]}}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-beta/mod.json",
+        .data = "{\"name\":\"beta\",\"version\":\"1.0.0\",\"mcp\":{\"clash\":{\"command\":\"bin/c2\"}}}",
+    });
+
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "beta", beta_src));
+
+    var loaded = try loadNativeConfigs(alloc, workspace);
+    defer loaded.deinit(alloc);
+
+    var inherited = std.process.Environ.Map.init(alloc);
+    defer inherited.deinit();
+    try composeHostConfigs(alloc, &loaded, &.{}, &inherited);
+
+    try std.testing.expectEqual(@as(usize, 3), loaded.configs.items.len);
+    try std.testing.expectEqualStrings("win_prof", loaded.configs.items[0].name);
+    try std.testing.expectEqual(mcp_contract.ConfigSource.profile, loaded.configs.items[0].source);
+    try std.testing.expectEqualStrings("win_mod", loaded.configs.items[1].name);
+    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, loaded.configs.items[1].source);
+    try std.testing.expectEqualStrings("alpha", loaded.configs.items[1].mod_name.?);
+    try std.testing.expect(std.mem.find(u8, loaded.configs.items[1].command.?, "/.store/alpha-") != null);
+    try std.testing.expectEqualStrings("proj_only", loaded.configs.items[2].name);
+    try std.testing.expectEqual(mcp_contract.ConfigSource.workspace, loaded.configs.items[2].source);
+
+    const notes = try renderNotes(alloc, loaded.diagnostics.items);
+    defer {
+        for (notes) |note| alloc.free(note);
+        alloc.free(notes);
+    }
+    var saw_clash = false;
+    var saw_missing_env = false;
+    for (notes) |note| {
+        if (std.mem.find(u8, note, "MCP server 'clash' is defined by multiple mods (alpha, beta), so neither loads.") != null) saw_clash = true;
+        if (std.mem.find(u8, note, "mods/alpha/mod.json server 'needs_env' field argument requires environment variable 'FX_MISSING_MOD_ENV'") != null) saw_missing_env = true;
+    }
+    try std.testing.expect(saw_clash);
+    try std.testing.expect(saw_missing_env);
+
+    var inspected = try inspectLocalConfig(alloc, workspace);
+    defer inspected.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 4), inspected.snapshot.servers.len);
+    try std.testing.expectEqual(@as(usize, 0), inspected.snapshot.configuration_issues.len);
+}
+
+test "a broken mod MCP manifest in the store skips only that mod and keeps profile servers" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-bad");
+    try tmp.dir.createDirPath(io, "src-good");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const bad_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-bad");
+    defer alloc.free(bad_src);
+    const good_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-good");
+    defer alloc.free(good_src);
+
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "home/.fx/mcp.json",
+        .data = "{\"mcp\":{\"prof_srv\":{\"command\":\"prof-cmd\"}}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-bad/mod.json",
+        .data = "{\"name\":\"badmod\",\"version\":\"1.0.0\",\"mcp\":{\"badsrv\":{\"command\":\"node\"}}}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-good/mod.json",
+        .data = "{\"name\":\"goodmod\",\"version\":\"1.0.0\",\"mcp\":{\"goodsrv\":{\"command\":\"node\"}}}",
+    });
+
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "badmod", bad_src));
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "goodmod", good_src));
+
+    var bad_link_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var mods_d = try std.Io.Dir.cwd().openDir(io, mods_dir, .{});
+    defer mods_d.close(io);
+    const target_len = try mods_d.readLink(io, "badmod", &bad_link_buf);
+    var bad_store_dir = try mods_d.openDir(io, bad_link_buf[0..target_len], .{});
+    defer bad_store_dir.close(io);
+    try bad_store_dir.writeFile(io, .{
+        .sub_path = "mod.json",
+        .data = "{\"name\":\"badmod\",\"version\":\"1.0.0\",\"mcp\":{\"badsrv\":{\"command\":\"../outside\"}}}",
+    });
+
+    var loaded = try loadNativeConfigs(alloc, workspace);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), loaded.configs.items.len);
+    try std.testing.expectEqualStrings("prof_srv", loaded.configs.items[0].name);
+    try std.testing.expectEqualStrings("goodsrv", loaded.configs.items[1].name);
+}
+
+test "loadHost reuse when last mod server is removed clears pins so host stop collects the version" {
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.fx/mods");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.createDirPath(io, "src-alpha");
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const mods_dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/mods");
+    defer alloc.free(mods_dir);
+    const alpha_src = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "src-alpha");
+    defer alloc.free(alpha_src);
+
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    const server_body = "const rl = require('readline').createInterface({ input: process.stdin });\n" ++
+        "rl.on('line', (line) => { const m = JSON.parse(line); if (m.method === 'initialize') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-11-25', capabilities: { tools: {} }, serverInfo: { name: 'a', version: '1' } } }) + '\\n'); else if (m.method === 'tools/list') process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: m.id, result: { tools: [] } }) + '\\n'); });\n";
+    try tmp.dir.writeFile(io, .{ .sub_path = "src-alpha/srv.js", .data = server_body });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "src-alpha/mod.json",
+        .data = "{\"name\":\"alpha\",\"version\":\"1.0.0\",\"mcp\":{\"modsrv\":{\"command\":[\"node\",\"srv.js\"]}}}",
+    });
+
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.add(alloc, mods_dir, "alpha", alpha_src));
+
+    const store_path = try std.Io.Dir.path.join(alloc, &.{ mods_dir, ".store" });
+    defer alloc.free(store_path);
+    const pins_path = try std.Io.Dir.path.join(alloc, &.{ mods_dir, ".locks", "pins" });
+    defer alloc.free(pins_path);
+
+    const h = (try loadHost(alloc, workspace, @import("tools.zig").registry, .{})) orelse return error.TestExpectedNonNull;
+    var tools_arena = std.heap.ArenaAllocator.init(alloc);
+    defer tools_arena.deinit();
+    _ = try h.runtime.tools(tools_arena.allocator(), "modsrv", null);
+
+    try std.testing.expectEqual(mods_mod.Outcome.ok, try mods_mod.remove(alloc, mods_dir, "alpha"));
+
+    const next = try loadHost(alloc, workspace, @import("tools.zig").registry, .{ .reuse = h });
+    try std.testing.expect(next == null);
+
+    var store_dir = try std.Io.Dir.cwd().openDir(io, store_path, .{ .iterate = true });
+    defer store_dir.close(io);
+    var pins_dir = try std.Io.Dir.cwd().openDir(io, pins_path, .{ .iterate = true });
+    defer pins_dir.close(io);
+
+    var tools_after = std.heap.ArenaAllocator.init(alloc);
+    defer tools_after.deinit();
+    const res_after = try h.runtime.tools(tools_after.allocator(), "modsrv", null);
+    try std.testing.expect(res_after == .tools);
+
+    h.retire();
+    h.destroy();
+
+    var collected = false;
+    for (0..100) |_| {
+        var store_count: usize = 0;
+        var sit = store_dir.iterate();
+        while (try sit.next(io)) |_| store_count += 1;
+        var pin_count: usize = 0;
+        var pit = pins_dir.iterate();
+        while (try pit.next(io)) |_| pin_count += 1;
+        if (store_count == 0 and pin_count == 0) {
+            collected = true;
+            break;
+        }
+        io_mod.sleep(20 * std.time.ns_per_ms);
+    }
+    try std.testing.expect(collected);
+}
+
+test "traceChoiceDiagnostics emits lines only when mcp scope is enabled" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+    defer alloc.free(trace_path);
+
+    const diagnostics = [_]project_config.WorkspaceDiagnostic{.{
+        .cause = .approved_rejected_overlap,
+        .server_name = @constCast("overlap-srv"),
+    }};
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+
+    traceChoiceDiagnostics(&diagnostics);
+
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "paint");
+    traceChoiceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const filtered_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(filtered_trace);
+    try std.testing.expectEqualStrings("", filtered_trace);
+
+    debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "mcp");
+    traceChoiceDiagnostics(&diagnostics);
+    debug_trace.shutdown();
+    const enabled_trace = try tmp.dir.readFileAlloc(std.testing.io, "trace.log", alloc, .limited(1 << 16));
+    defer alloc.free(enabled_trace);
+    try std.testing.expect(std.mem.find(u8, enabled_trace, "[mcp] workspace MCP choice diagnostic cause=approved_rejected_overlap server=overlap-srv") != null);
 }

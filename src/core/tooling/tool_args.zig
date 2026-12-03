@@ -1,9 +1,9 @@
 const std = @import("std");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const json_depth = @import("../shared/json_depth.zig");
 
 pub fn parseToolArgsObject(alloc: std.mem.Allocator, args_json: []const u8) !std.json.ObjectMap {
     const parsed = try std.json.parseFromSlice(std.json.Value, alloc, args_json, .{});
-    // The returned object map is backed by the parse allocation; callers should
-    // use an arena or allocator lifetime that outlives all borrowed values.
     if (parsed.value != .object) return error.InvalidToolArguments;
     return parsed.value.object;
 }
@@ -12,15 +12,43 @@ pub fn normalizeCompositeObjectValue(
     alloc: std.mem.Allocator,
     value: *std.json.Value,
 ) !void {
+    return normalizeCompositeValue(alloc, value, .object);
+}
+
+pub fn normalizeCompositeArrayValue(
+    alloc: std.mem.Allocator,
+    value: *std.json.Value,
+) !void {
+    return normalizeCompositeValue(alloc, value, .array);
+}
+
+fn normalizeCompositeValue(
+    alloc: std.mem.Allocator,
+    value: *std.json.Value,
+    kind: std.meta.Tag(std.json.Value),
+) !void {
     if (value.* != .string) return;
+    if (json_depth.exceeds(value.string)) return error.InvalidCompositeArgument;
     const decoded = try std.json.parseFromSliceLeaky(
         std.json.Value,
         alloc,
         value.string,
         .{ .allocate = .alloc_always },
     );
-    if (decoded != .object) return error.InvalidCompositeArgument;
+    if (std.meta.activeTag(decoded) != kind) return error.InvalidCompositeArgument;
     value.* = decoded;
+}
+
+pub fn unwrapRequest(alloc: std.mem.Allocator, args: std.json.ObjectMap) std.mem.Allocator.Error!?std.json.ObjectMap {
+    var request = args.get("request") orelse return args;
+    normalizeCompositeObjectValue(alloc, &request) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    return switch (request) {
+        .object => |object| object,
+        else => null,
+    };
 }
 
 pub fn requiredStringArg(args: std.json.ObjectMap, key: []const u8) ![]const u8 {
@@ -35,15 +63,18 @@ pub fn optionalStringArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 
     return value.string;
 }
 
-/// Tool schemas that require every field tell the model to send null for the
-/// fields its selected action does not use. Models routinely serialize that null
-/// as the literal text "null", so readers treat it as the absence it expresses.
 pub fn isNullPlaceholderText(text: []const u8) bool {
     return std.ascii.eqlIgnoreCase(std.mem.trim(u8, text, &std.ascii.whitespace), "null");
 }
 
-/// Reads an optional string argument from a schema whose unused fields arrive as
-/// nulls, so textual null placeholders read as absent instead of as a value.
+pub fn isEmptyArgumentValue(value: std.json.Value) bool {
+    return switch (value) {
+        .bool => |flag| !flag,
+        .string => |text| text.len == 0,
+        else => false,
+    };
+}
+
 pub fn nullablePlaceholderStringArg(args: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const text = optionalStringArg(args, key) orelse return null;
     if (isNullPlaceholderText(text)) return null;
@@ -61,6 +92,60 @@ pub fn optionalIntArg(args: std.json.ObjectMap, key: []const u8) ?i64 {
     if (value != .integer) return null;
     return value.integer;
 }
+
+pub const ArgsDecoder = struct {
+    alloc: std.mem.Allocator,
+    scratch: std.mem.Allocator,
+    tool: []const u8,
+    failure: ?[]u8 = null,
+
+    const Error = std.mem.Allocator.Error || error{InvalidArguments};
+
+    pub fn parse(self: *ArgsDecoder, args_json: []const u8) Error!std.json.Parsed(std.json.Value) {
+        var parsed = std.json.parseFromSlice(std.json.Value, self.scratch, args_json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return self.fail("{s} arguments must be valid JSON", .{self.tool}),
+        };
+        errdefer parsed.deinit();
+        if (parsed.value != .object) return self.fail("{s} arguments must be an object", .{self.tool});
+        return parsed;
+    }
+
+    pub fn requiredString(self: *ArgsDecoder, args: std.json.ObjectMap, key: []const u8) Error![]const u8 {
+        const value = args.get(key) orelse return self.fail("{s} requires string field \"{s}\"", .{ self.tool, key });
+        if (value != .string) return self.stringFailure(key);
+        return value.string;
+    }
+
+    pub fn optionalString(self: *ArgsDecoder, args: std.json.ObjectMap, key: []const u8) Error!?[]const u8 {
+        const value = args.get(key) orelse return null;
+        return switch (value) {
+            .null => null,
+            .string => |text| text,
+            else => self.stringFailure(key),
+        };
+    }
+
+    fn stringFailure(self: *ArgsDecoder, key: []const u8) Error {
+        return self.fail("{s} field \"{s}\" must be a string", .{ self.tool, key });
+    }
+
+    fn fail(self: *ArgsDecoder, comptime fmt: []const u8, args: anytype) Error {
+        self.failure = try self.alloc.print(fmt, args);
+        return error.InvalidArguments;
+    }
+
+    pub fn takeFailure(self: *ArgsDecoder, err: Error) std.mem.Allocator.Error![]u8 {
+        return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            error.InvalidArguments => {
+                const failure = self.failure.?;
+                self.failure = null;
+                return failure;
+            },
+        };
+    }
+};
 
 test "parseToolArgsObject parses object roots" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -131,6 +216,21 @@ test "null placeholder reads treat textual nulls as absent" {
     try std.testing.expectEqualStrings("null", optionalStringArg(args, "cwd").?);
 }
 
+test "only an empty string or false counts as an empty argument value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const args = try parseToolArgsObject(
+        arena_state.allocator(),
+        "{\"empty\":\"\",\"off\":false,\"space\":\" \",\"on\":true,\"zero\":0,\"none\":null,\"list\":[],\"object\":{}}",
+    );
+
+    try std.testing.expect(isEmptyArgumentValue(args.get("empty").?));
+    try std.testing.expect(isEmptyArgumentValue(args.get("off").?));
+    for ([_][]const u8{ "space", "on", "zero", "none", "list", "object" }) |name| {
+        try std.testing.expect(!isEmptyArgumentValue(args.get(name).?));
+    }
+}
+
 test "composite object normalization preserves objects and decodes JSON strings" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -152,4 +252,173 @@ test "composite object normalization preserves objects and decodes JSON strings"
         error.InvalidCompositeArgument,
         normalizeCompositeObjectValue(arena, &invalid),
     );
+}
+
+test "composite array normalization preserves arrays and decodes JSON strings" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var array = try std.json.parseFromSliceLeaky(std.json.Value, arena, "[1,2]", .{});
+    try normalizeCompositeArrayValue(arena, &array);
+    try std.testing.expectEqual(@as(usize, 2), array.array.items.len);
+
+    var encoded = std.json.Value{ .string = "[{\"question\":\"Q\"}]" };
+    try normalizeCompositeArrayValue(arena, &encoded);
+    try std.testing.expectEqualStrings("Q", encoded.array.items[0].object.get("question").?.string);
+
+    var number = std.json.Value{ .integer = 3 };
+    try normalizeCompositeArrayValue(arena, &number);
+    try std.testing.expectEqual(@as(i64, 3), number.integer);
+
+    var object_text = std.json.Value{ .string = "{}" };
+    try std.testing.expectError(
+        error.InvalidCompositeArgument,
+        normalizeCompositeArrayValue(arena, &object_text),
+    );
+    var not_json = std.json.Value{ .string = "not json" };
+    try std.testing.expectError(
+        error.SyntaxError,
+        normalizeCompositeArrayValue(arena, &not_json),
+    );
+}
+
+fn nestedText(arena: std.mem.Allocator, opener: []const u8, inner: []const u8, closer: []const u8, levels: usize) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (0..levels) |_| try out.writer.writeAll(opener);
+    try out.writer.writeAll(inner);
+    for (0..levels) |_| try out.writer.writeAll(closer);
+    return out.written();
+}
+
+test "a request wrapper is read as an object or as JSON text of one" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const read = struct {
+        fn wrapper(alloc: std.mem.Allocator, args_json: []const u8) !?std.json.ObjectMap {
+            const args = try std.json.parseFromSliceLeaky(std.json.Value, alloc, args_json, .{});
+            return unwrapRequest(alloc, args.object);
+        }
+    }.wrapper;
+
+    const flat = (try read(arena, "{\"action\":\"run\"}")).?;
+    try std.testing.expectEqualStrings("run", flat.get("action").?.string);
+    const object = (try read(arena, "{\"request\":{\"action\":\"run\"}}")).?;
+    try std.testing.expectEqualStrings("run", object.get("action").?.string);
+    const text = (try read(arena, "{\"request\":\"{\\\"action\\\":\\\"run\\\"}\"}")).?;
+    try std.testing.expectEqualStrings("run", text.get("action").?.string);
+
+    const twice = try std.json.Stringify.valueAlloc(arena, "{\"action\":\"run\"}", .{});
+    const deep = try nestedText(arena, "{\"a\":", "1", "}", json_depth.max_depth + 1);
+    for ([_][]const u8{ "[1]", "x", "null", "", twice, deep }) |request_text| {
+        const args_json = try std.json.Stringify.valueAlloc(arena, .{ .request = request_text }, .{});
+        try std.testing.expect(try read(arena, args_json) == null);
+    }
+    try std.testing.expect(try read(arena, "{\"request\":[1]}") == null);
+    try std.testing.expect(try read(arena, "{\"request\":null}") == null);
+}
+
+test "composite normalization refuses text nested deeper than tool input may be" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var deepest_object = std.json.Value{ .string = try nestedText(arena, "{\"a\":", "1", "}", json_depth.max_depth) };
+    try normalizeCompositeObjectValue(arena, &deepest_object);
+    try std.testing.expect(deepest_object == .object);
+    var deepest_array = std.json.Value{ .string = try nestedText(arena, "[", "1", "]", json_depth.max_depth) };
+    try normalizeCompositeArrayValue(arena, &deepest_array);
+    try std.testing.expect(deepest_array == .array);
+
+    for ([_]usize{ json_depth.max_depth + 1, 300 }) |levels| {
+        var object = std.json.Value{ .string = try nestedText(arena, "{\"a\":", "1", "}", levels) };
+        try std.testing.expectError(error.InvalidCompositeArgument, normalizeCompositeObjectValue(arena, &object));
+        var array = std.json.Value{ .string = try nestedText(arena, "[", "1", "]", levels) };
+        try std.testing.expectError(error.InvalidCompositeArgument, normalizeCompositeArrayValue(arena, &array));
+    }
+}
+
+fn expectDecoderFailure(expected: []const u8, comptime read: fn (*ArgsDecoder, std.json.ObjectMap) ArgsDecoder.Error!void, args_json: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
+    var parsed = decoder.parse(args_json) catch |err| {
+        const failure = try decoder.takeFailure(err);
+        defer alloc.free(failure);
+        return std.testing.expectEqualStrings(expected, failure);
+    };
+    defer parsed.deinit();
+    read(&decoder, parsed.value.object) catch |err| {
+        const failure = try decoder.takeFailure(err);
+        defer alloc.free(failure);
+        try std.testing.expectEqual(null, decoder.failure);
+        return std.testing.expectEqualStrings(expected, failure);
+    };
+    return error.TestExpectedFailure;
+}
+
+fn readNothing(_: *ArgsDecoder, _: std.json.ObjectMap) ArgsDecoder.Error!void {
+    return error.InvalidArguments;
+}
+
+fn readRequiredPath(decoder: *ArgsDecoder, args: std.json.ObjectMap) ArgsDecoder.Error!void {
+    _ = try decoder.requiredString(args, "path");
+}
+
+fn readOptionalPath(decoder: *ArgsDecoder, args: std.json.ObjectMap) ArgsDecoder.Error!void {
+    _ = try decoder.optionalString(args, "path");
+}
+
+test "ArgsDecoder reports each argument problem as the tool's failure text" {
+    try expectDecoderFailure("demo_tool arguments must be valid JSON", readNothing, "{");
+    try expectDecoderFailure("demo_tool arguments must be an object", readNothing, "[1]");
+    try expectDecoderFailure("demo_tool requires string field \"path\"", readRequiredPath, "{}");
+    try expectDecoderFailure("demo_tool field \"path\" must be a string", readRequiredPath, "{\"path\":7}");
+    try expectDecoderFailure("demo_tool field \"path\" must be a string", readRequiredPath, "{\"path\":null}");
+    try expectDecoderFailure("demo_tool field \"path\" must be a string", readOptionalPath, "{\"path\":[]}");
+}
+
+test "ArgsDecoder reads present strings and treats missing or null optional strings as absent" {
+    const alloc = std.testing.allocator;
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
+    var parsed = try decoder.parse("{\"path\":\"a.txt\",\"mode\":null}");
+    defer parsed.deinit();
+    const args = parsed.value.object;
+    try std.testing.expectEqualStrings("a.txt", try decoder.requiredString(args, "path"));
+    try std.testing.expectEqualStrings("a.txt", (try decoder.optionalString(args, "path")).?);
+    try std.testing.expectEqual(null, try decoder.optionalString(args, "mode"));
+    try std.testing.expectEqual(null, try decoder.optionalString(args, "include"));
+    try std.testing.expectEqual(null, decoder.failure);
+}
+
+fn decodeRequiredPathAllocation(alloc: std.mem.Allocator) !void {
+    var decoder: ArgsDecoder = .{ .alloc = alloc, .scratch = alloc, .tool = "demo_tool" };
+    var parsed = decoder.parse("{\"path\":3}") catch |err| {
+        alloc.free(try decoder.takeFailure(err));
+        return;
+    };
+    defer parsed.deinit();
+    _ = decoder.requiredString(parsed.value.object, "path") catch |err| {
+        alloc.free(try decoder.takeFailure(err));
+        return;
+    };
+    return error.TestExpectedFailure;
+}
+
+test "ArgsDecoder keeps allocation failures as errors and leaks nothing" {
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, decodeRequiredPathAllocation, .{});
+}
+
+test "FXC-2206: ArgsDecoder.parse returns OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+    var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
+    var decoder: ArgsDecoder = .{ .alloc = std.testing.allocator, .scratch = once.allocator(), .tool = "demo_tool" };
+    try std.testing.expectError(error.OutOfMemory, decoder.parse("{\"path\":\"a.txt\"}"));
+    try std.testing.expect(once.induced);
+    try std.testing.expectEqual(null, decoder.failure);
+
+    var bad: ArgsDecoder = .{ .alloc = std.testing.allocator, .scratch = std.testing.allocator, .tool = "demo_tool" };
+    try std.testing.expectError(error.InvalidArguments, bad.parse("{"));
+    const failure = try bad.takeFailure(error.InvalidArguments);
+    defer std.testing.allocator.free(failure);
+    try std.testing.expectEqualStrings("demo_tool arguments must be valid JSON", failure);
 }

@@ -3,14 +3,16 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 const display_width = @import("../shared/display_width.zig");
+const text_utils = @import("../shared/text_utils.zig");
 const ansi = @import("presentation/ansi.zig");
 const tu = @import("presentation/text_util.zig");
 const bp = @import("presentation/block_parse.zig");
 const payload = @import("presentation/payload.zig");
 const inline_render = @import("presentation/inline_render.zig");
+pub const builds_previews = inline_render.builds_previews;
+pub const bareUrlEnd = inline_render.bareUrlEnd;
 const block_render = @import("presentation/block_render.zig");
 
-/// Prevents OSC 8 hyperlinks from coalescing across wrapped terminal rows.
 var link_id_counter: u32 = 1;
 
 pub const setInlineCodeTheme = ansi.setInlineCodeTheme;
@@ -26,12 +28,15 @@ pub const CodeBlockCompletion = payload.CodeBlockCompletion;
 pub const ThematicRuleCompletion = payload.ThematicRuleCompletion;
 pub const MarkdownCompletions = payload.MarkdownCompletions;
 
-/// Allocator-owned assistant output queued for root or child presentation.
 pub const Event = union(enum) {
     text: []u8,
     table: TablePayload,
     code_block: CodeBlockPayload,
     thematic_rule,
+    attempt_start,
+    operational_text_shown,
+    attempt_restart: []u8,
+    assistant_tail: []Event,
 
     pub fn clone(self: Event, alloc: Allocator) Allocator.Error!Event {
         return switch (self) {
@@ -39,13 +44,17 @@ pub const Event = union(enum) {
             .table => |table| .{ .table = try table.clone(alloc) },
             .code_block => |block| .{ .code_block = try block.clone(alloc) },
             .thematic_rule => .thematic_rule,
+            .attempt_start => .attempt_start,
+            .operational_text_shown => .operational_text_shown,
+            .attempt_restart => |text| .{ .attempt_restart = try alloc.dupe(u8, text) },
+            .assistant_tail => |events| .{ .assistant_tail = try cloneEventSlice(alloc, events) },
         };
     }
 
     pub fn requiresTextDrain(self: Event) bool {
         return switch (self) {
-            .text => false,
-            .table, .code_block, .thematic_rule => true,
+            .text, .attempt_restart, .assistant_tail => false,
+            .table, .code_block, .thematic_rule, .attempt_start, .operational_text_shown => true,
         };
     }
 
@@ -61,7 +70,13 @@ pub const Event = union(enum) {
                 break :blk total;
             },
             .code_block => |block| block.language.len +| block.code.len,
-            .thematic_rule => 1,
+            .thematic_rule, .attempt_start, .operational_text_shown => 1,
+            .attempt_restart => |text| text.len,
+            .assistant_tail => |events| blk: {
+                var total: usize = 0;
+                for (events) |event| total +|= event.retainedByteCount();
+                break :blk total;
+            },
         };
     }
 
@@ -70,11 +85,31 @@ pub const Event = union(enum) {
             .text => |text| alloc.free(text),
             .table => |*table| table.deinit(alloc),
             .code_block => |*block| block.deinit(alloc),
-            .thematic_rule => {},
+            .thematic_rule, .attempt_start, .operational_text_shown => {},
+            .attempt_restart => |text| alloc.free(text),
+            .assistant_tail => |events| freeEventSlice(alloc, events),
         }
         self.* = undefined;
     }
 };
+
+fn cloneEventSlice(alloc: Allocator, source: []const Event) Allocator.Error![]Event {
+    const out = try alloc.alloc(Event, source.len);
+    var cloned: usize = 0;
+    errdefer {
+        for (out[0..cloned]) |*event| event.deinit(alloc);
+        alloc.free(out);
+    }
+    while (cloned < source.len) : (cloned += 1) {
+        out[cloned] = try source[cloned].clone(alloc);
+    }
+    return out;
+}
+
+pub fn freeEventSlice(alloc: Allocator, events: []Event) void {
+    for (events) |*event| event.deinit(alloc);
+    alloc.free(events);
+}
 
 pub const renderCodeBlockPayload = block_render.renderCodeBlockPayload;
 pub const renderTablePayload = block_render.renderTablePayload;
@@ -140,14 +175,19 @@ const ActiveFootnote = struct {
     append_body: bool,
 };
 
+const OpenOrderedItem = struct {
+    content_column: usize,
+    shift: usize,
+};
+
 pub const MarkdownProcessor = struct {
     line_buf: std.ArrayList(u8) = .empty,
+    safe_line: std.ArrayList(u8) = .empty,
     pending_top_level_line: std.ArrayList(u8) = .empty,
     pipe_buf: std.ArrayList(u8) = .empty,
     code_buf: std.ArrayList(u8) = .empty,
     code_language: std.ArrayList(u8) = .empty,
     in_code_block: bool = false,
-    /// Set for fenced blocks; null while inside an indented code block.
     code_fence: ?bp.CodeFence = null,
     in_pipe_block: bool = false,
     pipe_last_line_has_lf: bool = false,
@@ -155,25 +195,44 @@ pub const MarkdownProcessor = struct {
     active_definition: bool = false,
     footnotes: std.ArrayList(Footnote) = .empty,
     active_footnote: ?ActiveFootnote = null,
+    open_line_mode: inline_render.Mode = .committed,
+    open_body_note: ?usize = null,
+    open_pipe_row: ?usize = null,
+    open_end_fired: bool = false,
+    link_ids: *u32 = &link_id_counter,
     next_footnote_number: usize = 0,
     previous_line_was_blank: bool = true,
+    open_ordered_items: std.ArrayList(OpenOrderedItem) = .empty,
+
+    pub fn openTailByteCount(self: *const MarkdownProcessor) usize {
+        var total = self.line_buf.items.len +
+            self.pending_top_level_line.items.len +
+            self.pipe_buf.items.len +
+            self.code_buf.items.len;
+        for (self.footnotes.items) |note| total += note.body.items.len;
+        return total;
+    }
 
     pub fn deinit(self: *MarkdownProcessor, alloc: Allocator) void {
         self.line_buf.deinit(alloc);
+        self.safe_line.deinit(alloc);
         self.pending_top_level_line.deinit(alloc);
         self.pipe_buf.deinit(alloc);
         self.code_buf.deinit(alloc);
         self.code_language.deinit(alloc);
         self.deinitFootnotes(alloc);
+        self.open_ordered_items.deinit(alloc);
     }
 
     pub fn reset(self: *MarkdownProcessor, alloc: Allocator) void {
         self.line_buf.clearAndFree(alloc);
+        self.safe_line.clearAndFree(alloc);
         self.pending_top_level_line.clearAndFree(alloc);
         self.pipe_buf.clearAndFree(alloc);
         self.code_buf.clearAndFree(alloc);
         self.code_language.clearAndFree(alloc);
         self.deinitFootnotes(alloc);
+        self.open_ordered_items.clearAndFree(alloc);
         self.in_code_block = false;
         self.code_fence = null;
         self.in_pipe_block = false;
@@ -183,6 +242,97 @@ pub const MarkdownProcessor = struct {
         self.active_footnote = null;
         self.next_footnote_number = 0;
         self.previous_line_was_blank = true;
+    }
+
+    fn cloneForPreview(self: *const MarkdownProcessor, alloc: Allocator, link_ids: *u32) !MarkdownProcessor {
+        var copy = MarkdownProcessor{
+            .link_ids = link_ids,
+            .in_code_block = self.in_code_block,
+            .code_fence = self.code_fence,
+            .in_pipe_block = self.in_pipe_block,
+            .pipe_last_line_has_lf = self.pipe_last_line_has_lf,
+            .active_blockquote = self.active_blockquote,
+            .active_definition = self.active_definition,
+            .active_footnote = self.active_footnote,
+            .next_footnote_number = self.next_footnote_number,
+            .previous_line_was_blank = self.previous_line_was_blank,
+        };
+        errdefer copy.deinit(alloc);
+        try copy.line_buf.appendSlice(alloc, self.line_buf.items);
+        try copy.pending_top_level_line.appendSlice(alloc, self.pending_top_level_line.items);
+        try copy.pipe_buf.appendSlice(alloc, self.pipe_buf.items);
+        try copy.code_buf.appendSlice(alloc, self.code_buf.items);
+        try copy.code_language.appendSlice(alloc, self.code_language.items);
+        try copy.open_ordered_items.appendSlice(alloc, self.open_ordered_items.items);
+        for (self.footnotes.items) |note| {
+            const label = try alloc.dupe(u8, note.label);
+            copy.footnotes.append(alloc, .{
+                .label = label,
+                .number = note.number,
+                .has_definition = note.has_definition,
+            }) catch |err| {
+                alloc.free(label);
+                return err;
+            };
+            const body = &copy.footnotes.items[copy.footnotes.items.len - 1].body;
+            try body.appendSlice(alloc, note.body.items);
+        }
+        return copy;
+    }
+
+    pub fn renderProvisional(
+        self: *const MarkdownProcessor,
+        alloc: Allocator,
+        tail: *std.ArrayList(Event),
+    ) !ProvisionalResult {
+        const first = tail.items.len;
+        errdefer deinitEventsFrom(alloc, tail, first);
+        var preview_link_id = self.link_ids.*;
+        var preview = try self.cloneForPreview(alloc, &preview_link_id);
+        defer preview.deinit(alloc);
+        preview.open_line_mode = .{ .open_end = &preview.open_end_fired };
+        var result = ProvisionalResult{};
+        if (!preview.in_code_block) {
+            const held_bytes = preview.line_buf.items.len;
+            dropIncompleteUtf8(&preview.line_buf);
+            const held_pipe_rows = preview.in_pipe_block;
+            if (held_pipe_rows) {
+                hideBlockMarkersOnlyLine(&preview, &result);
+                try completeOpenTableHeader(alloc, &preview, &result);
+            }
+            if (!opensTableRow(&preview)) {
+                preview.line_buf.shrinkRetainingCapacity(try inline_render.decidedOpenLength(alloc, preview.line_buf.items));
+                preview.open_line_mode = .committed;
+            }
+            if (preview.line_buf.items.len != held_bytes) result.open_end_applied = true;
+            hideBlockMarkersOnlyLine(&preview, &result);
+            if (!held_pipe_rows) try completeOpenTableHeader(alloc, &preview, &result);
+        }
+        var collector = EventCollector{ .alloc = alloc, .events = tail };
+        const completions = collector.completions();
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(alloc);
+        try preview.flushWithCompletions(alloc, &out, completions);
+        try collector.appendPendingText(&out);
+        result.open_end_applied = result.open_end_applied or preview.open_end_fired;
+        return result;
+    }
+
+    fn inlineMode(self: *const MarkdownProcessor, line_has_lf: bool) inline_render.Mode {
+        return if (line_has_lf) .committed else self.open_line_mode;
+    }
+
+    fn markOpenBodyLine(self: *MarkdownProcessor, line_has_lf: bool) void {
+        const active = self.active_footnote orelse return;
+        if (!line_has_lf and active.append_body) self.open_body_note = active.index;
+    }
+
+    fn openRows(self: *const MarkdownProcessor) block_render.OpenRows {
+        if (!self.open_line_mode.isOpenEnd()) return .{};
+        if (self.open_pipe_row) |first| return .{ .first = first, .mode = self.open_line_mode };
+        if (self.pipe_last_line_has_lf) return .{};
+        const lines = std.mem.count(u8, self.pipe_buf.items, "\n");
+        return .{ .first = lines -| 1, .mode = self.open_line_mode };
     }
 
     pub fn push(self: *MarkdownProcessor, alloc: Allocator, input: []const u8, out: *std.ArrayList(u8)) !void {
@@ -211,7 +361,7 @@ pub const MarkdownProcessor = struct {
                 const line_end = self.line_buf.items.len - @intFromBool(
                     self.line_buf.items.len > 0 and self.line_buf.items[self.line_buf.items.len - 1] == '\r',
                 );
-                try self.handleLine(alloc, self.line_buf.items[0..line_end], true, out, completions);
+                try self.handleModelLine(alloc, self.line_buf.items[0..line_end], true, out, completions);
                 self.line_buf.clearRetainingCapacity();
             } else {
                 try self.line_buf.append(alloc, byte);
@@ -241,10 +391,11 @@ pub const MarkdownProcessor = struct {
         defer self.active_blockquote = null;
         defer self.active_definition = false;
         defer self.active_footnote = null;
+        defer self.open_ordered_items.clearRetainingCapacity();
         const had_partial_line = self.line_buf.items.len > 0;
         const len_before = out.items.len;
         if (self.line_buf.items.len > 0) {
-            try self.handleLine(alloc, self.line_buf.items, false, out, completions);
+            try self.handleModelLine(alloc, self.line_buf.items, false, out, completions);
             self.line_buf.clearRetainingCapacity();
         }
         try self.flushPendingTopLevelLine(alloc, out);
@@ -258,6 +409,19 @@ pub const MarkdownProcessor = struct {
             self.code_fence = null;
         }
         try self.flushFootnotes(alloc, out);
+    }
+
+    fn handleModelLine(
+        self: *MarkdownProcessor,
+        alloc: Allocator,
+        line: []const u8,
+        line_has_lf: bool,
+        out: *std.ArrayList(u8),
+        completions: payload.MarkdownCompletions,
+    ) !void {
+        self.safe_line.clearRetainingCapacity();
+        try text_utils.appendTerminalSafeText(alloc, &self.safe_line, line);
+        try self.handleLine(alloc, self.safe_line.items, line_has_lf, out, completions);
     }
 
     fn handleLine(
@@ -313,6 +477,7 @@ pub const MarkdownProcessor = struct {
                     var note = &self.footnotes.items[active.index];
                     try note.body.append(alloc, '\n');
                     try note.body.appendSlice(alloc, body);
+                    self.markOpenBodyLine(line_has_lf);
                 }
                 return;
             }
@@ -323,20 +488,21 @@ pub const MarkdownProcessor = struct {
             self.active_definition = false;
             try self.flushPendingTopLevelLine(alloc, out);
             try self.beginFootnoteDefinition(alloc, definition);
+            self.markOpenBodyLine(line_has_lf);
             return;
         }
 
         if (completions.thematic_rule != null and self.pending_top_level_line.items.len > 0) {
             if (bp.parseSetextUnderline(line)) |level| {
                 self.active_definition = false;
-                try block_render.writeHeading(alloc, level, tu.withoutTerminalHardBreakMarker(self.pending_top_level_line.items, true), out, &fs, &link_id_counter);
+                try block_render.writeHeading(alloc, level, tu.withoutTerminalHardBreakMarker(self.pending_top_level_line.items, true), out, &fs, self.link_ids, .committed);
                 try out.append(alloc, '\n');
                 self.pending_top_level_line.clearRetainingCapacity();
                 return;
             }
             if (bp.definitionMarkerBody(line)) |body| {
                 try self.flushPendingTopLevelLine(alloc, out);
-                try block_render.writeDefinitionLine(alloc, body, line_has_lf, out, &fs, &link_id_counter);
+                try block_render.writeDefinitionLine(alloc, body, line_has_lf, out, &fs, self.link_ids, self.inlineMode(line_has_lf));
                 self.active_definition = true;
                 return;
             }
@@ -347,15 +513,13 @@ pub const MarkdownProcessor = struct {
         if (self.active_blockquote) |blockquote| {
             self.active_definition = false;
             if (bp.isLazyBlockquoteContinuation(line)) {
-                try block_render.writeBlockquoteLine(alloc, blockquote, line, line_has_lf, out, &fs, &link_id_counter);
+                try block_render.writeBlockquoteLine(alloc, blockquote, line, line_has_lf, out, &fs, self.link_ids, self.inlineMode(line_has_lf));
                 try out.append(alloc, '\n');
                 return;
             }
             self.active_blockquote = null;
         }
 
-        // An indented list marker continues a list, except that a plus sign in
-        // indented-code position stays code so diff-style lines are preserved.
         const indented_list_item = bp.hasIndentedCodePrefix(line) and
             (bp.parseUnorderedList(line) != null or bp.parseOrderedList(line) != null);
         const plus_in_code_position = indented_list_item and self.previous_line_was_blank and tu.leftTrim(line)[0] == '+';
@@ -395,7 +559,7 @@ pub const MarkdownProcessor = struct {
 
         if (self.active_definition) {
             if (bp.definitionMarkerBody(line)) |body| {
-                try block_render.writeDefinitionLine(alloc, body, line_has_lf, out, &fs, &link_id_counter);
+                try block_render.writeDefinitionLine(alloc, body, line_has_lf, out, &fs, self.link_ids, self.inlineMode(line_has_lf));
                 return;
             }
         }
@@ -455,29 +619,50 @@ pub const MarkdownProcessor = struct {
             return;
         }
 
+        const shift = self.orderedItemShift(line);
+
         if (bp.isHorizontalRule(line)) {
             try ansi.writeHorizontalRule(alloc, out);
             return;
         }
 
         if (bp.parseHeader(tu.withoutTerminalHardBreakMarker(line, line_has_lf))) |header| {
-            try block_render.writeHeading(alloc, header.level, header.content, out, &fs, &link_id_counter);
+            try block_render.writeHeading(alloc, header.level, header.content, out, &fs, self.link_ids, self.inlineMode(line_has_lf));
             return;
         }
 
         if (bp.parseBlockquote(line)) |parsed| {
             const blockquote = bp.BlockquotePrefix{
-                .indent = parsed.indent.len,
+                .indent = shift + parsed.indent.len,
                 .depth = parsed.depth,
             };
             self.active_blockquote = if (bp.isBlockquoteParagraph(parsed.content)) blockquote else null;
-            try block_render.writeBlockquoteLine(alloc, blockquote, parsed.content, line_has_lf, out, &fs, &link_id_counter);
+            try block_render.writeBlockquoteLine(alloc, blockquote, parsed.content, line_has_lf, out, &fs, self.link_ids, self.inlineMode(line_has_lf));
             return;
         }
 
-        if (try block_render.writeListLine(alloc, line, line_has_lf, out, &fs, &link_id_counter)) return;
+        try out.appendNTimes(alloc, ' ', shift);
+        if (try block_render.writeListLine(alloc, line, line_has_lf, .right_aligned, out, &fs, self.link_ids, self.inlineMode(line_has_lf))) {
+            if (bp.parseOrderedList(line)) |item| {
+                try self.open_ordered_items.append(alloc, .{
+                    .content_column = item.indent.len + item.marker.len + 1,
+                    .shift = shift + block_render.orderedMarkerPad(item.marker),
+                });
+            }
+            return;
+        }
 
-        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(line, line_has_lf), out, false, &fs, &link_id_counter);
+        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(line, line_has_lf), out, false, &fs, self.link_ids, self.inlineMode(line_has_lf));
+    }
+
+    fn orderedItemShift(self: *MarkdownProcessor, line: []const u8) usize {
+        if (tu.isBlankMarkdownLine(line)) return 0;
+        const indent = line.len - tu.leftTrim(line).len;
+        while (self.open_ordered_items.last()) |item| {
+            if (indent >= item.content_column) return item.shift;
+            _ = self.open_ordered_items.pop();
+        }
+        return 0;
     }
 
     fn finalizePipeBlock(
@@ -495,14 +680,14 @@ pub const MarkdownProcessor = struct {
 
         if (bp.isValidTable(self.pipe_buf.items)) {
             if (completion) |sink| {
-                var table = try block_render.parseTablePayloadWithFootnotes(alloc, self.pipe_buf.items, &fs, &link_id_counter);
+                var table = try block_render.parseTablePayloadWithFootnotes(alloc, self.pipe_buf.items, &fs, self.link_ids, self.openRows());
                 var delivered = false;
                 errdefer if (!delivered) table.deinit(alloc);
                 try sink.deliver(sink.ctx, table, out);
                 delivered = true;
                 return;
             }
-            try block_render.renderTable(alloc, self.pipe_buf.items, out, &fs, &link_id_counter);
+            try block_render.renderTable(alloc, self.pipe_buf.items, out, &fs, self.link_ids, self.openRows());
             return;
         }
 
@@ -612,15 +797,237 @@ pub const MarkdownProcessor = struct {
 
         var number: usize = 1;
         while (number <= self.next_footnote_number) : (number += 1) {
-            for (self.footnotes.items) |*note| {
+            for (self.footnotes.items, 0..) |*note, index| {
                 if (note.number != number or !note.has_definition) continue;
                 try block_render.writeFootnoteDefinitionMarker(alloc, out, number);
-                try block_render.writeFootnoteBody(alloc, note.body.items, out, &fs, number, &link_id_counter);
+                const last_line_mode = if (self.open_body_note == index) self.open_line_mode else .committed;
+                try block_render.writeFootnoteBody(alloc, note.body.items, out, &fs, number, self.link_ids, last_line_mode);
                 break;
             }
         }
     }
 };
+
+const pipe_byte: u8 = '|';
+const delimiter_row_lead = "|";
+const delimiter_cell = " --- |";
+const max_utf8_sequence_bytes = 4;
+
+const block_marker_bytes = "-=*#>|`_+~";
+
+fn opensWithBlockMarkersOnly(text: []const u8) bool {
+    var rest = std.mem.trim(u8, text, " \t");
+    while (rest.len > 0) {
+        const marker_len = leadingBlockMarkerLength(rest);
+        if (marker_len == 0) return false;
+        rest = std.mem.trimStart(u8, rest[marker_len..], " \t");
+    }
+    return true;
+}
+
+fn leadingBlockMarkerLength(text: []const u8) usize {
+    if (std.mem.findScalar(u8, block_marker_bytes, text[0]) != null or text[0] == ':') return 1;
+    if (std.mem.startsWith(u8, text, bp.literal_bullet)) return bp.literal_bullet.len;
+    const digits = digitPrefixLength(text);
+    if (digits > 0 and digits < text.len and (text[digits] == '.' or text[digits] == ')')) {
+        if (digits + 1 == text.len or text[digits + 1] == ' ' or text[digits + 1] == '\t') return digits + 1;
+    }
+    if (std.mem.startsWith(u8, text, "[^")) {
+        const close = std.mem.findScalarPos(u8, text, 2, ']') orelse return 0;
+        if (close > 2 and close + 1 < text.len and text[close + 1] == ':') return close + 2;
+    }
+    return 0;
+}
+
+fn hideBlockMarkersOnlyLine(preview: *MarkdownProcessor, result: *ProvisionalResult) void {
+    if (preview.line_buf.items.len == 0 or !opensWithBlockMarkersOnly(preview.line_buf.items)) return;
+    preview.line_buf.clearRetainingCapacity();
+    result.open_end_applied = true;
+}
+
+fn digitPrefixLength(text: []const u8) usize {
+    var length: usize = 0;
+    while (length < text.len and std.ascii.isDigit(text[length])) length += 1;
+    return length;
+}
+
+pub const ProvisionalResult = struct {
+    open_end_applied: bool = false,
+    table_header_completed: bool = false,
+};
+
+pub fn deinitEventsFrom(alloc: Allocator, events: *std.ArrayList(Event), first: usize) void {
+    for (events.items[first..]) |*event| event.deinit(alloc);
+    events.shrinkRetainingCapacity(first);
+}
+
+pub fn deinitEvents(alloc: Allocator, events: *std.ArrayList(Event)) void {
+    deinitEventsFrom(alloc, events, 0);
+    events.deinit(alloc);
+}
+
+const EventCollector = struct {
+    alloc: Allocator,
+    events: *std.ArrayList(Event),
+    table_sink: TableCompletion = undefined,
+    code_sink: CodeBlockCompletion = undefined,
+    rule_sink: ThematicRuleCompletion = undefined,
+
+    fn completions(self: *EventCollector) MarkdownCompletions {
+        self.table_sink = .{ .ctx = self, .deliver = deliverTable };
+        self.code_sink = .{ .ctx = self, .deliver = deliverCode };
+        self.rule_sink = .{ .ctx = self, .deliver = deliverRule };
+        return .{ .table = &self.table_sink, .code = &self.code_sink, .thematic_rule = &self.rule_sink };
+    }
+
+    fn appendPendingText(self: *EventCollector, out: *std.ArrayList(u8)) !void {
+        if (out.items.len == 0) return;
+        const text = try self.alloc.dupe(u8, out.items);
+        errdefer self.alloc.free(text);
+        try self.events.append(self.alloc, .{ .text = text });
+        out.clearRetainingCapacity();
+    }
+
+    fn deliverTable(raw: *anyopaque, table: TablePayload, out: *std.ArrayList(u8)) anyerror!void {
+        const self: *EventCollector = @ptrCast(@alignCast(raw));
+        try self.appendPendingText(out);
+        try self.events.append(self.alloc, .{ .table = table });
+    }
+
+    fn deliverCode(raw: *anyopaque, block: CodeBlockPayload, out: *std.ArrayList(u8)) anyerror!void {
+        const self: *EventCollector = @ptrCast(@alignCast(raw));
+        try self.appendPendingText(out);
+        try self.events.append(self.alloc, .{ .code_block = block });
+    }
+
+    fn deliverRule(raw: *anyopaque, out: *std.ArrayList(u8)) anyerror!void {
+        const self: *EventCollector = @ptrCast(@alignCast(raw));
+        try self.appendPendingText(out);
+        try self.events.append(self.alloc, .thematic_rule);
+    }
+};
+
+fn completeOpenTableHeader(alloc: Allocator, preview: *MarkdownProcessor, result: *ProvisionalResult) !void {
+    if (preview.in_pipe_block) {
+        if (!isSingleHeaderLine(preview.pipe_buf.items)) return;
+        const header = std.mem.trimEnd(u8, preview.pipe_buf.items, "\n");
+        if (!startsWithPipe(header) or bp.isSeparatorLine(header)) return;
+        if (!acceptsDelimiterNext(preview.line_buf.items)) return;
+        try appendDelimiterRow(alloc, &preview.pipe_buf, tableColumnCount(header));
+        preview.pipe_last_line_has_lf = true;
+        result.table_header_completed = true;
+        if (preview.line_buf.items.len > 0) {
+            preview.line_buf.clearRetainingCapacity();
+            result.open_end_applied = true;
+        }
+        return;
+    }
+    if (!startsWithPipe(preview.line_buf.items)) return;
+    preview.safe_line.clearRetainingCapacity();
+    try text_utils.appendTerminalSafeText(alloc, &preview.safe_line, preview.line_buf.items);
+    const open = preview.safe_line.items;
+    std.debug.assert(startsWithPipe(open));
+    if (bp.isSeparatorLine(open)) return;
+    const columns = tableColumnCount(open);
+    if (!try wouldFormTable(alloc, preview, columns)) return;
+    try preview.pipe_buf.appendSlice(alloc, open);
+    try preview.pipe_buf.append(alloc, '\n');
+    preview.open_pipe_row = std.mem.count(u8, preview.pipe_buf.items, "\n") - 1;
+    preview.line_buf.clearRetainingCapacity();
+    preview.in_pipe_block = true;
+    try appendDelimiterRow(alloc, &preview.pipe_buf, columns);
+    preview.pipe_last_line_has_lf = true;
+    result.table_header_completed = true;
+}
+
+fn wouldFormTable(alloc: Allocator, preview: *const MarkdownProcessor, columns: usize) !bool {
+    var copy_link_id = preview.link_ids.*;
+    var copy = try preview.cloneForPreview(alloc, &copy_link_id);
+    defer copy.deinit(alloc);
+    var found: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &found);
+    var collector = EventCollector{ .alloc = alloc, .events = &found };
+    const completions = collector.completions();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    var delimiter: std.ArrayList(u8) = .empty;
+    defer delimiter.deinit(alloc);
+    try delimiter.append(alloc, '\n');
+    try delimiter.append(alloc, pipe_byte);
+    for (0..columns) |_| try delimiter.appendSlice(alloc, "---|");
+    try delimiter.append(alloc, '\n');
+    try copy.pushWithCompletions(alloc, delimiter.items, &out, completions);
+    try copy.flushWithCompletions(alloc, &out, completions);
+    for (found.items) |event| {
+        if (event == .table) return true;
+    }
+    return false;
+}
+
+fn isSingleHeaderLine(pipe_buf: []const u8) bool {
+    return pipe_buf.len > 0 and std.mem.findScalar(u8, pipe_buf, '\n') == pipe_buf.len - 1;
+}
+
+fn opensTableRow(p: *const MarkdownProcessor) bool {
+    return startsWithPipe(p.line_buf.items) or (p.in_pipe_block and bp.isPipeLine(p.line_buf.items));
+}
+
+fn startsWithPipe(row: []const u8) bool {
+    const trimmed = tu.leftTrim(row);
+    return trimmed.len > 0 and trimmed[0] == pipe_byte;
+}
+
+fn acceptsDelimiterNext(open: []const u8) bool {
+    if (open.len == 0) return true;
+    return startsWithPipe(open) and hasOnlyDelimiterBytes(open) and !bp.isSeparatorLine(open);
+}
+
+fn hasOnlyDelimiterBytes(line: []const u8) bool {
+    for (line) |byte| switch (byte) {
+        pipe_byte, ':', '-', ' ', '\t' => {},
+        else => return false,
+    };
+    return true;
+}
+
+fn tableColumnCount(row: []const u8) usize {
+    var body = std.mem.trim(u8, row, " \t");
+    if (body.len > 0 and body[0] == pipe_byte) body = body[1..];
+    if (body.len > 0 and body[body.len - 1] == pipe_byte and !tu.isEscapedPunctuationAt(body, body.len - 1)) {
+        body = body[0 .. body.len - 1];
+    }
+    var pipes: usize = 0;
+    for (body, 0..) |byte, index| {
+        if (byte == pipe_byte and !tu.isEscapedPunctuationAt(body, index)) pipes += 1;
+    }
+    return pipes + 1;
+}
+
+fn appendDelimiterRow(alloc: Allocator, buf: *std.ArrayList(u8), columns: usize) !void {
+    try buf.appendSlice(alloc, delimiter_row_lead);
+    for (0..columns) |_| try buf.appendSlice(alloc, delimiter_cell);
+    try buf.append(alloc, '\n');
+}
+
+fn dropIncompleteUtf8(held: *std.ArrayList(u8)) void {
+    held.shrinkRetainingCapacity(withoutIncompleteUtf8(held.items).len);
+}
+
+fn withoutIncompleteUtf8(text: []const u8) []const u8 {
+    var index = text.len;
+    var scanned: usize = 0;
+    while (index > 0 and scanned < max_utf8_sequence_bytes) : (scanned += 1) {
+        index -= 1;
+        if (isUtf8Continuation(text[index])) continue;
+        const length = std.unicode.utf8ByteSequenceLength(text[index]) catch return text;
+        return if (text.len - index < length) text[0..index] else text;
+    }
+    return text;
+}
+
+fn isUtf8Continuation(byte: u8) bool {
+    return byte & 0xc0 == 0x80;
+}
 
 fn registerFootnoteThunk(ctx: *anyopaque, alloc: Allocator, label: []const u8) anyerror!usize {
     const self: *MarkdownProcessor = @ptrCast(@alignCast(ctx));
@@ -663,6 +1070,42 @@ test "markdown link destination keeps balanced parentheses" {
         .{id_before},
     );
     try std.testing.expectEqualStrings(expected, out.items);
+}
+
+test "a preview counts link ids in its own counter and never writes the shared one" {
+    const alloc = std.testing.allocator;
+    link_id_counter = 1;
+    const shared_before = link_id_counter;
+    var processor_link_id: u32 = 4242;
+    var processor = MarkdownProcessor{ .link_ids = &processor_link_id };
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    try processor.push(alloc, "see [docs](https://example.com) please", &committed);
+
+    var preview: std.ArrayList(u8) = .empty;
+    defer preview.deinit(alloc);
+    try renderPreviewDisplay(alloc, &processor, &preview);
+    try std.testing.expect(std.mem.find(u8, preview.items, "id=fx-4242;https://example.com") != null);
+    try std.testing.expectEqual(@as(u32, 4242), processor_link_id);
+    try std.testing.expectEqual(shared_before, link_id_counter);
+}
+
+test "a streamed preview starts with no copy of the escaped-line scratch buffer" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    try processor.push(alloc, "plain prose line\nnext ", &committed);
+    try std.testing.expect(processor.safe_line.capacity > 0);
+
+    var link_id: u32 = 1;
+    var copy = try processor.cloneForPreview(alloc, &link_id);
+    defer copy.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), copy.safe_line.items.len);
+    try std.testing.expectEqual(@as(usize, 0), copy.safe_line.capacity);
+    try std.testing.expectEqualStrings(processor.line_buf.items, copy.line_buf.items);
 }
 
 test "markdown link drops its title and unwraps angle destinations" {
@@ -774,11 +1217,6 @@ test "escaped and malformed markdown images remain literal without OSC 8" {
     try std.testing.expectEqualStrings("![alt](https://example.com/diagram.png\n", out.items);
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
 
-    out.clearRetainingCapacity();
-    try processor.push(alloc, "![alt](https://example.com/\x1bdiagram.png)\n", &out);
-    try std.testing.expectEqualStrings("![alt](https://example.com/\x1bdiagram.png)\n", out.items);
-    try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
-
     var oversized_url: [max_link_url_bytes + 1]u8 = undefined;
     @memset(&oversized_url, 'a');
     var input_buf: [max_link_url_bytes + 16]u8 = undefined;
@@ -787,6 +1225,41 @@ test "escaped and malformed markdown images remain literal without OSC 8" {
     try processor.push(alloc, oversized, &out);
     try std.testing.expectEqualStrings(oversized, out.items);
     try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
+}
+
+test "model control sequences render as visible text while markdown keeps its own styling" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    try processor.push(alloc, "**bold** \x1b[2J \x1b[?10", &out);
+    try processor.push(alloc, "49h \xc2", &out);
+    try processor.push(alloc, "\x9b31m \x1b[3J end\n", &out);
+    try std.testing.expectEqualStrings(
+        "\x1b[1mbold\x1b[22m \\x1b[2J \\x1b[?1049h \\u{009b}31m \\x1b[3J end\n",
+        out.items,
+    );
+
+    out.clearRetainingCapacity();
+    try processor.push(alloc, "![alt](https://example.com/\x1bdiagram.png)\n", &out);
+    try std.testing.expect(std.mem.find(u8, out.items, "https://example.com/\\x1bdiagram.png") != null);
+    try std.testing.expect(std.mem.find(u8, out.items, "example.com/\x1b") == null);
+
+    out.clearRetainingCapacity();
+    try processor.push(alloc, "`https://example.com\x07`\n", &out);
+    try std.testing.expect(std.mem.find(u8, out.items, "https://example.com\\x07") != null);
+    try std.testing.expect(std.mem.findScalar(u8, out.items, 0x07) == null);
+
+    out.clearRetainingCapacity();
+    try processor.push(alloc, "team \u{1f469}\u{200d}\u{1f4bb}\n", &out);
+    try std.testing.expectEqualStrings("team \u{1f469}\u{200d}\u{1f4bb}\n", out.items);
+
+    out.clearRetainingCapacity();
+    try processor.push(alloc, "last \x1b]0;title\x07 line", &out);
+    try processor.flush(alloc, &out);
+    try std.testing.expectEqualStrings("last \\x1b]0;title\\x07 line", out.items);
 }
 
 test "markdown images preserve code isolation, chunk buffering, and heading underline" {
@@ -1062,7 +1535,6 @@ test "non-URL and unsafe inline code stays literal" {
         "`curl https://example.com`\n",
         "`https://example.com more`\n",
         "`http://`\n",
-        "`https://example.com\x07`\n",
         "`<https://example.com>`\n",
     };
     for (cases) |input| {
@@ -1528,9 +2000,6 @@ test "underscore formatted URLs require exact active markers" {
         try std.testing.expect(std.mem.find(u8, out.items, "\x1b]8;") == null);
     }
 
-    // Trailing underscores are outside the URL, as in GFM autolinks, so the
-    // mismatched runs pair on their shared length and the extra underscore
-    // stays literal next to the styled link.
     const mismatched_run_cases = [_]struct {
         input: []const u8,
         url: []const u8,
@@ -1678,7 +2147,6 @@ test "entity lookup is bounded and a long ampersand line renders in bounded time
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
 
-    // A semicolon farther than the longest accepted name never forms an entity.
     try processor.push(alloc, "&ampersand; &amp;\n", &out);
     try std.testing.expectEqualStrings("&ampersand; &\n", out.items);
 
@@ -2473,8 +2941,8 @@ test "ordered list accepts paren markers and rejects long numbers" {
 
     try processor.push(alloc, "1) first\n12) twelfth\n1234567890. too long\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[2m1)\x1b[22m first\n" ++
-            "\x1b[2m12)\x1b[22m twelfth\n" ++
+        "  \x1b[2m1)\x1b[22m first\n" ++
+            " \x1b[2m12)\x1b[22m twelfth\n" ++
             "1234567890. too long\n",
         out.items,
     );
@@ -2540,7 +3008,7 @@ test "fenced code inside a list item drops the item indentation" {
 
     try processor.push(alloc, "1. step\n   ```sh\n   ls -la\n     nested\n   ```\n- next\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[2m1.\x1b[22m step\n" ++
+        "  \x1b[2m1.\x1b[22m step\n" ++
             "\x1b[2m\xe2\x94\x82 \x1b[22mls -la\n" ++
             "\x1b[2m\xe2\x94\x82 \x1b[22m  nested\n" ++
             "\x1b[2m\xe2\x80\xa2 \x1b[22mnext\n",
@@ -2557,16 +3025,13 @@ test "tab indented fence inside a list item closes on a tab indented fence" {
 
     try processor.push(alloc, "1. item\n\t```\n\tcode\n\t```\n\tprose after\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[2m1.\x1b[22m item\n" ++
+        "  \x1b[2m1.\x1b[22m item\n" ++
             "\x1b[2m\xe2\x94\x82 \x1b[22mcode\n" ++
             "\tprose after\n",
         out.items,
     );
 }
 
-// Known cost of the plus rule: a loose nested list written as "- a", a blank
-// line, then "    + nested" renders the nested line as indented code, while
-// "-" or "*" at the same indent still become list items.
 test "indented plus line after a blank stays indented code" {
     const alloc = std.testing.allocator;
     var processor = MarkdownProcessor{};
@@ -2621,6 +3086,22 @@ test "blockquote renders headings and list items inside the quote" {
     );
 }
 
+test "ordered lists inside a quote keep their markers as written" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    try processor.push(alloc, "> 9. nine\n>    - child\n> 10. ten\n", &out);
+    try std.testing.expectEqualStrings(
+        "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[2m9.\x1b[22m nine\n" ++
+            "\x1b[2m\xe2\x94\x82 \x1b[22m   \x1b[2m\xe2\x80\xa2 \x1b[22mchild\n" ++
+            "\x1b[2m\xe2\x94\x82 \x1b[22m\x1b[2m10.\x1b[22m ten\n",
+        out.items,
+    );
+}
+
 test "literal bullet without trailing space stays prose" {
     const alloc = std.testing.allocator;
     var processor = MarkdownProcessor{};
@@ -2640,7 +3121,131 @@ test "ordered list keeps number marker" {
     defer out.deinit(alloc);
 
     try processor.push(alloc, "1. step one\n", &out);
-    try std.testing.expectEqualStrings("\x1b[2m1.\x1b[22m step one\n", out.items);
+    try std.testing.expectEqualStrings("  \x1b[2m1.\x1b[22m step one\n", out.items);
+}
+
+test "ordered list markers end in one column through 999" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    try processor.push(alloc, "9. nine\n10. ten\n100. hundred\n1000. thousand\n", &out);
+    try std.testing.expectEqualStrings(
+        "  \x1b[2m9.\x1b[22m nine\n" ++
+            " \x1b[2m10.\x1b[22m ten\n" ++
+            "\x1b[2m100.\x1b[22m hundred\n" ++
+            "\x1b[2m1000.\x1b[22m thousand\n",
+        out.items,
+    );
+}
+
+test "content nested in an ordered item moves with its padded marker" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    try processor.push(
+        alloc,
+        "1. Parent\n" ++
+            "   - child\n" ++
+            "   continuation\n" ++
+            "   > quoted\n" ++
+            "   lazy\n" ++
+            "\n" ++
+            "   after blank\n" ++
+            "   1. nested\n" ++
+            "      - grandchild\n" ++
+            "after list\n" ++
+            "   indented prose\n",
+        &out,
+    );
+    try std.testing.expectEqualStrings(
+        "  \x1b[2m1.\x1b[22m Parent\n" ++
+            "     \x1b[2m\xe2\x80\xa2 \x1b[22mchild\n" ++
+            "     continuation\n" ++
+            "     \x1b[2m\xe2\x94\x82 \x1b[22mquoted\n" ++
+            "     \x1b[2m\xe2\x94\x82 \x1b[22m   lazy\n" ++
+            "\n" ++
+            "     after blank\n" ++
+            "       \x1b[2m1.\x1b[22m nested\n" ++
+            "          \x1b[2m\xe2\x80\xa2 \x1b[22mgrandchild\n" ++
+            "after list\n" ++
+            "   indented prose\n",
+        out.items,
+    );
+}
+
+test "flushing assistant text closes open ordered items" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    try processor.push(alloc, "1. item\n", &out);
+    try processor.flush(alloc, &out);
+    try processor.push(alloc, "   prose\n", &out);
+    try std.testing.expectEqualStrings("  \x1b[2m1.\x1b[22m item\n   prose\n", out.items);
+}
+
+const fuzz_markdown_list_pieces = [_][]const u8{
+    "1. ",   "9. ",      "10. ",  "100) ", "1000. ", "123456789. ", "1234567890. ", "1.",
+    "- ",    "* ",       "+ ",    "[x] ",  "[ ] ",   " ",           "   ",          "    ",
+    "\t",    "\n",       "\n\n",  "\r\n",  "> ",     ">> ",         "```",          "~~~",
+    "|a|\n", "---\n",    "===\n", "# ",    "[^1]: ", ": ",          "word",         "**b**",
+    "`c`",   "\u{754c}",
+};
+
+fn expectOpenOrderedItemsNested(processor: *const MarkdownProcessor) !void {
+    const items = processor.open_ordered_items.items;
+    for (items, 0..) |item, i| {
+        try std.testing.expect(item.shift <= 2 * (i + 1));
+        if (i == 0) continue;
+        try std.testing.expect(items[i - 1].content_column < item.content_column);
+        try std.testing.expect(items[i - 1].shift <= item.shift);
+    }
+}
+
+fn fuzzMarkdownLists(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    for (0..smith.valueRangeAtMost(u8, 0, 64)) |_| {
+        try source.appendSlice(alloc, fuzz_markdown_list_pieces[smith.index(fuzz_markdown_list_pieces.len)]);
+    }
+
+    var whole = MarkdownProcessor{};
+    defer whole.deinit(alloc);
+    var whole_out: std.ArrayList(u8) = .empty;
+    defer whole_out.deinit(alloc);
+    try whole.push(alloc, source.items, &whole_out);
+    try expectOpenOrderedItemsNested(&whole);
+    try whole.flush(alloc, &whole_out);
+    try std.testing.expectEqual(@as(usize, 0), whole.open_ordered_items.items.len);
+
+    var split = MarkdownProcessor{};
+    defer split.deinit(alloc);
+    var split_out: std.ArrayList(u8) = .empty;
+    defer split_out.deinit(alloc);
+    var start: usize = 0;
+    while (start < source.items.len) {
+        const len: usize = smith.valueRangeAtMost(u16, 1, @intCast(source.items.len - start));
+        try split.push(alloc, source.items[start..][0..len], &split_out);
+        try expectOpenOrderedItemsNested(&split);
+        start += len;
+    }
+    try split.flush(alloc, &split_out);
+    try std.testing.expectEqualStrings(whole_out.items, split_out.items);
+}
+
+test "Markdown lists render the same however assistant text is split" {
+    try std.testing.fuzz({}, fuzzMarkdownLists, .{
+        .corpus = &(.{""} ++ @import("fuzz_corpus").markdown_lists.*),
+    });
 }
 
 test "task list items render static pending and completed markers" {
@@ -2676,8 +3281,8 @@ test "ordered task list items retain their number markers" {
 
     try processor.push(alloc, "1. [ ] first\n2. [X] done\n", &out);
     try std.testing.expectEqualStrings(
-        "\x1b[2m1.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22mfirst\n" ++
-            "\x1b[2m2.\x1b[22m \x1b[38;5;252m\xe2\x9c\x93\x1b[39m done\n",
+        "  \x1b[2m1.\x1b[22m \x1b[2m\xe2\x98\x90 \x1b[22mfirst\n" ++
+            "  \x1b[2m2.\x1b[22m \x1b[38;5;252m\xe2\x9c\x93\x1b[39m done\n",
         out.items,
     );
 }
@@ -3267,7 +3872,7 @@ test "markdown completion flushes an unterminated code fence" {
     try std.testing.expectEqualStrings("last line\n", block.code);
 }
 
-test "line intake buffers partial lines and preserves standalone carriage returns" {
+test "line intake buffers partial lines and shows standalone carriage returns as text" {
     const alloc = std.testing.allocator;
     var processor = MarkdownProcessor{};
     defer processor.deinit(alloc);
@@ -3294,7 +3899,7 @@ test "line intake buffers partial lines and preserves standalone carriage return
 
     out.clearRetainingCapacity();
     try processor.push(alloc, "left\rright\n", &out);
-    try std.testing.expectEqualStrings("left\rright\n", out.items);
+    try std.testing.expectEqualStrings("left\\x0dright\n", out.items);
 }
 
 test "flush emits pending line without newline" {
@@ -3376,24 +3981,18 @@ test "emphasis lookahead agrees with links, code spans, and bare URLs" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
 
-    // A backtick inside link text is not a code opener and a star inside a
-    // code span is not a closer.
     try processor.push(alloc, "[use `](https://example.com) **bold** `code`\n[use `](https://example.com) *open `code*`\n", &out);
     try std.testing.expect(std.mem.endsWith(u8, tu.nthLine(out.items, 0).?, " \x1b[1mbold\x1b[22m \x1b[38;5;255mcode\x1b[39m"));
     try std.testing.expect(std.mem.endsWith(u8, tu.nthLine(out.items, 1).?, " *open \x1b[38;5;255mcode*\x1b[39m"));
 
-    // Emphasis around a multi backtick code span still pairs.
     out.clearRetainingCapacity();
     try processor.push(alloc, "See _a ``b`c`` d_ end\n", &out);
     try std.testing.expectEqualStrings("See \x1b[3ma \x1b[38;5;255mb`c\x1b[39m d\x1b[23m end\n", out.items);
 
-    // URL punctuation is never read as markup, and a delimiter that ends a
-    // URL still closes the span around it.
     out.clearRetainingCapacity();
     try processor.push(alloc, "https://example.com/`x*y` **bold** `code`\n", &out);
     try std.testing.expect(std.mem.find(u8, out.items, ";https://example.com/`x*y`\x1b\\") != null);
     try std.testing.expect(std.mem.endsWith(u8, out.items, " \x1b[1mbold\x1b[22m \x1b[38;5;255mcode\x1b[39m\n"));
-    // A trailing delimiter is trimmed from the URL and closes the span.
     out.clearRetainingCapacity();
     try processor.push(alloc, "*see https://example.com/a* and `code`\n", &out);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b[3msee \x1b]8;id=fx-"));
@@ -3402,9 +4001,6 @@ test "emphasis lookahead agrees with links, code spans, and bare URLs" {
         out.items,
         ";https://example.com/a\x1b\\\x1b[38;5;75m\x1b[4mhttps://example.com/a\x1b[24m\x1b[39m\x1b]8;;\x1b\\\x1b[23m and \x1b[38;5;255mcode\x1b[39m\n",
     ));
-    // Like a GFM autolink, a URL extends to the next whitespace regardless of
-    // active styles, so interior punctuation belongs to the URL and the rest
-    // of the line is read after it.
     out.clearRetainingCapacity();
     try processor.push(alloc, "*https://example.com/a*`some code` **bold** `x`\n", &out);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "*\x1b]8;"));
@@ -3422,11 +4018,6 @@ test "emphasis flanking reads neighbouring code points not bytes" {
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
 
-    // An em dash, curly quotes, and a fullwidth comma are punctuation, so the
-    // marker beside them opens or closes; CJK letters are word characters,
-    // so a star still delimits between them while an underscore does not.
-    // Letters outside ASCII such as the micro sign are still letters, so an
-    // underscore between them stays intraword.
     try processor.push(alloc, "a\xc2\xb5_b_ and x\xc2\xaa_y_ and \xe3\x80\xb1_z_\n", &out);
     try std.testing.expectEqualStrings("a\xc2\xb5_b_ and x\xc2\xaa_y_ and \xe3\x80\xb1_z_\n", out.items);
     out.clearRetainingCapacity();
@@ -3471,7 +4062,6 @@ test "long lines of unmatched or unbalanced delimiters render in linear time" {
         .{ .prefix = "", .unit = "![", .repeat = 32 * 1024, .suffix = "]\n" },
         .{ .prefix = "", .unit = "[^", .repeat = 32 * 1024, .suffix = "]\n" },
     };
-    // Deeply nested successful pairs must not re-walk consumed ranges.
     out.clearRetainingCapacity();
     line.clearRetainingCapacity();
     for (0..32_000) |_| try line.appendSlice(alloc, "*a ");
@@ -3481,8 +4071,6 @@ test "long lines of unmatched or unbalanced delimiters render in linear time" {
     try processor.push(alloc, line.items, &out);
     try std.testing.expect(@divTrunc(io_mod.nanoTimestamp() - nested_started, std.time.ns_per_ms) < 500);
     try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b[3ma \x1b[3ma "));
-    // A closer that matches part of its run and then fails to place the rest
-    // must cache that failed remainder instead of rescanning other openers.
     out.clearRetainingCapacity();
     line.clearRetainingCapacity();
     for (0..32_000) |_| try line.appendSlice(alloc, "*a ");
@@ -3859,7 +4447,7 @@ test "nested ordered list preserves indent" {
     defer out.deinit(alloc);
 
     try processor.push(alloc, "    1. sub-step\n", &out);
-    try std.testing.expectEqualStrings("    \x1b[2m1.\x1b[22m sub-step\n", out.items);
+    try std.testing.expectEqualStrings("      \x1b[2m1.\x1b[22m sub-step\n", out.items);
 }
 
 test "right-aligned GFM column pads cell on the left" {
@@ -3933,4 +4521,1138 @@ test "pipe table inside code block stays literal" {
 
     try std.testing.expect(std.mem.find(u8, out.items, "| not | a |") != null);
     try std.testing.expect(std.mem.find(u8, out.items, "| table | really |") != null);
+}
+
+const PreviewDoc = struct { name: []const u8, source: []const u8 };
+
+const preview_docs = [_]PreviewDoc{
+    .{ .name = "s1-reply", .source = "Streaming **bold words** and `inline code` with a [link](https://example.com) here.\n\n## Heading\n\n- item one\n- item two\n\n```zig\nconst x = 1;\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nTitle line\n===\n\nEnd *italic* text.\n" },
+    .{ .name = "setext-thematic", .source = "Workspace *overview*\n===\nInstallation **guide**\n---\n\n---\n" },
+    .{ .name = "setext-eof", .source = "ordinary title\n" },
+    .{ .name = "definition-list", .source = "Status\n: **Running**\n: second definition\n" },
+    .{ .name = "footnote", .source = "The cache is scoped to this request.[^cache]\n[^cache]: It is discarded after the request completes.\n" },
+    .{ .name = "nested-fence", .source = "````md\n```zig\ninner\n```\n````\nafter\n" },
+    .{ .name = "blockquote", .source = "> ## Note\n> - one\n> 2. two\n> - [x] done\n> plain\n" },
+    .{ .name = "list-with-fence", .source = "1. step\n   ```sh\n   ls -la\n     nested\n   ```\n- next\n" },
+    .{ .name = "ordered-list", .source = "1. step one\n" },
+    .{ .name = "bold-italic", .source = "hi **there** friend\nuse *this* quickly\n" },
+    .{ .name = "nested-strong", .source = "**outer __inner__ suffix** __outer **inner** suffix__\n" },
+    .{ .name = "heading-code-span", .source = "## Run ``**raw**`` now\n" },
+    .{ .name = "link-osc8", .source = "see [docs](https://example.com) please\n" },
+    .{ .name = "link-parens", .source = "[w](https://en.wikipedia.org/wiki/Foo_(bar)) tail\n" },
+    .{ .name = "image", .source = "![](https://example.com/diagram.png)\n" },
+    .{ .name = "autolinks", .source = "see <https://example.com/docs\\_literal> and <dev@example.com> plus <git+ssh://example.com/repo>\n" },
+    .{ .name = "table", .source = "Before table.\n| Name | Age |\n|------|-----|\n| Ana  | 30  |\n| Bob  | 7   |\nAfter table.\n" },
+    .{ .name = "table-links", .source = "| Link |\n|------|\n| [first](https://first.example) |\n" },
+    .{ .name = "s4-table-code", .source = "Before the table.\n\n| Key | Value |\n|-----|-------|\n| mode | **fast** |\n\n```sh\nls -la\n```\n\nAfter the code.\n" },
+    .{ .name = "list-pipes-in-code", .source = list_with_pipes_in_code },
+    .{ .name = "prose-pipes-in-code", .source = "Use `a || b` when the left side may be null.\nThen `c || d` falls back too.\n" },
+    .{ .name = "quote-pipes-in-code", .source = "> run `x | y` here\n> and `y | z` too\n" },
+    .{ .name = "pipes-then-table", .source = "1. use `a || b`\n2. or `c || d`\n\n| a | b |\n|---|---|\n| 1 | 2 |\n" },
+};
+
+const equal_docs = [_]PreviewDoc{
+    .{ .name = "tall-table", .source = "| Item | Count | Note |\n|------|------:|------|\n| item-1 | 3 | **note 1** |\n| item-2 | 6 | **note 2** |\n| item-3 | 9 | **note 3** |\n| item-4 | 12 | **note 4** |\n| item-5 | 15 | **note 5** |\n| item-6 | 18 | **note 6** |\n| item-7 | 21 | **note 7** |\n| item-8 | 24 | **note 8** |\n| item-9 | 27 | **note 9** |\n| item-10 | 30 | **note 10** |\n| item-11 | 33 | **note 11** |\n| item-12 | 36 | **note 12** |\n| item-13 | 39 | **note 13** |\n| item-14 | 42 | **note 14** |\n| item-15 | 45 | **note 15** |\n| item-16 | 48 | **note 16** |\n| item-17 | 51 | **note 17** |\n| item-18 | 54 | **note 18** |\n| item-19 | 57 | **note 19** |\n| item-20 | 60 | **note 20** |\n| item-21 | 63 | **note 21** |\n| item-22 | 66 | **note 22** |\n| item-23 | 69 | **note 23** |\n| item-24 | 72 | **note 24** |\n| item-25 | 75 | **note 25** |\n| item-26 | 78 | **note 26** |\n| item-27 | 81 | **note 27** |\n| item-28 | 84 | **note 28** |\n| item-29 | 87 | **note 29** |\n| item-30 | 90 | **note 30** |\n| item-31 | 93 | **note 31** |\n| item-32 | 96 | **note 32** |\n| item-33 | 99 | **note 33** |\n| item-34 | 102 | **note 34** |\n| item-35 | 105 | **note 35** |\n| item-36 | 108 | **note 36** |\n| item-37 | 111 | **note 37** |\n| item-38 | 114 | **note 38** |\n| item-39 | 117 | **note 39** |\n| item-40 | 120 | **note 40** |\n" },
+    .{ .name = "table-marks-links", .source = "| `code` | [link](https://a.example) | **bold** |\n|---|---|---|\n| x | y | z |\n" },
+    .{ .name = "table-then-text", .source = "| A | B |\n|---|---|\n| 1 | 2 |\nAfter the table.\n" },
+    .{ .name = "table-alignment", .source = "| Left | Center | Right |\n|:-----|:------:|------:|\n| a | b | c |\n" },
+    .{ .name = "table-ragged", .source = "| a | b |\n|---|---|\n| c |\n| d | e | f |\n" },
+    .{ .name = "table-escaped-pipe", .source = "| a | b \\| c |\n|---|---|\n| 1 | 2 |\n" },
+    .{ .name = "two-tables", .source = "| a |\n|---|\n| 1 |\n\n| b |\n|---|\n| 2 |\n" },
+    .{ .name = "table-header-only", .source = "| Only | Header |\n|------|--------|\n" },
+    .{ .name = "table-then-code", .source = "| a |\n|---|\n| 1 |\n```sh\nls\n```\n" },
+    .{ .name = "fence-language", .source = "```zig\nconst x = 1;\n```\n" },
+    .{ .name = "fence-unclosed", .source = "```sh\nls -la\necho **raw**\n" },
+    .{ .name = "fence-tall", .source = "```txt\nline 1 of the block\nline 2 of the block\nline 3 of the block\nline 4 of the block\nline 5 of the block\nline 6 of the block\nline 7 of the block\nline 8 of the block\nline 9 of the block\nline 10 of the block\nline 11 of the block\nline 12 of the block\nline 13 of the block\nline 14 of the block\nline 15 of the block\nline 16 of the block\nline 17 of the block\nline 18 of the block\nline 19 of the block\nline 20 of the block\nline 21 of the block\nline 22 of the block\nline 23 of the block\nline 24 of the block\nline 25 of the block\nline 26 of the block\nline 27 of the block\nline 28 of the block\nline 29 of the block\nline 30 of the block\nline 31 of the block\nline 32 of the block\nline 33 of the block\nline 34 of the block\nline 35 of the block\nline 36 of the block\nline 37 of the block\nline 38 of the block\nline 39 of the block\nline 40 of the block\n```\n" },
+    .{ .name = "fence-after-text", .source = "Intro text.\n\n```py\nprint('hi')\n```\nOutro.\n" },
+    .{ .name = "indented-code", .source = "    indented one\n    indented two\n" },
+    .{ .name = "fence-marks", .source = "```md\n**not bold** `x` [a](b)\n```\n" },
+    .{ .name = "fence-empty", .source = "```\n```\n" },
+    .{ .name = "tilde-fence", .source = "~~~js\nlet y = 2\n~~~\n" },
+};
+
+const commit_documents = preview_docs ++ equal_docs;
+
+const Chunking = enum { byte1, byte3, word, whole };
+
+const PreviewCheck = enum { none, state, marks, words };
+
+const PreviewTally = struct {
+    renders: usize = 0,
+    marks_checked: usize = 0,
+    marks_skipped: usize = 0,
+    words_checked: usize = 0,
+};
+
+fn nextChunkEnd(source: []const u8, start: usize, chunking: Chunking) usize {
+    return switch (chunking) {
+        .byte1 => start + 1,
+        .byte3 => @min(start + 3, source.len),
+        .whole => source.len,
+        .word => blk: {
+            var end = start;
+            while (end < source.len) {
+                end += 1;
+                if (source[end - 1] == ' ' or source[end - 1] == '\n') break;
+            }
+            break :blk end;
+        },
+    };
+}
+
+fn commitCollect(alloc: Allocator, processor: *MarkdownProcessor, bytes: ?[]const u8, events: *std.ArrayList(Event)) !void {
+    var collector = EventCollector{ .alloc = alloc, .events = events };
+    const completions = collector.completions();
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    if (bytes) |input| {
+        try processor.pushWithCompletions(alloc, input, &out, completions);
+    } else {
+        try processor.flushWithCompletions(alloc, &out, completions);
+    }
+    try collector.appendPendingText(&out);
+}
+
+fn renderPreviewDisplay(alloc: Allocator, processor: *const MarkdownProcessor, out: *std.ArrayList(u8)) !void {
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    _ = try processor.renderProvisional(alloc, &tail);
+    for (tail.items) |event| try appendEventDisplay(alloc, event, out);
+}
+
+fn displayOf(alloc: Allocator, events: []const Event) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    for (events) |event| try appendEventDisplay(alloc, event, &out);
+    return out.toOwnedSlice(alloc);
+}
+
+fn appendEventDisplay(alloc: Allocator, event: Event, out: *std.ArrayList(u8)) !void {
+    switch (event) {
+        .text => |text| try out.appendSlice(alloc, text),
+        .attempt_restart => |text| try out.appendSlice(alloc, text),
+        .table => |table| try renderTablePayload(alloc, table, out),
+        .code_block => |block| try renderCodeBlockPayload(alloc, block, out),
+        .thematic_rule => try writeHorizontalRule(alloc, out),
+        .attempt_start, .operational_text_shown, .assistant_tail => {},
+    }
+}
+
+fn plainOf(alloc: Allocator, events: []const Event, with_code: bool) ![]u8 {
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    for (events) |event| switch (event) {
+        .text => |text| try raw.appendSlice(alloc, text),
+        .table => |table| try appendTableCells(alloc, &raw, table),
+        .code_block => |block| if (with_code) try raw.appendSlice(alloc, block.code),
+        else => {},
+    };
+    if (with_code) return stripEscapes(alloc, raw.items);
+    const unlinked = try withoutInlineCode(alloc, raw.items);
+    defer alloc.free(unlinked);
+    return stripEscapes(alloc, unlinked);
+}
+
+fn withoutInlineCode(alloc: Allocator, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var rest = bytes;
+    while (std.mem.find(u8, rest, ansi.inline_code_open)) |start| {
+        try out.appendSlice(alloc, rest[0..start]);
+        const after = rest[start + ansi.inline_code_open.len ..];
+        const end = std.mem.find(u8, after, ansi.inline_code_close) orelse after.len;
+        rest = after[@min(end + ansi.inline_code_close.len, after.len)..];
+    }
+    try out.appendSlice(alloc, rest);
+    return out.toOwnedSlice(alloc);
+}
+
+fn appendTableCells(alloc: Allocator, raw: *std.ArrayList(u8), table: TablePayload) !void {
+    for (table.rows) |row| {
+        for (row.cells) |cell| {
+            try raw.appendSlice(alloc, cell);
+            try raw.append(alloc, ' ');
+        }
+        try raw.append(alloc, '\n');
+    }
+}
+
+fn normalizedEvents(alloc: Allocator, events: []const Event) !std.ArrayList(Event) {
+    var out: std.ArrayList(Event) = .empty;
+    errdefer deinitEvents(alloc, &out);
+    for (events) |event| {
+        if (event == .text and event.text.len == 0) continue;
+        if (event == .text and out.items.len > 0 and std.meta.activeTag(out.items[out.items.len - 1]) == .text) {
+            const last = &out.items[out.items.len - 1];
+            const old_len = last.text.len;
+            const merged = try alloc.realloc(last.text, old_len + event.text.len);
+            @memcpy(merged[old_len..], event.text);
+            last.text = merged;
+            continue;
+        }
+        var copy = try event.clone(alloc);
+        errdefer copy.deinit(alloc);
+        try out.append(alloc, copy);
+    }
+    return out;
+}
+
+fn expectSameEvents(alloc: Allocator, expected: []const Event, actual: []const Event) !void {
+    var want = try normalizedEvents(alloc, expected);
+    defer deinitEvents(alloc, &want);
+    var got = try normalizedEvents(alloc, actual);
+    defer deinitEvents(alloc, &got);
+    try std.testing.expectEqualDeep(want.items, got.items);
+}
+
+fn countTag(events: []const Event, tag: std.meta.Tag(Event)) usize {
+    var count: usize = 0;
+    for (events) |event| count += @intFromBool(std.meta.activeTag(event) == tag);
+    return count;
+}
+
+fn runPreviewDocument(alloc: Allocator, source: []const u8, chunking: Chunking, check: PreviewCheck, tally: *PreviewTally) !std.ArrayList(Event) {
+    link_id_counter = 1;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var events: std.ArrayList(Event) = .empty;
+    errdefer deinitEvents(alloc, &events);
+    var pos: usize = 0;
+    while (pos < source.len) {
+        const end = nextChunkEnd(source, pos, chunking);
+        try commitCollect(alloc, &processor, source[pos..end], &events);
+        pos = end;
+        if (check != .none) try checkPreview(alloc, &processor, check, tally);
+    }
+    try commitCollect(alloc, &processor, null, &events);
+    return events;
+}
+
+fn checkPreview(alloc: Allocator, processor: *const MarkdownProcessor, check: PreviewCheck, tally: *PreviewTally) !void {
+    const before = try heldState(alloc, processor);
+    defer alloc.free(before);
+    const counter_before = link_id_counter;
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    _ = try processor.renderProvisional(alloc, &tail);
+    const after = try heldState(alloc, processor);
+    defer alloc.free(after);
+    try std.testing.expectEqualSlices(u8, before, after);
+    try std.testing.expectEqual(counter_before, link_id_counter);
+    tally.renders += 1;
+    if (check == .state) return;
+    if (check == .marks) {
+        const shown = try plainOf(alloc, tail.items, false);
+        defer alloc.free(shown);
+        tally.marks_checked += 1;
+        try expectNoRawMarks(shown);
+        return;
+    }
+    const shown = try plainOf(alloc, tail.items, true);
+    defer alloc.free(shown);
+    tally.words_checked += try expectHeldWordsShown(alloc, processor, shown);
+}
+
+fn heldState(alloc: Allocator, p: *const MarkdownProcessor) ![]u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(alloc);
+    const parts = [_][]const u8{ p.line_buf.items, p.pending_top_level_line.items, p.pipe_buf.items, p.code_buf.items, p.code_language.items };
+    for (parts) |part| {
+        try buf.appendSlice(alloc, part);
+        try buf.append(alloc, 0);
+    }
+    try buf.append(alloc, @intFromBool(p.in_code_block));
+    try buf.append(alloc, @intFromBool(p.in_pipe_block));
+    try buf.append(alloc, @intFromBool(p.active_definition));
+    try buf.append(alloc, @intFromBool(p.previous_line_was_blank));
+    const footnote_count = p.footnotes.items.len;
+    try buf.appendSlice(alloc, std.mem.asBytes(&footnote_count));
+    try buf.appendSlice(alloc, std.mem.asBytes(&p.next_footnote_number));
+    for (p.footnotes.items) |note| {
+        try buf.appendSlice(alloc, note.label);
+        try buf.append(alloc, 0);
+        try buf.appendSlice(alloc, note.body.items);
+        try buf.append(alloc, 0);
+    }
+    return buf.toOwnedSlice(alloc);
+}
+
+fn stripEscapes(alloc: Allocator, bytes: []const u8) ![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < bytes.len) {
+        if (bytes[i] != 0x1b) {
+            try out.append(alloc, bytes[i]);
+            i += 1;
+            continue;
+        }
+        i += 1;
+        if (i >= bytes.len) break;
+        if (bytes[i] == '[') {
+            i += 1;
+            while (i < bytes.len and (bytes[i] < 0x40 or bytes[i] > 0x7e)) i += 1;
+            i += 1;
+            continue;
+        }
+        if (bytes[i] == ']') {
+            i += 1;
+            while (i < bytes.len and bytes[i] != 0x07 and bytes[i] != 0x1b) i += 1;
+            if (i < bytes.len and bytes[i] == 0x1b) {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn expectNoRawMarks(plain: []const u8) !void {
+    for ([_][]const u8{ "**", "~~", "](", "\\x" }) |needle| {
+        if (std.mem.find(u8, plain, needle) != null) return error.RawMarkShown;
+    }
+    var ticks: usize = 0;
+    for (plain) |byte| ticks += @intFromBool(byte == '`');
+    if (ticks % 2 == 1) return error.RawMarkShown;
+    var lines = std.mem.splitScalar(u8, plain, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.trimStart(u8, line, " \t").len > 0 and std.mem.trimStart(u8, line, " \t")[0] == pipe_byte) {
+            return error.RawPipeShown;
+        }
+    }
+}
+
+fn expectHeldWordsShown(alloc: Allocator, p: *const MarkdownProcessor, plain: []const u8) !usize {
+    var checked: usize = 0;
+    const decided = if (p.in_code_block or opensTableRow(p))
+        p.line_buf.items
+    else
+        p.line_buf.items[0..try inline_render.decidedOpenLength(alloc, withoutIncompleteUtf8(p.line_buf.items))];
+    const open_line_hidden = decided.len > 0 and opensWithBlockMarkersOnly(decided);
+    const parts = [_][]const u8{ p.pending_top_level_line.items, if (open_line_hidden) "" else decided, p.pipe_buf.items, p.code_buf.items };
+    for (parts) |held| {
+        var i: usize = 0;
+        while (i < held.len) {
+            if (held[i] == '[' and i + 1 < held.len and held[i + 1] == '^') {
+                i = (std.mem.findScalarPos(u8, held, i, ']') orelse held.len - 1) + 1;
+                continue;
+            }
+            if (held[i] == ']' and i + 1 < held.len and held[i + 1] == '(') {
+                i = (std.mem.findScalarPos(u8, held, i, ')') orelse held.len - 1) + 1;
+                continue;
+            }
+            if (held[i] == '[' and i + 2 < held.len and held[i + 2] == ']' and
+                std.mem.findScalar(u8, " xX", held[i + 1]) != null and
+                (i + 3 == held.len or held[i + 3] == ' '))
+            {
+                i += 3;
+                continue;
+            }
+            if (!std.ascii.isAlphanumeric(held[i])) {
+                i += 1;
+                continue;
+            }
+            const start = i;
+            while (i < held.len and std.ascii.isAlphanumeric(held[i])) i += 1;
+            const word = held[start..i];
+            checked += 1;
+            if (std.mem.find(u8, plain, word) == null) return error.WordNotShown;
+        }
+    }
+    return checked;
+}
+
+test "provisional render never changes committed output" {
+    const alloc = std.testing.allocator;
+    var tally = PreviewTally{};
+    for (preview_docs) |doc| {
+        var whole = try runPreviewDocument(alloc, doc.source, .whole, .none, &tally);
+        defer deinitEvents(alloc, &whole);
+        for ([_]Chunking{ .byte1, .byte3, .word }) |chunking| {
+            var plain = try runPreviewDocument(alloc, doc.source, chunking, .none, &tally);
+            defer deinitEvents(alloc, &plain);
+            try expectSameEvents(alloc, whole.items, plain.items);
+            var previewed = try runPreviewDocument(alloc, doc.source, chunking, .state, &tally);
+            defer deinitEvents(alloc, &previewed);
+            try expectSameEvents(alloc, whole.items, previewed.items);
+        }
+    }
+}
+
+test "provisional text shows no raw marks" {
+    const alloc = std.testing.allocator;
+    var tally = PreviewTally{};
+    for (commit_documents) |doc| {
+        for ([_]Chunking{ .byte1, .byte3, .word }) |chunking| {
+            var events = try runPreviewDocument(alloc, doc.source, chunking, .marks, &tally);
+            deinitEvents(alloc, &events);
+        }
+    }
+}
+
+test "provisional text shows every received word" {
+    const alloc = std.testing.allocator;
+    var tally = PreviewTally{};
+    for (commit_documents) |doc| {
+        var events = try runPreviewDocument(alloc, doc.source, .word, .words, &tally);
+        deinitEvents(alloc, &events);
+    }
+}
+
+const open_line_documents = [_]PreviewDoc{
+    .{ .name = "bullets", .source = "Here is the plan:\n\n- First item with a few words\n- Second item that is long enough to wrap onto a second row\n* Star bullet item\n+ Plus bullet item\n\nDone with bullets.\n" },
+    .{ .name = "ordered", .source = "Steps:\n\n1. Build the binary\n2. Run the tests\n10. Ship it with a longer line of text\n" },
+    .{ .name = "nested", .source = "- Outer one\n  - Inner one\n  - Inner two with `code` inside\n    1. Deep ordered\n- Outer two\n" },
+    .{ .name = "inline-code", .source = "Run `zig build test` and then `bun test tui-resize.test.ts` to check it.\n\nThe value `x` is set, and ``a `tick` inside`` works too.\n" },
+    .{ .name = "emphasis", .source = "This is **bold text** and *italic text* and ***both*** here.\n\nA __strong__ word and _em_ word, and a snake_case_name stays plain.\n" },
+    .{ .name = "links", .source = "See [the docs](https://fx.sh/docs) and https://example.com/page for more.\n" },
+    .{ .name = "lookalike", .source = "It was -5 degrees outside.\n* note this is a star line\n2024. was a year.\na - b - c is a dash list in prose\nPrice is $5 * 3 = $15.\n" },
+    .{ .name = "cjk", .source = "日本語のテキストです。**太字**と`コード`があります。\n\n- 項目一 rocket\n- 項目二 thumbs\n" },
+    .{ .name = "headings-quote", .source = "# Title here\n\n## Section two\n\n> quoted **line** with `code`\n" },
+    .{ .name = "tasks", .source = "- [ ] open task\n- [x] done task\n" },
+    .{ .name = "after-pipe-prose", .source = "Use `a | b` for OR.\nThis is **bold text** here.\n10. Ship it now\n" },
+    .{ .name = "quote-ordered", .source = "> 1. first item here\n> 2. second item\n" },
+    .{ .name = "literal-bullet", .source = "• first item here\n• second item\n" },
+    .{ .name = "footnote-definition", .source = "A claim[^1] here.\n\n[^1]: the body of the note\n" },
+    .{ .name = "definition-list", .source = "Term\n: the body here\n" },
+    .{ .name = "link-title", .source = "See [docs](https://fx.sh \"a) b\") now and [x](<https://fx.sh/a b>) too.\n" },
+    .{ .name = "footnote-reference", .source = "See [^a **b] text here.\n" },
+    .{ .name = "escaped-bracket", .source = "a \\[see https://fx.sh ](bad) end\n" },
+    .{ .name = "joined-graphemes", .source = "A \u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467} family, \u{1F44D}\u{1F3FD} ok, and \u{304B}\u{3099}\u{304D} kana.\n" },
+};
+
+const StyledByte = struct { byte: u8, style: u64 };
+
+fn styledBytes(alloc: Allocator, display: []const u8) ![]StyledByte {
+    var out: std.ArrayList(StyledByte) = .empty;
+    errdefer out.deinit(alloc);
+    var style: u64 = 0;
+    var i: usize = 0;
+    while (i < display.len) {
+        if (display[i] != 0x1b) {
+            try out.append(alloc, .{ .byte = display[i], .style = style });
+            i += 1;
+            continue;
+        }
+        if (i + 1 < display.len and display[i + 1] == ']') {
+            const end = std.mem.findAnyPos(u8, display, i + 2, "\x07\x1b") orelse display.len;
+            const osc = display[i + 2 .. end];
+            if (std.mem.startsWith(u8, osc, "8;")) {
+                const uri_start = (std.mem.findScalarPos(u8, osc, 2, ';') orelse osc.len - 1) + 1;
+                style = if (uri_start < osc.len) style | (1 << 63) else style & ~@as(u64, 1 << 63);
+            }
+            i = if (end < display.len and display[end] == 0x1b) end + 2 else end + 1;
+            continue;
+        }
+        if (i + 1 < display.len and display[i + 1] == '[') {
+            var end = i + 2;
+            while (end < display.len and (display[end] < 0x40 or display[end] > 0x7e)) end += 1;
+            if (end < display.len and display[end] == 'm') {
+                var hash = std.hash.Wyhash.init(style);
+                hash.update(display[i + 2 .. end]);
+                style = if (end == i + 2 or std.mem.eql(u8, display[i + 2 .. end], "0")) 0 else (hash.final() & ~@as(u64, 1 << 63)) | (style & (1 << 63));
+            }
+            i = end + 1;
+            continue;
+        }
+        i += 1;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn expectShownIsFinalPrefix(alloc: Allocator, shown_display: []const u8, final_display: []const u8) !void {
+    const shown = try styledBytes(alloc, shown_display);
+    defer alloc.free(shown);
+    const final = try styledBytes(alloc, final_display);
+    defer alloc.free(final);
+    var len = shown.len;
+    while (len > 0 and (shown[len - 1].byte == ' ' or shown[len - 1].byte == '\n')) len -= 1;
+    if (len > final.len) return error.ShownCellChanged;
+    for (shown[0..len], final[0..len]) |s, f| {
+        if (s.byte != f.byte) return error.ShownCellChanged;
+        if (s.byte != ' ' and s.byte != '\n' and s.style != f.style) return error.ShownStyleChanged;
+    }
+}
+
+test "a streamed open line never shows a cell that changes later" {
+    const alloc = std.testing.allocator;
+    var tally = PreviewTally{};
+    for (open_line_documents) |doc| {
+        var whole = try runPreviewDocument(alloc, doc.source, .whole, .none, &tally);
+        defer deinitEvents(alloc, &whole);
+        const final_display = try displayOf(alloc, whole.items);
+        defer alloc.free(final_display);
+        for ([_]Chunking{ .byte1, .byte3 }) |chunking| {
+            link_id_counter = 1;
+            var processor = MarkdownProcessor{};
+            defer processor.deinit(alloc);
+            var committed: std.ArrayList(Event) = .empty;
+            defer deinitEvents(alloc, &committed);
+            var pos: usize = 0;
+            while (pos < doc.source.len) {
+                const end = nextChunkEnd(doc.source, pos, chunking);
+                try commitCollect(alloc, &processor, doc.source[pos..end], &committed);
+                pos = end;
+                var shown: std.ArrayList(u8) = .empty;
+                defer shown.deinit(alloc);
+                for (committed.items) |event| try appendEventDisplay(alloc, event, &shown);
+                try renderPreviewDisplay(alloc, &processor, &shown);
+                expectShownIsFinalPrefix(alloc, shown.items, final_display) catch |err| {
+                    std.debug.print("doc {s} split {s} at byte {d}: shown {f}\n", .{ doc.name, @tagName(chunking), pos, std.zig.fmtString(shown.items) });
+                    return err;
+                };
+            }
+        }
+    }
+}
+
+const DecidedCase = struct { open: []const u8, shows: []const u8 };
+
+const decided_cases = [_]DecidedCase{
+    .{ .open = "word", .shows = "" },
+    .{ .open = "two words", .shows = "two" },
+    .{ .open = "Run `zig build", .shows = "Run" },
+    .{ .open = "Run `zig build` and", .shows = "Run `zig build`" },
+    .{ .open = "a ``x ` y", .shows = "a" },
+    .{ .open = "This is **bold te", .shows = "This is" },
+    .{ .open = "This is **bold text*", .shows = "This is" },
+    .{ .open = "This is **bold text** and", .shows = "This is **bold text**" },
+    .{ .open = "and ***both***", .shows = "and" },
+    .{ .open = "and ***both*** here", .shows = "and ***both***" },
+    .{ .open = "an *open italic", .shows = "an" },
+    .{ .open = "x snake_case_name y", .shows = "x snake_case_name" },
+    .{ .open = "See [the docs", .shows = "See" },
+    .{ .open = "See [the docs]", .shows = "See" },
+    .{ .open = "See [the docs](https://fx.sh/do", .shows = "See" },
+    .{ .open = "See [the docs](https://fx.sh/docs) and", .shows = "See [the docs](https://fx.sh/docs)" },
+    .{ .open = "go <https://exa", .shows = "go" },
+    .{ .open = "a b\\", .shows = "a" },
+    .{ .open = "- First ite", .shows = "- First" },
+    .{ .open = "- ", .shows = "" },
+    .{ .open = "1", .shows = "" },
+    .{ .open = "10", .shows = "" },
+    .{ .open = "10.", .shows = "" },
+    .{ .open = "10. Ship it", .shows = "10. Ship" },
+    .{ .open = "2024", .shows = "" },
+    .{ .open = "* note th", .shows = "* note" },
+    .{ .open = "-5 degr", .shows = "-5" },
+    .{ .open = "# Tit", .shows = "" },
+    .{ .open = "# Title he", .shows = "# Title" },
+    .{ .open = "- [ ] do", .shows = "- [ ]" },
+    .{ .open = "日本語です", .shows = "日本語で" },
+    .{ .open = "日本語です`コー", .shows = "日本語です" },
+    .{ .open = "Use `a | b` for OR.\nThis is **bo", .shows = "Use `a | b` for OR.\nThis is" },
+    .{ .open = "Use `a | b` for OR.\n1", .shows = "Use `a | b` for OR.\n" },
+    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is **bo", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\nThis is" },
+    .{ .open = "| A | B |\n| --- | --- |\n| 1 | 2 |\n1", .shows = "| A | B |\n| --- | --- |\n| 1 | 2 |\n" },
+    .{ .open = "> 1. ", .shows = "" },
+    .{ .open = "\u{2022} ", .shows = "" },
+    .{ .open = "[^1]: ", .shows = "" },
+    .{ .open = "Term\n: ", .shows = "Term" },
+    .{ .open = "See [docs](https://fx.sh \"a) ", .shows = "See" },
+    .{ .open = "See [docs](<https://fx.sh/a) ", .shows = "See" },
+    .{ .open = "See [docs](https://fx.sh \"a\") and", .shows = "See [docs](https://fx.sh \"a\")" },
+    .{ .open = "a \\[see https://fx.sh ", .shows = "a" },
+    .{ .open = "a \\[see](x) then", .shows = "a \\[see](x)" },
+    .{ .open = "[see https://fx.sh more](x y z) and", .shows = "[see https://fx.sh more](x y z)" },
+    .{ .open = "[see https://fx.sh more](x y z", .shows = "" },
+    .{ .open = "A \u{1F468}\u{200D}", .shows = "A" },
+    .{ .open = "A \u{1F468}\u{200D}\u{1F469}", .shows = "A" },
+    .{ .open = "A \u{304B}\u{3099}", .shows = "A" },
+    .{ .open = "A \u{304B}\u{3099}\u{304D}", .shows = "A \u{304B}\u{3099}" },
+};
+
+test "an open line shows only the words whose final form is known" {
+    const alloc = std.testing.allocator;
+    for (decided_cases) |case| {
+        link_id_counter = 1;
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var pushed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &pushed);
+        try commitCollect(alloc, &processor, case.open, &pushed);
+        var preview: std.ArrayList(u8) = .empty;
+        defer preview.deinit(alloc);
+        try renderPreviewDisplay(alloc, &processor, &preview);
+
+        link_id_counter = 1;
+        var reference = MarkdownProcessor{};
+        defer reference.deinit(alloc);
+        var expected_events: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &expected_events);
+        try commitCollect(alloc, &reference, case.shows, &expected_events);
+        try commitCollect(alloc, &reference, null, &expected_events);
+        const expected = try displayOf(alloc, expected_events.items);
+        defer alloc.free(expected);
+        std.testing.expectEqualStrings(std.mem.trimEnd(u8, expected, "\n"), std.mem.trimEnd(u8, preview.items, "\n")) catch |err| {
+            std.debug.print("open line {f}\n", .{std.zig.fmtString(case.open)});
+            return err;
+        };
+    }
+}
+
+const CutTally = struct {
+    cuts: usize = 0,
+    compared: usize = 0,
+    compared_with_table: usize = 0,
+    compared_with_code: usize = 0,
+    compared_table_header: usize = 0,
+    skipped_open_end: usize = 0,
+};
+
+fn withDelimiterRow(alloc: Allocator, held: *const MarkdownProcessor, prefix: []const u8, out: *std.ArrayList(u8)) ![]const u8 {
+    if (held.in_pipe_block) {
+        const header_line = held.pipe_buf.items[0..std.mem.findScalar(u8, held.pipe_buf.items, '\n').?];
+        const header_end = prefix.len - held.line_buf.items.len;
+        try out.appendSlice(alloc, prefix[0..header_end]);
+        try appendLiteralDelimiter(alloc, out, tableColumnCount(header_line));
+        try out.appendSlice(alloc, prefix[header_end..]);
+    } else {
+        try out.appendSlice(alloc, prefix);
+        try out.append(alloc, '\n');
+        try appendLiteralDelimiter(alloc, out, tableColumnCount(held.line_buf.items));
+    }
+    return out.items;
+}
+
+fn appendLiteralDelimiter(alloc: Allocator, out: *std.ArrayList(u8), columns: usize) !void {
+    try out.append(alloc, '|');
+    for (0..columns) |_| try out.appendSlice(alloc, "---|");
+    try out.append(alloc, '\n');
+}
+
+fn expectTailMatchesCommit(alloc: Allocator, source: []const u8, cut: usize, tally: *CutTally) !void {
+    tally.cuts += 1;
+    link_id_counter = 1;
+    var held = MarkdownProcessor{};
+    defer held.deinit(alloc);
+    var pushed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &pushed);
+    try commitCollect(alloc, &held, source[0..cut], &pushed);
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    const result = try held.renderProvisional(alloc, &tail);
+    if (result.open_end_applied) {
+        tally.skipped_open_end += 1;
+        return;
+    }
+    var completed: std.ArrayList(u8) = .empty;
+    defer completed.deinit(alloc);
+    const input = if (result.table_header_completed) try withDelimiterRow(alloc, &held, source[0..cut], &completed) else source[0..cut];
+    link_id_counter = 1;
+    var fresh = MarkdownProcessor{};
+    defer fresh.deinit(alloc);
+    var committed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &committed);
+    try commitCollect(alloc, &fresh, input, &committed);
+    try commitCollect(alloc, &fresh, null, &committed);
+    var shown: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &shown);
+    try appendCopies(alloc, &shown, pushed.items);
+    try appendCopies(alloc, &shown, tail.items);
+    try expectSameEvents(alloc, committed.items, shown.items);
+    tally.compared += 1;
+    tally.compared_with_table += @intFromBool(countTag(tail.items, .table) > 0);
+    tally.compared_with_code += @intFromBool(countTag(tail.items, .code_block) > 0);
+    tally.compared_table_header += @intFromBool(result.table_header_completed);
+}
+
+fn expectGuessedDelimiterComesNext(alloc: Allocator, source: []const u8, cut: usize) !void {
+    link_id_counter = 1;
+    var held = MarkdownProcessor{};
+    defer held.deinit(alloc);
+    var pushed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &pushed);
+    try commitCollect(alloc, &held, source[0..cut], &pushed);
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    const result = try held.renderProvisional(alloc, &tail);
+    if (!result.table_header_completed) return;
+    const held_header_bytes = if (held.in_pipe_block) held.pipe_buf.items.len else 0;
+    const header_start = cut - held.line_buf.items.len - held_header_bytes;
+    const header_end = std.mem.findScalarPos(u8, source, header_start, '\n') orelse return error.GuessedTableNotInReply;
+    const next_start = header_end + 1;
+    const next_end = std.mem.findScalarPos(u8, source, next_start, '\n') orelse source.len;
+    if (!bp.isSeparatorLine(source[next_start..next_end])) return error.GuessedTableNotInReply;
+}
+
+fn appendCopies(alloc: Allocator, dest: *std.ArrayList(Event), src: []const Event) !void {
+    for (src) |event| {
+        var copy = try event.clone(alloc);
+        errdefer copy.deinit(alloc);
+        try dest.append(alloc, copy);
+    }
+}
+
+test "preview equals commit at every cut point" {
+    const alloc = std.testing.allocator;
+    var tally = CutTally{};
+    for (commit_documents) |doc| {
+        for (1..doc.source.len + 1) |cut| {
+            try expectTailMatchesCommit(alloc, doc.source, cut, &tally);
+            try expectGuessedDelimiterComesNext(alloc, doc.source, cut);
+        }
+    }
+}
+
+test "provisional preview of a one megabyte line completes" {
+    const alloc = std.testing.allocator;
+    var collected: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &collected);
+    var collector = EventCollector{ .alloc = alloc, .events = &collected };
+    const completions = collector.completions();
+    const megabyte = 1024 * 1024;
+    const unit = "word **b** ";
+    const source = try alloc.alloc(u8, megabyte);
+    defer alloc.free(source);
+    for (source, 0..) |*byte, index| byte.* = unit[index % unit.len];
+
+    link_id_counter = 1;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    const chunk = 64 * 1024;
+    var pos: usize = 0;
+    while (pos < source.len) : (pos += chunk) {
+        try processor.pushWithCompletions(alloc, source[pos..@min(pos + chunk, source.len)], &committed, completions);
+    }
+    try std.testing.expectEqual(@as(usize, 0), committed.items.len);
+
+    var preview: std.ArrayList(u8) = .empty;
+    defer preview.deinit(alloc);
+    try renderPreviewDisplay(alloc, &processor, &preview);
+    const plain = try stripEscapes(alloc, preview.items);
+    defer alloc.free(plain);
+    try expectNoRawMarks(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "word") != null);
+}
+
+test "UTF-8 split across chunks never shows partial bytes" {
+    const alloc = std.testing.allocator;
+    var tally = PreviewTally{};
+    const source = "Caf\u{e9} \u{2615} **bold** end\n";
+    var whole_events = try runPreviewDocument(alloc, source, .whole, .none, &tally);
+    defer deinitEvents(alloc, &whole_events);
+    const whole = try displayOf(alloc, whole_events.items);
+    defer alloc.free(whole);
+    var split_events = try runPreviewDocument(alloc, source, .byte1, .marks, &tally);
+    defer deinitEvents(alloc, &split_events);
+    const split = try displayOf(alloc, split_events.items);
+    defer alloc.free(split);
+    try std.testing.expectEqualStrings(whole, split);
+}
+
+test "unclosed bold stays literal at the end and never shows in a preview" {
+    const alloc = std.testing.allocator;
+    var tally = PreviewTally{};
+    const source = "Start **bold never closed";
+    var whole_events = try runPreviewDocument(alloc, source, .whole, .none, &tally);
+    defer deinitEvents(alloc, &whole_events);
+    const whole = try displayOf(alloc, whole_events.items);
+    defer alloc.free(whole);
+    try std.testing.expect(std.mem.find(u8, whole, "**bold never closed") != null);
+    var split_events = try runPreviewDocument(alloc, source, .byte1, .marks, &tally);
+    defer deinitEvents(alloc, &split_events);
+    const split = try displayOf(alloc, split_events.items);
+    defer alloc.free(split);
+    try std.testing.expectEqualStrings(whole, split);
+}
+
+test "footnote definitions stay held and preview with their body" {
+    const alloc = std.testing.allocator;
+    var collected: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &collected);
+    var collector = EventCollector{ .alloc = alloc, .events = &collected };
+    const completions = collector.completions();
+    var tally = PreviewTally{};
+    const source = "Cache[^c] is short.\n[^c]: Scoped to the **request** lifetime.\n";
+    var whole_events = try runPreviewDocument(alloc, source, .whole, .none, &tally);
+    defer deinitEvents(alloc, &whole_events);
+    const whole = try displayOf(alloc, whole_events.items);
+    defer alloc.free(whole);
+    var split_events = try runPreviewDocument(alloc, source, .byte1, .marks, &tally);
+    defer deinitEvents(alloc, &split_events);
+    const split = try displayOf(alloc, split_events.items);
+    defer alloc.free(split);
+    try std.testing.expectEqualStrings(whole, split);
+
+    link_id_counter = 1;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    try processor.pushWithCompletions(alloc, source, &committed, completions);
+    var preview: std.ArrayList(u8) = .empty;
+    defer preview.deinit(alloc);
+    try renderPreviewDisplay(alloc, &processor, &preview);
+    const plain = try stripEscapes(alloc, preview.items);
+    defer alloc.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "lifetime") != null);
+    try expectNoRawMarks(plain);
+}
+
+test "a held line and its terminal-safe copy agree on a leading pipe, whatever bytes lead" {
+    const alloc = std.testing.allocator;
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    const leads = [_][]const u8{ "", " ", "\t", " \t", "\r", "\x1b[31m", "\x1b]0;t\x07", "\xc2\x9b", "\xff", "\xef\xbb\xbf", "\xc2\xa0", "\xe2\x80\x8b" };
+    for (leads) |lead| {
+        for (0..256) |byte| {
+            raw.clearRetainingCapacity();
+            try raw.appendSlice(alloc, lead);
+            try raw.append(alloc, @intCast(byte));
+            try raw.appendSlice(alloc, "| a | b");
+            safe.clearRetainingCapacity();
+            try text_utils.appendTerminalSafeText(alloc, &safe, raw.items);
+            try std.testing.expectEqual(startsWithPipe(raw.items), startsWithPipe(safe.items));
+        }
+    }
+}
+
+const fuzz_preview_pieces = [_][]const u8{
+    "**",                                 "*",     "~~",       "`",      "[",   "](", ")",       "|",
+    "| --- |\n",                          "\n",    " ",        "- ",     "1. ", "> ", "# ",      "[^a]: ",
+    "[^a]",                               "```\n", "word",     "\u{e9}", "\\",  "_",  "| a |\n", "\x1b[31m",
+    "\x1b]8;;https://example.test\x1b\\", "\x07",  "\xc2\x9b", "\xff",
+};
+
+fn fuzzProvisionalPreviews(_: void, smith: *std.testing.Smith) !void {
+    const alloc = std.testing.allocator;
+    var source: std.ArrayList(u8) = .empty;
+    defer source.deinit(alloc);
+    for (0..smith.valueRangeAtMost(u8, 0, 48)) |_| {
+        try source.appendSlice(alloc, fuzz_preview_pieces[smith.index(fuzz_preview_pieces.len)]);
+    }
+    var tally = PreviewTally{};
+    var whole = try runPreviewDocument(alloc, source.items, .whole, .none, &tally);
+    defer deinitEvents(alloc, &whole);
+
+    link_id_counter = 1;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &committed);
+    var preview: std.ArrayList(u8) = .empty;
+    defer preview.deinit(alloc);
+    var start: usize = 0;
+    while (start < source.items.len) {
+        const len: usize = smith.valueRangeAtMost(u16, 1, @intCast(source.items.len - start));
+        try commitCollect(alloc, &processor, source.items[start..][0..len], &committed);
+        preview.clearRetainingCapacity();
+        try renderPreviewDisplay(alloc, &processor, &preview);
+        start += len;
+    }
+    try commitCollect(alloc, &processor, null, &committed);
+    try expectSameEvents(alloc, whole.items, committed.items);
+    var cuts = CutTally{};
+    const cut: usize = smith.valueRangeAtMost(u32, 0, @intCast(source.items.len));
+    try expectTailMatchesCommit(alloc, source.items, cut, &cuts);
+}
+
+test "an empty fuzz document previews as nothing and matches its commit" {
+    var smith: std.testing.Smith = .{ .in = "" };
+    try fuzzProvisionalPreviews({}, &smith);
+}
+
+test "provisional previews keep committed output for fuzzed splits" {
+    try std.testing.fuzz({}, fuzzProvisionalPreviews, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "**bold\n| a | b |\n",
+            "```sh\nls\n",
+            "Cafe\xcc\x81 [^a]",
+        })),
+    });
+}
+
+const OpenCase = struct {
+    input: []const u8,
+    visible: []const u8,
+    styled: []const u8 = "",
+    code: []const u8 = "",
+    source: []const u8,
+};
+
+const open_cases = [_]OpenCase{
+    .{ .input = "Text with **bold", .visible = "Text with", .source = "an unclosed bold waits" },
+    .{ .input = "**incomplete", .visible = "", .source = "an unclosed bold waits" },
+    .{ .input = "Text with **bold text**", .visible = "Text with", .source = "the last word waits, and the bold pair it closes waits with it" },
+    .{ .input = "**bold1** and **bold2**", .visible = "bold1 and", .styled = ansi.bold_open ++ "bold1", .source = "a closed bold shows bold" },
+    .{ .input = "**first** and **second", .visible = "first and", .styled = ansi.bold_open ++ "first", .source = "a closed bold shows bold" },
+    .{ .input = "Here is some **bold tex", .visible = "Here is some", .source = "an unclosed bold waits" },
+    .{ .input = "**xxx*", .visible = "", .source = "a half-closed bold waits: the next star may close it" },
+    .{ .input = "**bold text*", .visible = "", .source = "a half-closed bold waits" },
+    .{ .input = "Text with **bold*", .visible = "Text with", .source = "a half-closed bold waits" },
+    .{ .input = "This is **bold text*", .visible = "This is", .source = "a half-closed bold waits" },
+    .{ .input = "Text with `code", .visible = "Text with", .source = "an unclosed code span waits" },
+    .{ .input = "`incomplete", .visible = "", .source = "an unclosed code span waits" },
+    .{ .input = "Text with `inline code`", .visible = "Text with", .source = "the last word waits, and the code span it ends waits with it" },
+    .{ .input = "`code1` and `code2`", .visible = "code1 and", .code = "code1", .source = "a closed code span shows as code" },
+    .{ .input = "```code```", .visible = "", .source = "a fence line is structure" },
+    .{ .input = "Text with __italic", .visible = "Text with", .source = "an unclosed strong waits" },
+    .{ .input = "__incomplete", .visible = "", .source = "an unclosed strong waits" },
+    .{ .input = "__first__ and __second", .visible = "first and", .styled = ansi.bold_open ++ "first", .source = "a closed strong shows bold" },
+    .{ .input = "__xxx_", .visible = "", .source = "a half-closed strong waits" },
+    .{ .input = "__bold text_", .visible = "", .source = "a half-closed strong waits" },
+    .{ .input = "Text with *italic", .visible = "Text with", .source = "an unclosed italic waits" },
+    .{ .input = "*incomplete", .visible = "", .source = "an unclosed italic waits" },
+    .{ .input = "~~strikethrough~~", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "~hello", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "hello ~ world", .visible = "hello ~", .source = "one tilde is text" },
+    .{ .input = "Text with ~~strike", .visible = "Text with", .source = "an unclosed strike waits" },
+    .{ .input = "~~incomplete", .visible = "", .source = "an unclosed strike waits" },
+    .{ .input = "~~first~~ and ~~second", .visible = "first and", .styled = ansi.strike_open ++ "first", .source = "a closed strike shows struck" },
+    .{ .input = "~~xxx~", .visible = "", .source = "a half-closed strike waits" },
+    .{ .input = "~~strike text~", .visible = "", .source = "a half-closed strike waits" },
+    .{ .input = "***first*** and ***second", .visible = "first and", .styled = ansi.bold_open ++ "first", .source = "a closed bold italic shows" },
+    .{ .input = "***incomplete", .visible = "", .source = "an unclosed bold italic waits" },
+    .{ .input = "*italic* **bold** ***both", .visible = "italic bold", .styled = ansi.bold_open ++ "bold", .source = "closed spans show, the open one waits" },
+    .{ .input = "Check out [this lin", .visible = "Check out", .source = "an unfinished link waits" },
+    .{ .input = "Text [partial", .visible = "Text", .source = "an unfinished link waits" },
+    .{ .input = "[link with [brackets] inside](https://example.com)", .visible = "[link with [brackets]", .source = "a bracket that a blank follows is text" },
+    .{ .input = "[link1](url1) and [link2](url2)", .visible = "link1 and", .source = "a complete link shows" },
+    .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar", .visible = "", .source = "the destination stays open until its parenthesis closes" },
+    .{ .input = "[w](https://en.wikipedia.org/wiki/Foo_(bar))", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "snake_case_name", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "* Single item", .visible = "\u{2022} Single", .source = "a bullet shows once its first word is whole" },
+    .{ .input = "* Item with *italic* text", .visible = "\u{2022} Item with italic", .styled = ansi.italic_open ++ "italic", .source = "a closed italic in a list item shows" },
+    .{ .input = "-", .visible = "", .source = "block markers only show nothing" },
+    .{ .input = "1.", .visible = "", .source = "a number and a dot show nothing" },
+    .{ .input = "|", .visible = "", .source = "block markers only show nothing" },
+    .{ .input = "``````", .visible = "", .source = "backticks only show nothing" },
+    .{ .input = "hello~", .visible = "", .source = "the only word is the last word, which waits" },
+    .{ .input = "trailing mark *", .visible = "trailing mark", .source = "a lone end mark waits" },
+    .{ .input = "Price is 5 _", .visible = "Price is 5", .source = "a lone end mark waits" },
+    .{ .input = "Text with **", .visible = "Text with", .source = "an open mark with no content waits" },
+    .{ .input = "```sh", .visible = "", .source = "a fence line is structure" },
+    .{ .input = "`a``", .visible = "", .source = "fuzz: an unpartnered run waits" },
+    .{ .input = "**bold\t", .visible = "", .source = "fuzz: an unclosed bold waits even after a tab" },
+    .{ .input = "a](`b) c", .visible = "", .source = "fuzz: an unpartnered backtick holds the word it starts in" },
+    .{ .input = "e_case *snake_case *a* _", .visible = "e_case", .source = "fuzz: an opener left over after matching waits" },
+    .{ .input = "*one *two*", .visible = "", .source = "fuzz: an opener left over after matching waits" },
+    .{ .input = "_one _two_", .visible = "", .source = "fuzz: an opener left over after matching waits" },
+    .{ .input = "~~one ~~two~~", .visible = "", .source = "fuzz: an opener left over after matching waits" },
+    .{ .input = "word** end", .visible = "word**", .source = "fuzz: a closer with no opener stays literal, as in committed text" },
+    .{ .input = "**bold \\", .visible = "", .source = "fuzz: a lone trailing backslash waits" },
+};
+
+fn expectPreviewHas(bytes: []const u8, needle: []const u8) !void {
+    if (std.mem.find(u8, bytes, needle) == null) return error.OpenStyleMissing;
+}
+
+test "named open lines preview as open text" {
+    const alloc = std.testing.allocator;
+    for (open_cases) |case| {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(u8) = .empty;
+        defer committed.deinit(alloc);
+        try processor.push(alloc, case.input, &committed);
+        try std.testing.expectEqualStrings("", committed.items);
+
+        var preview: std.ArrayList(u8) = .empty;
+        defer preview.deinit(alloc);
+        try renderPreviewDisplay(alloc, &processor, &preview);
+        const plain = try stripEscapes(alloc, preview.items);
+        defer alloc.free(plain);
+        try std.testing.expectEqualStrings(case.visible, plain);
+        if (case.styled.len > 0) try expectPreviewHas(preview.items, case.styled);
+        if (case.code.len > 0) {
+            const needle = try alloc.print("{s}{s}", .{ ansi.inline_code_open, case.code });
+            defer alloc.free(needle);
+            try expectPreviewHas(preview.items, needle);
+        }
+    }
+}
+
+test "an open marker-only line never previews as a rule" {
+    const alloc = std.testing.allocator;
+    const open_lines = [_][]const u8{
+        "** **",
+        "---",
+        "***",
+        "___",
+        "```",
+        "- ",
+        "1. ",
+        "> ",
+        "# ",
+    };
+    for (open_lines) |open_line| {
+        var processor = MarkdownProcessor{};
+        defer processor.deinit(alloc);
+        var committed: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &committed);
+        const held = try alloc.print("w1\n{s}", .{open_line});
+        defer alloc.free(held);
+        try commitCollect(alloc, &processor, held, &committed);
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        _ = try processor.renderProvisional(alloc, &tail);
+        for (tail.items) |event| {
+            if (std.meta.activeTag(event) == .thematic_rule) return error.RulePreviewed;
+        }
+        const shown = try displayOf(alloc, tail.items);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings("w1\n", shown);
+    }
+}
+
+test "an open line with control bytes previews escaped, as committed text shows them" {
+    const alloc = std.testing.allocator;
+    const open_line = "Streaming \x1b[31mred\x1b[0m \x1b]0;title\x07 done";
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &committed);
+    try commitCollect(alloc, &processor, open_line, &committed);
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    _ = try processor.renderProvisional(alloc, &tail);
+    const shown = try displayOf(alloc, tail.items);
+    defer alloc.free(shown);
+
+    var reference_processor = MarkdownProcessor{};
+    defer reference_processor.deinit(alloc);
+    var reference_events: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &reference_events);
+    try commitCollect(alloc, &reference_processor, open_line ++ "\n", &reference_events);
+    try commitCollect(alloc, &reference_processor, null, &reference_events);
+    const reference = try displayOf(alloc, reference_events.items);
+    defer alloc.free(reference);
+
+    try std.testing.expect(std.mem.find(u8, shown, "\x1b]0;") == null);
+    try std.testing.expect(std.mem.find(u8, shown, "\x1b[31m") == null);
+    try std.testing.expect(std.mem.find(u8, shown, "\x07") == null);
+    const trimmed = std.mem.trimEnd(u8, reference, "\n");
+    try std.testing.expect(std.mem.find(u8, trimmed, shown) != null);
+}
+
+test "an open marker line that gains text previews as text, not as a rule" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &committed);
+    try commitCollect(alloc, &processor, "w1\n** ****w5", &committed);
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    _ = try processor.renderProvisional(alloc, &tail);
+    for (tail.items) |event| {
+        try std.testing.expect(std.meta.activeTag(event) != .thematic_rule);
+    }
+    const shown = try displayOf(alloc, tail.items);
+    defer alloc.free(shown);
+    try std.testing.expect(std.mem.find(u8, shown, "w5") == null);
+    try std.testing.expectEqualStrings("w1\n", shown);
+}
+
+test "open table row shows its open marks as styled text" {
+    const alloc = std.testing.allocator;
+    var processor = MarkdownProcessor{};
+    defer processor.deinit(alloc);
+    var committed: std.ArrayList(u8) = .empty;
+    defer committed.deinit(alloc);
+    try processor.push(alloc, "| a | b |\n|---|---|\n| c | **d", &committed);
+    var preview: std.ArrayList(u8) = .empty;
+    defer preview.deinit(alloc);
+    try renderPreviewDisplay(alloc, &processor, &preview);
+    try std.testing.expect(std.mem.find(u8, preview.items, "**") == null);
+    try expectPreviewHas(preview.items, ansi.bold_open ++ "d");
+}
+
+const list_with_pipes_in_code =
+    "* **All three fixes:**\n" ++
+    "  1. **(a) src/flow.ts:576:** records `cal.object` as mutated.\n" ++
+    "  2. **(b) src/facts.ts:829:** when `info === null || info.kind !== \"fn\"`, invalidates every arg.\n" ++
+    "  3. **(c) src/frame.ts:929:** drops `f.pinned` (`pRoot === root || overlaps(p)`) instead.\n" ++
+    "* And sharing is the follow-up.\n";
+
+fn previewTail(alloc: Allocator, source: []const u8, tail: *std.ArrayList(Event)) !void {
+    link_id_counter = 1;
+    var held = MarkdownProcessor{};
+    defer held.deinit(alloc);
+    var pushed: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &pushed);
+    try commitCollect(alloc, &held, source, &pushed);
+    _ = try held.renderProvisional(alloc, tail);
+}
+
+fn previewTableCount(alloc: Allocator, source: []const u8) !usize {
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    try previewTail(alloc, source, &tail);
+    return countTag(tail.items, .table);
+}
+
+test "list items with pipes in inline code never preview as a table" {
+    const alloc = std.testing.allocator;
+    var cuts_with_table: usize = 0;
+    for (1..list_with_pipes_in_code.len + 1) |cut| {
+        cuts_with_table += @intFromBool(try previewTableCount(alloc, list_with_pipes_in_code[0..cut]) > 0);
+    }
+    try std.testing.expectEqual(@as(usize, 0), cuts_with_table);
+}
+
+test "a header row that starts with a pipe previews as a table until a text row follows it" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b"));
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n"));
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n| :"));
+    try std.testing.expectEqual(@as(usize, 1), try previewTableCount(alloc, "| a | b |\n|---"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\n| c"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| a | b |\nnext line"));
+}
+
+test "an open table header with escape sequences previews them escaped" {
+    const alloc = std.testing.allocator;
+    var tail: std.ArrayList(Event) = .empty;
+    defer deinitEvents(alloc, &tail);
+    const header = "| ColA | \x1b]8;;https://evil.example\x1b\\Click\x1b]8;;\x1b\\ | \x1b]0;title\x07\x1b[31mRED";
+    try previewTail(alloc, header, &tail);
+    try std.testing.expectEqual(@as(usize, 1), countTag(tail.items, .table));
+    for (tail.items) |event| {
+        if (event != .table) continue;
+        for (event.table.rows) |row| for (row.cells) |cell| {
+            try std.testing.expect(std.mem.findScalar(u8, cell, 0x07) == null);
+            try std.testing.expect(std.mem.find(u8, cell, "\x1b]0;") == null);
+            try std.testing.expect(std.mem.find(u8, cell, "\x1b[31m") == null);
+            try std.testing.expect(std.mem.find(u8, cell, "\x1b]8;;https://evil.example") == null);
+        };
+        try std.testing.expect(std.mem.find(u8, event.table.rows[0].cells[2], "\\x1b]0;title\\x07") != null);
+    }
+}
+
+test "the start of an aligned delimiter row under a header adds no body row" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "| Left | Center |\n| :", "| Left | Center |\n|:", "| Left | Center |\n| : |" }) |source| {
+        var tail: std.ArrayList(Event) = .empty;
+        defer deinitEvents(alloc, &tail);
+        try previewTail(alloc, source, &tail);
+        try std.testing.expectEqual(@as(usize, 1), countTag(tail.items, .table));
+        for (tail.items) |event| {
+            if (event == .table) try std.testing.expectEqual(@as(usize, 1), event.table.rows.len);
+        }
+    }
+}
+
+test "a lone delimiter row never previews as a table" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "|---|\n"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "| :--- | ---: |\n"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "text\n\n|---|\n"));
+}
+
+test "a row that does not start with a pipe never previews as a table" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "a | b"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "a | b |\n"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "Use `a || b` here.\nThen `c || d"));
+    try std.testing.expectEqual(@as(usize, 0), try previewTableCount(alloc, "> quote `x | y`\n> and `y | z"));
 }

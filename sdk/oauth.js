@@ -1,5 +1,3 @@
-// Pieces the subscription sign-ins share: PKCE secrets, reading a pasted
-// redirect address, and waiting between device code polls.
 
 const maxAddressBytes = 16 * 1024;
 const encoder = new TextEncoder();
@@ -12,22 +10,14 @@ export function signInError(code, message, fields = {}) {
 
 const base64url = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
 
-/** A random URL-safe secret, for a PKCE verifier or an OAuth state. */
 export const randomSecret = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 
-/** The S256 challenge for a PKCE verifier. */
 export async function pkceChallenge(verifier) {
   return base64url(new Uint8Array(await crypto.subtle.digest("SHA-256", encoder.encode(verifier))));
 }
 
 export const hostFetch = (fetch) => fetch ?? globalThis.fetch?.bind(globalThis);
 
-/**
- * Reads the sign-in result from a pasted address: the whole address, its query,
- * or either wrapped in quotes, backticks or angle brackets. `prefix` names the
- * error codes, `issuer` the sign-in page, and `redirectUri` the address the
- * user should have copied.
- */
 export function readSignInAddress(text, { prefix, issuer, redirectUri }) {
   if (typeof text !== "string" || encoder.encode(text).length > maxAddressBytes) {
     throw signInError(`${prefix}_SIGN_IN_INVALID_ADDRESS`, `Paste the address of the page ${issuer} opened after you signed in.`);
@@ -53,7 +43,6 @@ export function readSignInAddress(text, { prefix, issuer, redirectUri }) {
   return { code, state: params.get("state") };
 }
 
-/** Resolves after `ms`, or rejects when `signal` aborts first. */
 export function wait(ms, signal) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason ?? new DOMException("Aborted", "AbortError"));

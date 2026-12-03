@@ -17,8 +17,6 @@ pub const PickerPolicy = enum {
     clear,
 };
 
-/// Borrows the state changed by one layout-independent composer insertion.
-/// The containing runtime retains ownership of every pointer and allocation.
 pub const State = struct {
     edit: *editor_state.State,
     history: *edit_history.State,

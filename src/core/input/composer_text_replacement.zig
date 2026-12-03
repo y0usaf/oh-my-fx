@@ -13,8 +13,6 @@ const vertical_navigation = @import("vertical_navigation.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Owns staged replacement bytes before commit and the displaced editor buffer
-/// afterward. Always call `deinit` with the allocator used by `prepare`.
 pub const Prepared = struct {
     input: std.ArrayList(u8) = .empty,
     dropped_entities: DroppedEntities = .{},
@@ -31,8 +29,6 @@ const DroppedEntities = struct {
     skill_tokens: usize = 0,
 };
 
-/// Borrows the Core state changed by one whole-composer text replacement.
-/// The containing input runtime retains ownership of every pointer and allocation.
 pub const State = struct {
     edit: *editor_state.State,
     history: *edit_history.State,
@@ -41,8 +37,6 @@ pub const State = struct {
     vertical_navigation: *vertical_navigation.State,
     input_limit_rejection: *input_limit_rejection.State,
 
-    /// Stages an exact replacement and records the entities it supersedes
-    /// without mutating composer state.
     pub fn prepare(
         self: State,
         alloc: Allocator,
@@ -70,8 +64,6 @@ pub const State = struct {
         self.commit(alloc, &prepared_replacement);
     }
 
-    /// Swaps in staged text and resets metadata without further allocation.
-    /// On return, `prepared_replacement` owns the displaced editor buffer.
     pub fn commit(
         self: State,
         alloc: Allocator,

@@ -3,14 +3,10 @@ const tu = @import("text_util.zig");
 
 pub const CodeFence = struct {
     marker: u8,
-    /// Number of marker characters in the run; a closing fence needs at least this many.
     run: usize,
-    /// Leading spaces before the fence, stripped from the block's code lines.
     indent: usize,
 };
 
-/// Parses an opening or closing fence of three or more backticks or tildes,
-/// allowing any leading spaces so fences inside list items are recognized.
 pub fn parseCodeFence(line: []const u8) ?CodeFence {
     var i: usize = 0;
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
@@ -29,8 +25,6 @@ pub fn codeFenceMarker(line: []const u8) ?u8 {
     return fence.marker;
 }
 
-/// True when `line` closes a block opened by `open`: same marker, a run at
-/// least as long, and nothing but whitespace after it.
 pub fn closesCodeFence(line: []const u8, open: CodeFence) bool {
     const fence = parseCodeFence(line) orelse return false;
     if (fence.marker != open.marker or fence.run < open.run) return false;
@@ -48,8 +42,6 @@ pub fn codeFenceLanguage(line: []const u8) []const u8 {
     return info[0..end];
 }
 
-/// Strips up to `indent` leading spaces or tabs so code inside an indented
-/// list item renders flush with the fence.
 pub fn stripFenceIndent(line: []const u8, indent: usize) []const u8 {
     var i: usize = 0;
     while (i < line.len and i < indent and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
@@ -70,8 +62,6 @@ const ParsedHeader = struct {
     content: []const u8,
 };
 
-/// ATX heading: up to three leading spaces, one to six `#`, a space, then
-/// content with any closing `#` run removed.
 pub fn parseHeader(line: []const u8) ?ParsedHeader {
     var start: usize = 0;
     while (start < 3 and start < line.len and line[start] == ' ') : (start += 1) {}
@@ -202,10 +192,9 @@ const ParsedUnorderedList = struct {
     content: []const u8,
 };
 
-/// Accepts Markdown `-`, `*`, and `+` markers plus a literal bullet so model
-/// output that already uses `•` gets the same styling and wrap continuation.
+pub const literal_bullet = "\xe2\x80\xa2";
+
 pub fn parseUnorderedList(line: []const u8) ?ParsedUnorderedList {
-    const literal_bullet = "\xe2\x80\xa2";
     var i: usize = 0;
     while (i < line.len and (line[i] == ' ' or line[i] == '\t')) : (i += 1) {}
     const rest = line[i..];
@@ -286,7 +275,7 @@ pub fn isPipeLine(line: []const u8) bool {
     return false;
 }
 
-fn isSeparatorLine(line: []const u8) bool {
+pub fn isSeparatorLine(line: []const u8) bool {
     const trimmed = tu.leftTrim(line);
     if (trimmed.len == 0) return false;
     var seen_dash = false;

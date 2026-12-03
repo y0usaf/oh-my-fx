@@ -3,29 +3,23 @@ const types = @import("../shared/types.zig");
 
 pub const StreamState = types.StreamState;
 const compaction_activity = @import("compaction_activity.zig");
+const turn_clock = @import("turn_clock.zig");
 const ActivityProjection = @import("activity_runtime.zig").ActivityProjection;
 
-/// Selects the display clock without changing the underlying turn or its accounting.
-pub fn compactionClock(stream: StreamState, operation: compaction_activity.Operation) StreamState {
-    return if (operation.origin == .manual)
-        .{ .turn_started_ms = operation.started_at_ms }
-    else
-        stream;
+pub fn compactionClock(operation: compaction_activity.Operation) StreamState {
+    return .{ .turn_started_ms = turn_clock.compactionMarks(operation).started_ms };
 }
 
-/// Borrows either static feedback or the caller's label buffer.
 pub fn compactionProjection(
     buf: []u8,
     snapshot: compaction_activity.Snapshot,
-    stream: StreamState,
     now_ms: i64,
 ) ActivityProjection {
     const op = snapshot.operation orelse return .none;
     if (!op.visible(now_ms)) return .none;
-    const label: []const u8 = switch (op.phase) {
-        .preparing => "• Preparing compaction",
-        .running => |stage| if (stage == .preparation) "• Preparing compaction" else "• Compacting",
-        .stopping => "• Stopping compaction",
+    const label: []const u8, const percent: ?u8 = switch (op.phase) {
+        .preparing, .running => .{ "• Compacting", op.percent() },
+        .stopping => .{ "• Stopping compaction", null },
         .terminal => |feedback| return .{ .turn_thinking = .{
             .label = compactionFeedbackLabel(feedback),
             .tone = switch (feedback.outcome) {
@@ -37,11 +31,28 @@ pub fn compactionProjection(
     };
     var out: std.Io.Writer = .fixed(buf);
     out.writeAll(label) catch return .{ .turn_thinking = .{ .label = label } };
-    appendTurnElapsedSuffix(&out, compactionClock(stream, op), now_ms) catch {};
+    if (percent) |value| out.print(" {d}%", .{value}) catch return .{ .turn_thinking = .{ .label = label } };
+    appendTurnElapsedSuffix(&out, compactionClock(op), now_ms) catch return .{ .turn_thinking = .{ .label = out.buffered() } };
     return .{ .turn_thinking = .{ .label = out.buffered() } };
 }
 
+pub fn compactionDoneNotice(buf: []u8, op: compaction_activity.Operation) ?[]const u8 {
+    const feedback = switch (op.phase) {
+        .terminal => |value| value,
+        .preparing, .running, .stopping => return null,
+    };
+    if (feedback.outcome != .succeeded) return null;
+    const seconds = turn_clock.seconds(turn_clock.compactionMarks(op), op.settled_at_ms) orelse return null;
+    var out: std.Io.Writer = .fixed(buf);
+    out.writeAll("Context compacted (") catch return null;
+    writeElapsed(&out, seconds) catch return null;
+    out.writeByte(')') catch return null;
+    return out.buffered();
+}
+
 fn compactionFeedbackLabel(feedback: compaction_activity.Feedback) []const u8 {
+    if (feedback.stopped_by_hook) return "";
+    if (feedback.scheduled) return "Context will be compacted before your next message.";
     if (feedback.publication == .uncertain)
         return "Compaction could not confirm saved context. Reopen the session before retrying.";
     if (feedback.publication == .committed)
@@ -82,6 +93,11 @@ test "compaction feedback distinguishes authentication and capacity from other s
     );
 }
 
+test "a compaction stopped by a PreCompact hook has no label, and a plain no-op keeps its own" {
+    try std.testing.expectEqualStrings("", compactionFeedbackLabel(.{ .outcome = .no_op, .stopped_by_hook = true }));
+    try std.testing.expectEqualStrings("No context to compact.", compactionFeedbackLabel(.{ .outcome = .no_op }));
+}
+
 const ActivityPart = struct {
     count: usize,
     singular: []const u8,
@@ -99,6 +115,7 @@ fn streamStatusVerb(stream: StreamState) []const u8 {
         .subagent => "delegating",
         .open => "opening",
         .ask => "asking",
+        .mcp => "calling",
     };
 }
 
@@ -121,22 +138,19 @@ pub fn buildTurnLabel(buf: []u8, stream: StreamState, now_ms: i64) ?[]const u8 {
 }
 
 pub const activity_blink_half_period_ms: i64 = 500;
-
-/// The instant the turn clock reads. While fx waits on user input the
-/// clock is frozen at the moment the wait began, so time spent on an approval
-/// or question never counts toward active work.
-fn turnClockNow(stream: StreamState, now_ms: i64) i64 {
-    if (stream.waiting_since_ms > 0 and stream.waiting_since_ms < now_ms) {
-        return stream.waiting_since_ms;
-    }
-    return now_ms;
+pub const activity_clock_ms_per_second: i64 = 2 * activity_blink_half_period_ms;
+comptime {
+    std.debug.assert(activity_clock_ms_per_second == std.time.ms_per_s);
 }
 
-/// Marker visibility locked to the elapsed counter's clock: on for the first
-/// half of every elapsed second, so the marker relights exactly when the
-/// seconds digit advances. Steady on while waiting on user input (a frozen
-/// clock would otherwise strand the marker dark). Null when no turn is being
-/// timed.
+fn turnMarks(stream: StreamState) turn_clock.Marks {
+    return .{ .started_ms = stream.turn_started_ms, .waiting_since_ms = stream.waiting_since_ms };
+}
+
+pub fn turnSeconds(stream: StreamState, now_ms: i64) ?i64 {
+    return turn_clock.seconds(turnMarks(stream), now_ms);
+}
+
 pub fn activityBlinkVisible(stream: StreamState, now_ms: i64) ?bool {
     if (stream.turn_started_ms <= 0 or now_ms < stream.turn_started_ms) return null;
     if (stream.waiting_since_ms > 0) return true;
@@ -145,19 +159,13 @@ pub fn activityBlinkVisible(stream: StreamState, now_ms: i64) ?bool {
 }
 
 fn appendTurnElapsedSuffix(writer: *std.Io.Writer, stream: StreamState, now_ms: i64) !void {
-    if (stream.turn_started_ms <= 0 or now_ms < stream.turn_started_ms) return;
-    // One displayed second spans exactly one on/off blink period.
-    const ms_per_second = 2 * activity_blink_half_period_ms;
-    const seconds = @divTrunc(turnClockNow(stream, now_ms) - stream.turn_started_ms, ms_per_second);
+    const seconds = turnSeconds(stream, now_ms) orelse return;
     try writer.writeAll(" (");
     try writeElapsed(writer, seconds);
     try writer.writeByte(')');
 }
 
-/// Formats an elapsed duration as `1h2m3s`, dropping leading units that are
-/// zero so short turns stay `5s` while long ones read `18m0s` instead of a
-/// wall of seconds.
-fn writeElapsed(writer: *std.Io.Writer, seconds: i64) !void {
+pub fn writeElapsed(writer: *std.Io.Writer, seconds: i64) !void {
     const secs = @mod(seconds, 60);
     const total_minutes = @divTrunc(seconds, 60);
     const mins = @mod(total_minutes, 60);
@@ -171,30 +179,14 @@ fn writeElapsed(writer: *std.Io.Writer, seconds: i64) !void {
     }
 }
 
-/// Tracks whether fx is waiting on user input (approval prompt or question)
-/// and keeps the turn clock honest: the clock freezes when the wait
-/// begins, and on resume the whole wait is excluded by shifting
-/// turn_started_ms forward. Call whenever the waiting state may have changed.
 pub fn syncWaitingClock(stream: *StreamState, waiting: bool, now_ms: i64) void {
-    if (waiting) {
-        if (stream.active and stream.waiting_since_ms == 0) {
-            stream.waiting_since_ms = now_ms;
-        }
-        return;
-    }
-    if (stream.waiting_since_ms == 0) return;
-    const waited = now_ms - stream.waiting_since_ms;
-    if (waited > 0 and stream.turn_started_ms > 0) {
-        stream.turn_started_ms += waited;
-    }
-    stream.waiting_since_ms = 0;
+    const marks = turn_clock.sync(turnMarks(stream.*), stream.active, waiting, now_ms);
+    stream.turn_started_ms = marks.started_ms;
+    stream.waiting_since_ms = marks.waiting_since_ms;
 }
 
-// Width of the "• " marker every other activity row carries.
 const marker_indent = "  ";
 
-// The completed turn summary occupies the same marker column without retaining
-// the active phase label or blink.
 pub fn buildCompletedTurnLabel(buf: []u8, stream: StreamState) []const u8 {
     const progress = stream.token_progress;
     if (progress.input_tokens == 0 and progress.output_tokens == 0) return marker_indent;
@@ -231,7 +223,7 @@ fn buildThinkingLabelFull(buf: []u8, stream: StreamState) []const u8 {
     return out.buffered();
 }
 
-fn activityParts(stream: StreamState) [7]ActivityPart {
+fn activityParts(stream: StreamState) [8]ActivityPart {
     return .{
         .{ .count = stream.read_count, .singular = "file", .plural = "files", .verb = "read" },
         .{ .count = stream.list_count, .singular = "directory", .plural = "directories", .verb = "listed" },
@@ -240,6 +232,7 @@ fn activityParts(stream: StreamState) [7]ActivityPart {
         .{ .count = stream.command_count, .singular = "command", .plural = "commands", .verb = "started" },
         .{ .count = stream.subagent_count, .singular = "subagent", .plural = "subagents", .verb = "created" },
         .{ .count = stream.open_count, .singular = "file", .plural = "files", .verb = "opened" },
+        .{ .count = stream.mcp_count, .singular = "MCP call", .plural = "MCP calls", .verb = "made" },
     };
 }
 
@@ -286,50 +279,112 @@ pub fn appendTurnTokenSuffix(writer: *std.Io.Writer, stream: StreamState) !void 
     try appendTokenProgressSuffix(writer, stream.token_progress);
 }
 
-test "compaction projection preserves turn accounting and selects the origin clock" {
+test "every compaction counts its own time from zero and shows how much of the summary is written" {
     var state: compaction_activity.State = .{};
-    const stream: StreamState = .{
+    var buf: [256]u8 = undefined;
+    for ([_]compaction_activity.Origin{ .manual, .automatic, .provider_overflow }) |origin| {
+        const id = state.begin(origin, 1, 3_500);
+        try std.testing.expectEqualStrings("• Compacting 0% (0s)", compactionProjection(&buf, state.snapshot, 3_500).turn_thinking.label);
+        state.running(id, .summary);
+        try std.testing.expectEqualStrings("• Compacting 0% (0s)", compactionProjection(&buf, state.snapshot, 4_000).turn_thinking.label);
+        state.written(id, 66, 65_500);
+        try std.testing.expectEqualStrings("• Compacting 66% (1m2s)", compactionProjection(&buf, state.snapshot, 65_500).turn_thinking.label);
+        state.written(id, 40, 3_603_500);
+        try std.testing.expectEqualStrings("• Compacting 66% (1h0m0s)", compactionProjection(&buf, state.snapshot, 3_603_500).turn_thinking.label);
+        try std.testing.expectEqual(@as(?bool, false), activityBlinkVisible(compactionClock(state.snapshot.operation.?), 4_000));
+        try std.testing.expectEqual(@as(?bool, true), activityBlinkVisible(compactionClock(state.snapshot.operation.?), 4_500));
+        state.running(id, .publication);
+        try std.testing.expectEqualStrings("• Compacting 100% (2s)", compactionProjection(&buf, state.snapshot, 5_500).turn_thinking.label);
+        state.stopping(id);
+        try std.testing.expectEqualStrings("• Stopping compaction (2s)", compactionProjection(&buf, state.snapshot, 5_500).turn_thinking.label);
+        state.settle(id, .{ .outcome = .succeeded }, 5_500);
+        try std.testing.expect(compactionProjection(&buf, state.snapshot, 5_500) == .none);
+    }
+}
+
+test "the compaction row moves while the model reads and goes on to 99% as the notes arrive" {
+    var state: compaction_activity.State = .{};
+    var buf: [256]u8 = undefined;
+    const id = state.begin(.automatic, 1, 1_000);
+    state.running(id, .summary);
+    state.asked(id, 1_000);
+    try std.testing.expectEqualStrings("• Compacting 0% (0s)", compactionProjection(&buf, state.snapshot, 1_000).turn_thinking.label);
+    state.observed(11_000);
+    try std.testing.expectEqualStrings("• Compacting 7% (10s)", compactionProjection(&buf, state.snapshot, 11_000).turn_thinking.label);
+    state.observed(54_000);
+    try std.testing.expectEqualStrings("• Compacting 23% (53s)", compactionProjection(&buf, state.snapshot, 54_000).turn_thinking.label);
+    state.observed(114_000);
+    state.written(id, 50, 126_000);
+    try std.testing.expectEqualStrings("• Compacting 66% (2m5s)", compactionProjection(&buf, state.snapshot, 126_000).turn_thinking.label);
+    state.written(id, 99, 250_000);
+    try std.testing.expectEqualStrings("• Compacting 99% (4m9s)", compactionProjection(&buf, state.snapshot, 250_000).turn_thinking.label);
+}
+
+test "the turn row goes on after a compaction from the time it showed before" {
+    var state: compaction_activity.State = .{};
+    var stream: StreamState = .{
         .active = true,
         .phase = .running,
-        .last_activity_kind = .read,
         .turn_started_ms = 1_000,
         .token_progress = .{ .input_tokens = 100, .output_tokens = 20 },
     };
     var buf: [256]u8 = undefined;
-    for ([_]compaction_activity.Origin{ .manual, .automatic, .provider_overflow }) |origin| {
-        const id = state.begin(origin, 1, 3_500);
-        state.running(id, .summary);
-        const projection = compactionProjection(&buf, state.snapshot, stream, 4_000);
-        try std.testing.expectEqualStrings(if (origin == .manual) "• Compacting (0s)" else "• Compacting (3s)", projection.turn_thinking.label);
-        try std.testing.expectEqual(@as(?bool, origin != .manual), activityBlinkVisible(compactionClock(stream, state.snapshot.operation.?), 4_000));
-        state.stopping(id);
-        try std.testing.expect(std.mem.startsWith(u8, compactionProjection(&buf, state.snapshot, stream, 4_000).turn_thinking.label, "• Stopping compaction"));
-        state.settle(id, .{ .outcome = .succeeded }, 4_000);
-        try std.testing.expect(compactionProjection(&buf, state.snapshot, stream, 4_000) == .none);
-    }
+    const began = 1_000 + 615_000;
+    const id = state.begin(.automatic, 1, began);
+    syncWaitingClock(&stream, turn_clock.waits(false, state.snapshot), began);
+    state.running(id, .summary);
+    try std.testing.expectEqualStrings("• Compacting 0% (40s)", compactionProjection(&buf, state.snapshot, began + 40_000).turn_thinking.label);
+    state.settle(id, .{ .outcome = .succeeded, .publication = .committed }, began + 40_000);
+    syncWaitingClock(&stream, turn_clock.waits(false, state.snapshot), began + 40_000);
+    try std.testing.expectEqualStrings("• Running (10m15s) (↑100 ↓20)", buildTurnLabel(&buf, stream, began + 40_000).?);
+    try std.testing.expectEqualStrings("• Running (10m20s) (↑100 ↓20)", buildTurnLabel(&buf, stream, began + 45_000).?);
     try std.testing.expectEqual(@as(u64, 100), stream.token_progress.input_tokens);
-    try std.testing.expectEqualStrings("• Running (3s) (↑100 ↓20)", buildTurnLabel(&buf, .{
-        .phase = stream.phase,
-        .turn_started_ms = stream.turn_started_ms,
-        .token_progress = stream.token_progress,
-    }, 4_000).?);
+}
+
+test "a finished compaction leaves a line with its own time, only when it succeeded" {
+    var state: compaction_activity.State = .{};
+    var buf: [64]u8 = undefined;
+    const id = state.begin(.automatic, 1, 1_000);
+    try std.testing.expect(compactionDoneNotice(&buf, state.snapshot.operation.?) == null);
+    state.running(id, .summary);
+    try std.testing.expect(compactionDoneNotice(&buf, state.snapshot.operation.?) == null);
+    state.settle(id, .{ .outcome = .succeeded, .stage = .publication, .publication = .committed }, 131_400);
+    try std.testing.expectEqualStrings("Context compacted (2m10s)", compactionDoneNotice(&buf, state.snapshot.operation.?).?);
+    const quick = state.begin(.manual, null, 5_000);
+    state.settle(quick, .{ .outcome = .succeeded, .publication = .committed }, 5_400);
+    try std.testing.expectEqualStrings("Context compacted (0s)", compactionDoneNotice(&buf, state.snapshot.operation.?).?);
+    for ([_]compaction_activity.Feedback{
+        .{ .outcome = .no_op },
+        .{ .outcome = .busy },
+        .{ .outcome = .cancelled },
+        .{ .outcome = .failed, .stage = .summary },
+    }) |feedback| {
+        const other = state.begin(.manual, null, 6_000);
+        state.settle(other, feedback, 9_000);
+        try std.testing.expect(compactionDoneNotice(&buf, state.snapshot.operation.?) == null);
+    }
+    const long = state.begin(.automatic, 1, 1_000);
+    state.settle(long, .{ .outcome = .succeeded, .publication = .committed }, 131_000);
+    try std.testing.expect(compactionDoneNotice(&buf, state.snapshot.operation.?) != null);
+    var small: [10]u8 = undefined;
+    try std.testing.expect(compactionDoneNotice(&small, state.snapshot.operation.?) == null);
 }
 
 test "compaction terminal feedback is static scoped and publication honest" {
     var state: compaction_activity.State = .{};
     var buf: [256]u8 = undefined;
     const id = state.begin(.manual, null, 1_000);
-    try std.testing.expectEqualStrings("• Preparing compaction (0s)", compactionProjection(&buf, state.snapshot, .{}, 1_000).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Compacting 0% (0s)", compactionProjection(&buf, state.snapshot, 1_000).turn_thinking.label);
     state.settle(id, .{ .outcome = .failed, .stage = .publication, .publication = .uncertain }, 1_500);
-    const failed = compactionProjection(&buf, state.snapshot, .{}, 9_000).turn_thinking;
+    const failed = compactionProjection(&buf, state.snapshot, 9_000).turn_thinking;
     try std.testing.expectEqual(ActivityProjection.Tone.danger, failed.tone);
     try std.testing.expectEqualStrings("Compaction could not confirm saved context. Reopen the session before retrying.", failed.label);
     try std.testing.expect(state.dismiss(id, state.snapshot.revision));
-    try std.testing.expect(compactionProjection(&buf, state.snapshot, .{}, 9_000) == .none);
+    try std.testing.expect(compactionProjection(&buf, state.snapshot, 9_000) == .none);
     const next = state.begin(.manual, null, 10_000);
     state.settle(next, .{ .outcome = .no_op }, 10_000);
-    try std.testing.expectEqual(ActivityProjection.Tone.neutral, compactionProjection(&buf, state.snapshot, .{}, 11_499).turn_thinking.tone);
-    try std.testing.expect(compactionProjection(&buf, state.snapshot, .{}, 11_500) == .none);
+    try std.testing.expectEqual(ActivityProjection.Tone.neutral, compactionProjection(&buf, state.snapshot, 11_499).turn_thinking.tone);
+    try std.testing.expect(compactionProjection(&buf, state.snapshot, 11_500) == .none);
 }
 
 test "subagent wait label preserves turn time and token accounting" {
@@ -381,7 +436,6 @@ test "buildTurnLabel renders elapsed seconds for the running turn" {
 
 test "buildTurnLabel renders elapsed minutes and seconds for long turns" {
     var buf: [64]u8 = undefined;
-    // 1080s of blink periods elapsed → 18m0s instead of a raw second count.
     const label = buildTurnLabel(&buf, .{
         .active = true,
         .turn_started_ms = 1_000,
@@ -391,7 +445,6 @@ test "buildTurnLabel renders elapsed minutes and seconds for long turns" {
 
 test "buildTurnLabel renders elapsed hours for very long turns" {
     var buf: [64]u8 = undefined;
-    // 3663s → 1h1m3s.
     const label = buildTurnLabel(&buf, .{
         .active = true,
         .turn_started_ms = 1_000,

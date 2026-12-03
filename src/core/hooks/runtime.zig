@@ -1242,10 +1242,12 @@ test "a frozen view is safe to copy across concurrent invocations" {
     const view = runtime.freeze();
     var failed = std.atomic.Value(bool).init(false);
 
-    const first = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
-    const second = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
-    first.join();
-    second.join();
+    {
+        const first = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
+        defer first.join();
+        const second = try std.Thread.spawn(.{}, ConcurrentRun.run, .{ConcurrentRun{ .view = view, .failed = &failed }});
+        defer second.join();
+    }
 
     try std.testing.expect(!failed.load(.seq_cst));
     try std.testing.expectEqual(@as(usize, 2), handler.calls.load(.seq_cst));

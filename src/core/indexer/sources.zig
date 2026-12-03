@@ -1,12 +1,3 @@
-//! Ignore sources in git's precedence, lowest first: the user's excludes file,
-//! then the repository's `info/exclude`, then `.gitignore` files from the root
-//! down, which a walker loads as it enters each directory. Every source is a
-//! bounded regular-file read; one that cannot be read is reported so the
-//! caller can mark its result incomplete, never replaced by running git.
-//!
-//! Which of these sources can change a saved listing is modeled in
-//! `tests/tla/indexer/SnapshotSources.tla`.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const bounded_read = @import("bounded_read.zig");
@@ -18,23 +9,22 @@ const Allocator = std.mem.Allocator;
 
 pub const Unavailable = struct {
     path: []const u8,
-    /// Static string.
     reason: []const u8,
 };
 
 pub const RepositoryWide = struct {
-    /// Lowest precedence first.
     lists: []const *const ignore.PatternList,
     unavailable: []const Unavailable,
 };
 
-/// Loads the excludes file named by `settings` and `info/exclude` from the
-/// common git directory. Only an excludes file the user's own config names
-/// follows a symlink. Memory belongs to `arena`.
+pub fn infoExcludePath(arena: Allocator, common_dir: []const u8) Allocator.Error![]const u8 {
+    return std.Io.Dir.path.join(arena, &.{ common_dir, "info", "exclude" });
+}
+
 pub fn loadRepositoryWide(arena: Allocator, layout: layout_mod.Layout, settings: git_config.IgnoreSettings) Allocator.Error!RepositoryWide {
     var lists: std.ArrayList(*const ignore.PatternList) = .empty;
     var unavailable: std.ArrayList(Unavailable) = .empty;
-    const info_exclude = try std.Io.Dir.path.join(arena, &.{ layout.common_dir, "info", "exclude" });
+    const info_exclude = try infoExcludePath(arena, layout.common_dir);
     const files = [_]struct { path: ?[]const u8, follow_symlinks: bool }{
         .{ .path = settings.excludes_file, .follow_symlinks = settings.excludes_file_follows_symlinks },
         .{ .path = info_exclude, .follow_symlinks = false },
@@ -64,18 +54,12 @@ pub fn loadRepositoryWide(arena: Allocator, layout: layout_mod.Layout, settings:
 pub const DirectoryList = union(enum) {
     absent,
     list: *const ignore.PatternList,
-    /// Static string.
     unavailable: []const u8,
 };
 
-/// Loads `.gitignore` from the open directory `dir`, whose path relative to
-/// the worktree root is `rule_dir` (empty at the root, no trailing `/`). A
-/// symlinked `.gitignore` is not followed, as in git. Memory belongs to
-/// `arena`.
 pub fn loadDirectory(arena: Allocator, dir: std.Io.Dir, rule_dir: []const u8) Allocator.Error!DirectoryList {
     return switch (try bounded_read.readAt(arena, dir, ".gitignore", ignore.max_pattern_file_bytes)) {
         .content => |content| blk: {
-            // Built only here, since most folders have no `.gitignore`.
             const base = if (rule_dir.len == 0) "" else try std.mem.concat(arena, u8, &.{ rule_dir, "/" });
             const list = try arena.create(ignore.PatternList);
             list.* = try ignore.PatternList.parse(arena, base, content);
@@ -124,7 +108,6 @@ test "repository-wide ignore sources load in git's precedence and report unreada
     try std.testing.expectEqual(@as(usize, 1), partial.lists.len);
     try std.testing.expectEqual(@as(usize, 1), partial.unavailable.len);
 
-    // A linked excludes file is followed only when the user's config named it.
     tmp.dir.symLink(std.testing.io, "global-ignore", "linked-ignore", .{}) catch return error.SkipZigTest;
     var linked = settings;
     linked.excludes_file = try std.Io.Dir.path.join(arena, &.{ root, "linked-ignore" });

@@ -1,5 +1,6 @@
 const std = @import("std");
 const testing_allocator = @import("../shared/testing_allocator.zig");
+const io_mod = @import("../shared/io.zig");
 const types = @import("../shared/types.zig");
 const context_limits = @import("../config/context_limits.zig");
 const workspace_access = @import("workspace_access.zig");
@@ -36,7 +37,6 @@ pub const ApplicableTarget = struct {
     kind: TargetKind,
 };
 
-/// Returns owned target storage whose paths remain owned by `images`.
 pub fn applicableTargetsForImages(
     alloc: Allocator,
     images: []const types.ImageAttachment,
@@ -49,6 +49,16 @@ pub fn applicableTargetsForImages(
     return targets;
 }
 
+pub const AttachedFiles = struct {
+    targets: []const ApplicableTarget = &.{},
+    omissions: []const ContextOmissionInput = &.{},
+    omission_summary: ?ContextOmissionSummary = null,
+
+    pub fn isEmpty(self: AttachedFiles) bool {
+        return self.targets.len == 0 and self.omissions.len == 0 and self.omission_summary == null;
+    }
+};
+
 pub const OmissionReason = enum {
     home_unavailable,
     home_outside_workspace,
@@ -59,6 +69,7 @@ pub const OmissionReason = enum {
     symlink,
     selection_cap,
     host_unreadable,
+    hook_denied,
 
     pub fn label(self: OmissionReason) []const u8 {
         return switch (self) {
@@ -71,54 +82,63 @@ pub const OmissionReason = enum {
             .symlink => "symlinked rule file",
             .selection_cap => "selection cap",
             .host_unreadable => "host cannot read instruction files",
+            .hook_denied => "a hook left it out",
         };
     }
 };
 
-/// One project instruction file read through a host. `bytes` is owned by the
-/// allocator passed to `InstructionFileReader.read` and holds the first
-/// `@min(total_bytes, max_bytes)` bytes.
 pub const InstructionFile = struct {
     bytes: []u8,
     total_bytes: u64,
 };
 
 pub const InstructionFileError = Allocator.Error || error{
-    /// The host has no instruction file access.
     HostUnreadable,
-    /// The host failed, timed out, or returned malformed or non-UTF-8 content.
     Unreadable,
-    /// The path is outside what the host allows fx to read.
     UnsafePath,
 };
 
-/// Reads project instruction files (AGENTS.md) through an embedding host.
 pub const InstructionFileReader = struct {
     read_fn: *const fn (Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile,
-    /// Largest prefix one read copies; callers never request more.
     max_read_bytes: usize,
 
-    /// Returns null when the file does not exist. The read may block on the host.
     pub fn read(self: InstructionFileReader, alloc: Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile {
         return self.read_fn(alloc, path, max_bytes);
     }
 };
 
-/// Where the default provider finds project instruction files.
 pub const InstructionFiles = union(enum) {
-    /// The local filesystem, with HOME taken from the environment.
     filesystem,
-    /// A host workspace. `home` is an absolute host path borrowed from the
-    /// composing host for the lifetime of the registry that carries it.
     host: struct {
         home: []const u8,
         reader: InstructionFileReader,
     },
-    /// A host workspace exists but cannot read instruction files. The provider
-    /// reports the omission instead of silently skipping AGENTS.md.
     host_unreadable,
-    /// No workspace exists, so there are no instruction files to read.
     none,
+
+    pub fn sourceStamp(self: InstructionFiles, alloc: Allocator, path: []const u8) u64 {
+        var hasher = std.hash.Wyhash.init(0);
+        switch (self) {
+            .filesystem => {
+                const stat = std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = true }) catch return 0;
+                const fields = [_]u64{
+                    stat.size,
+                    @bitCast(@as(i64, @truncate(stat.mtime.nanoseconds))),
+                    @bitCast(@as(i64, @truncate(stat.ctime.nanoseconds))),
+                    @intCast(stat.inode),
+                };
+                hasher.update(std.mem.sliceAsBytes(&fields));
+            },
+            .host => |host_files| {
+                const file = (host_files.reader.read(alloc, path, host_files.reader.max_read_bytes) catch return 0) orelse return 0;
+                defer alloc.free(file.bytes);
+                hasher.update(std.mem.asBytes(&file.total_bytes));
+                hasher.update(file.bytes);
+            },
+            .host_unreadable, .none => return 0,
+        }
+        return (hasher.final() & ((@as(u64, 1) << 53) - 1)) | 1;
+    }
 };
 
 pub const ContextOmissionInput = struct {
@@ -173,17 +193,22 @@ fn hashUsize(hasher: *std.crypto.hash.sha2.Sha256, value: usize) void {
     hasher.update(&bytes);
 }
 
+pub const InstructionLoadReason = enum {
+    session_start,
+    nested_traversal,
+};
+
+pub const InstructionFilter = struct {
+    context: *anyopaque,
+    allow: *const fn (context: *anyopaque, path: []const u8, reason: InstructionLoadReason, stamp: u64) bool,
+};
+
 pub const InitialContextInput = struct {
     workspace_root: []const u8,
     access_scope: ?workspace_access.AccessScope = null,
-    targets: []const ApplicableTarget = &.{},
-    omissions: []const ContextOmissionInput = &.{},
-    omission_summary: ?ContextOmissionSummary = null,
-    /// Internal request reconstruction only; ordinary gathers retain their work limits.
-    bounded_reconstruction: bool = false,
     context_limits: context_limits.Values = .{},
-    /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
+    instruction_filter: ?InstructionFilter = null,
 };
 
 pub const LaterContextInput = struct {
@@ -192,26 +217,33 @@ pub const LaterContextInput = struct {
     targets: []const ApplicableTarget,
     delivered_sources: []const []const u8,
     evaluated_endpoints: []const []const u8,
+    remind_sources: []const []const u8 = &.{},
+    omissions: []const ContextOmissionInput = &.{},
+    omission_summary: ?ContextOmissionSummary = null,
     context_limits: context_limits.Values = .{},
-    /// Assigned by `Registry` from its composition when routed through it.
     instruction_files: InstructionFiles = .filesystem,
+    instruction_filter: ?InstructionFilter = null,
 };
 
-/// Owns provider-produced context bytes and delivery-state additions. The
-/// caller must call deinit with the allocator passed to the provider.
 pub const ProviderContext = struct {
     content: ?[]u8 = null,
     delivered_sources: [][]u8 = &.{},
     evaluated_endpoints: [][]u8 = &.{},
     notices: [][]u8 = &.{},
+    reminders: ?[]u8 = null,
+    reminded_sources: [][]u8 = &.{},
 
     pub fn deinit(self: *ProviderContext, alloc: Allocator) void {
         if (self.content) |content| {
             if (content.len > 0) alloc.free(content);
         }
+        if (self.reminders) |reminders| {
+            if (reminders.len > 0) alloc.free(reminders);
+        }
         freeOwnedStrings(alloc, self.delivered_sources);
         freeOwnedStrings(alloc, self.evaluated_endpoints);
         freeOwnedStrings(alloc, self.notices);
+        freeOwnedStrings(alloc, self.reminded_sources);
         self.* = .{};
     }
 
@@ -220,8 +252,6 @@ pub const ProviderContext = struct {
     }
 };
 
-/// Owns gathered contribution bytes and provenance. The caller must call
-/// deinit with the allocator passed to gatherDefaultSnapshot or dupe.
 pub const GatheredContextSnapshot = struct {
     contribution: ?GatheredContribution = null,
     delivered_sources: [][]u8 = &.{},
@@ -298,15 +328,22 @@ pub const HostWorkspaceContext = struct {
     home: []const u8,
 };
 
+pub const TurnSelectionNames = struct {
+    provider: []const u8,
+    effort: []const u8,
+    fast_mode: bool,
+    ultrafast_mode: bool,
+};
+
 pub const TransientContextInput = struct {
     workspace_root: []const u8,
     host_workspace: ?HostWorkspaceContext = null,
     access_scope: ?workspace_access.AccessScope = null,
     interactive: bool,
     permission_mode: types.PermissionMode,
-    /// True when the resumed session history references shell execution handles
-    /// the current process does not own; the model must not reuse them.
-    stale_shell_handles: bool = false,
+    model: []const u8 = "",
+    subagents: ?[]const u8 = null,
+    turn_selection: ?TurnSelectionNames = null,
 };
 
 pub const Provider = struct {
@@ -355,8 +392,6 @@ pub fn selectNoApplicableProjectContext(_: Allocator, _: LaterContextInput) Prov
 
 pub const Registry = struct {
     default_provider: Provider,
-    /// Every gather and selection routed through this registry reads project
-    /// instruction files from this source, so later context matches startup.
     instruction_files: InstructionFiles = .filesystem,
 
     pub fn defaultProvider(self: Registry) Provider {
@@ -694,6 +729,14 @@ test "image attachments project to borrowed file context targets" {
         @as(usize, 0),
         (try applicableTargetsForImages(std.testing.allocator, &.{})).len,
     );
+}
+
+test "the instructions' context cannot name a file a turn attaches" {
+    try std.testing.expect(!@hasField(InitialContextInput, "targets"));
+    try std.testing.expect(!@hasField(InitialContextInput, "omissions"));
+    try std.testing.expect(!@hasField(InitialContextInput, "omission_summary"));
+    try std.testing.expect(@hasField(LaterContextInput, "targets"));
+    try std.testing.expect(@hasField(LaterContextInput, "omissions"));
 }
 
 test "minimum shared model context contract snapshot" {
@@ -1045,4 +1088,49 @@ test "gathered context snapshot cleans partial allocation failures" {
         try std.testing.expect(failing.has_induced_failure);
         try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
     }
+}
+
+test "an instruction file's stamp follows a symlink to its rules and reads a host's bytes (D93)" {
+    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "CLAUDE.md", .data = "V1" });
+    tmp.dir.symLink(std.testing.io, "CLAUDE.md", "AGENTS.md", .{ .is_directory = false }) catch |err| {
+        if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
+        return err;
+    };
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const link = try std.Io.Dir.path.join(alloc, &.{ root, "AGENTS.md" });
+    defer alloc.free(link);
+    const missing = try std.Io.Dir.path.join(alloc, &.{ root, "missing", "AGENTS.md" });
+    defer alloc.free(missing);
+
+    const local: InstructionFiles = .filesystem;
+    const first = local.sourceStamp(alloc, link);
+    try std.testing.expect(first != 0);
+    try std.testing.expectEqual(first, local.sourceStamp(alloc, link));
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "CLAUDE.md", .data = "V2 edited" });
+    try std.testing.expect(local.sourceStamp(alloc, link) != first);
+    try std.testing.expectEqual(@as(u64, 0), local.sourceStamp(alloc, missing));
+
+    const Host = struct {
+        var text: []const u8 = "H1";
+        fn read(read_alloc: Allocator, path: []const u8, max_bytes: usize) InstructionFileError!?InstructionFile {
+            if (!std.mem.eql(u8, path, "/host/work/AGENTS.md")) return null;
+            return .{ .bytes = try read_alloc.dupe(u8, text[0..@min(text.len, max_bytes)]), .total_bytes = text.len };
+        }
+    };
+    const host: InstructionFiles = .{ .host = .{
+        .home = "/host",
+        .reader = .{ .read_fn = Host.read, .max_read_bytes = 1024 },
+    } };
+    const host_first = host.sourceStamp(alloc, "/host/work/AGENTS.md");
+    try std.testing.expect(host_first != 0);
+    try std.testing.expectEqual(host_first, host.sourceStamp(alloc, "/host/work/AGENTS.md"));
+    Host.text = "H2";
+    try std.testing.expect(host.sourceStamp(alloc, "/host/work/AGENTS.md") != host_first);
+    try std.testing.expectEqual(@as(u64, 0), host.sourceStamp(alloc, "/host/work/sub/AGENTS.md"));
+    try std.testing.expectEqual(@as(u64, 0), (InstructionFiles{ .host_unreadable = {} }).sourceStamp(alloc, link));
 }

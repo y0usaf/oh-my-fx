@@ -1,9 +1,3 @@
-//! A Grok plan's usage as the Grok CLI proxy (`cli-chat-proxy.grok.com/v1`)
-//! reports it: how much of the plan's allowance this period has used, in
-//! total and by product, and the bought credits and pay-as-you-go spending
-//! beside it. Money is in US cents, as magnitudes: Grok stores bought
-//! credits as negative cents. `/settings` adds the plan's name.
-
 const std = @import("std");
 const report = @import("report.zig");
 
@@ -16,46 +10,32 @@ pub const max_body_bytes: usize = 256 * 1024;
 const max_products: usize = 16;
 const max_text_bytes: usize = 64;
 const max_url_bytes: usize = 512;
-/// A period can run over its allowance; anything past this is not a usage
-/// figure.
 const max_percent: f64 = 10_000;
-/// A billion dollars.
 const max_cents: i64 = 100_000_000_000;
 
 pub const PeriodKind = enum { weekly, monthly };
 
 pub const Product = struct {
-    /// Lowercase words, e.g. `grok build` from `PRODUCT_GROK_BUILD`.
     name: []const u8,
     used_percent: f64,
 };
 
-/// What `/settings` says about the plan.
 pub const Settings = struct {
-    /// The plan's display name, e.g. `SuperGrok Heavy`.
     plan: ?[]const u8 = null,
-    /// Whether pay-as-you-go is on.
     on_demand_enabled: ?bool = null,
-    /// Where a team manages its usage instead of fx showing it.
     usage_url: ?[]const u8 = null,
 };
 
 pub const Usage = struct {
-    /// Percent of the plan's allowance used this period.
     used_percent: ?f64 = null,
     period: ?PeriodKind = null,
-    /// When the period ends and the allowance resets.
     resets_at_ms: ?i64 = null,
     products: []const Product = &.{},
-    /// Bought credits left.
     prepaid_cents: ?i64 = null,
-    /// Pay-as-you-go spending this month, and its cap.
     on_demand_used_cents: ?i64 = null,
     on_demand_cap_cents: ?i64 = null,
-    /// From `/settings`, when it answered.
     settings: ?Settings = null,
 
-    /// Whether billing reported anything to show.
     pub fn hasBilling(self: Usage) bool {
         return self.used_percent != null or self.products.len > 0 or self.prepaid_cents != null or
             self.on_demand_used_cents != null or self.on_demand_cap_cents != null;
@@ -66,7 +46,6 @@ pub const Usage = struct {
         return s.plan;
     }
 
-    /// A deep copy into `alloc`.
     pub fn clone(self: Usage, alloc: Allocator) Allocator.Error!Usage {
         const products = try alloc.alloc(Product, self.products.len);
         for (products, self.products) |*to, from| to.* = .{ .name = try alloc.dupe(u8, from.name), .used_percent = from.used_percent };
@@ -80,7 +59,6 @@ pub const Usage = struct {
         return copy;
     }
 
-    /// Whether every field is in range, for data read back from disk.
     pub fn valid(self: Usage) bool {
         if (self.used_percent) |v| if (!validPercent(v)) return false;
         if (self.products.len > max_products) return false;
@@ -126,9 +104,6 @@ pub const SettingsOwned = struct {
 
 pub const ParseError = error{ InvalidResponse, OutOfMemory };
 
-/// Parses a `/billing?format=credits` body: the credits shape, or the older
-/// monthly shape it replaced. `config: null` is a plan without billing data.
-/// Caller owns the result; it copies every string.
 pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -156,7 +131,6 @@ pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
         else => return error.InvalidResponse,
     };
 
-    // The older shape: a monthly allowance and what was used of it.
     if (usage.used_percent == null) {
         const limit = try cents(config.get("monthlyLimit"));
         const used = try cents(config.get("used"));
@@ -169,7 +143,6 @@ pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
     if (usage.resets_at_ms == null) if (config.get("billingPeriodEnd")) |end| if (end == .string) {
         usage.resets_at_ms = timeOf(end.string);
     };
-    // proto3 leaves out a zero, so a period without a percentage is unused.
     if (usage.used_percent == null and usage.period != null) usage.used_percent = 0;
 
     if (config.get("productUsage")) |value| switch (value) {
@@ -182,7 +155,6 @@ pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
                 const product = item.object.get("product") orelse continue;
                 if (product != .string) return error.InvalidResponse;
                 const name = try productName(alloc, product.string) orelse continue;
-                // proto3 leaves out a zero.
                 const used = try percent(item.object.get("usagePercent")) orelse 0;
                 try products.append(alloc, .{ .name = name, .used_percent = used });
             }
@@ -198,8 +170,6 @@ pub fn parseBilling(gpa: Allocator, body: []const u8) ParseError!Owned {
     return .{ .arena = arena, .usage = usage };
 }
 
-/// Parses `/settings`, keeping only the plan's name, pay-as-you-go and a
-/// team's usage page. Caller owns the result.
 pub fn parseSettings(gpa: Allocator, body: []const u8) ParseError!SettingsOwned {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -229,7 +199,6 @@ fn parseObject(alloc: Allocator, body: []const u8) ParseError!std.json.ObjectMap
     return root.object;
 }
 
-/// `PRODUCT_GROK_BUILD` as `grok build`; null for an unnamed product.
 fn productName(alloc: Allocator, raw: []const u8) ParseError!?[]const u8 {
     const bare = if (std.mem.startsWith(u8, raw, "PRODUCT_")) raw["PRODUCT_".len..] else raw;
     if (bare.len == 0 or bare.len > max_text_bytes or std.mem.eql(u8, bare, "UNSPECIFIED")) return null;
@@ -238,7 +207,6 @@ fn productName(alloc: Allocator, raw: []const u8) ParseError!?[]const u8 {
     return name;
 }
 
-/// A percentage, or null when absent.
 fn percent(value: ?std.json.Value) ParseError!?f64 {
     const v = value orelse return null;
     const f: f64 = switch (v) {
@@ -251,8 +219,6 @@ fn percent(value: ?std.json.Value) ParseError!?f64 {
     return f;
 }
 
-/// A `Cent` (`{"val": n}`) as a magnitude in US cents, or null when absent.
-/// proto3 sends a zero as `{}` and may send an int64 as a string.
 fn cents(value: ?std.json.Value) ParseError!?i64 {
     const v = value orelse return null;
     const object = switch (v) {
@@ -279,8 +245,6 @@ fn shortText(value: ?std.json.Value) ParseError!?[]const u8 {
     };
 }
 
-/// An RFC 3339 time (`2026-06-08T00:00:00Z`, with an optional fraction and
-/// offset) in milliseconds since the Unix epoch, or null when malformed.
 fn timeOf(t: []const u8) ?i64 {
     if (t.len < 20 or t[4] != '-' or t[7] != '-' or (t[10] != 'T' and t[10] != 't') or t[13] != ':' or t[16] != ':') return null;
     const y = digits(t[0..4]) orelse return null;
@@ -326,13 +290,9 @@ fn digits(s: []const u8) ?i64 {
     return std.fmt.parseInt(i64, s, 10) catch null;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-
 const testing = std.testing;
 
 test "the credits shape gives the period's use, its reset, products and money" {
-    // The Grok CLI's own fixture for `GetGrokCreditsConfig`.
     const body =
         \\{"config":{"creditUsagePercent":42.5,
         \\"currentPeriod":{"type":"USAGE_PERIOD_TYPE_WEEKLY","start":"2026-06-01T00:00:00Z","end":"2026-06-08T00:00:00Z"},
@@ -346,12 +306,10 @@ test "the credits shape gives the period's use, its reset, products and money" {
     const u = owned.usage;
     try testing.expectEqual(@as(?f64, 42.5), u.used_percent);
     try testing.expectEqual(@as(?PeriodKind, .weekly), u.period);
-    // 2026-06-08 is day 20612.
     try testing.expectEqual(@as(?i64, 20612 * std.time.ms_per_day), u.resets_at_ms);
     try testing.expectEqual(@as(usize, 2), u.products.len);
     try testing.expectEqualStrings("grok build", u.products[0].name);
     try testing.expectEqual(@as(f64, 61.2), u.products[0].used_percent);
-    // A product without a percentage used none of the period.
     try testing.expectEqualStrings("chat", u.products[1].name);
     try testing.expectEqual(@as(f64, 0), u.products[1].used_percent);
     try testing.expectEqual(@as(?i64, 1250), u.prepaid_cents);
@@ -389,7 +347,6 @@ test "no billing data, proto3 zeros and string amounts parse" {
     try testing.expectEqual(@as(?i64, 4299), zeros.usage.on_demand_cap_cents);
     try testing.expectEqual(@as(?f64, null), zeros.usage.used_percent);
 
-    // Bought credits arrive negative; an unused period leaves out its 0%.
     var unused = try parseBilling(testing.allocator, "{\"config\":{\"currentPeriod\":{\"type\":\"USAGE_PERIOD_TYPE_WEEKLY\",\"end\":\"2026-10-14T05:50:16.561Z\"},\"prepaidBalance\":{\"val\":-500},\"onDemandUsed\":{},\"onDemandCap\":{}}}");
     defer unused.deinit();
     try testing.expectEqual(@as(?f64, 0), unused.usage.used_percent);

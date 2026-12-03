@@ -27,7 +27,7 @@ fx is meant to be embedded and extended. Scripts call it with `fx ask`, editors 
 
 - **Small and fast**: CI fails a pull request if any benchmarked command, such as `fx help` or `fx status --json`, takes longer than 2 ms on Linux ([benchmarks](benchmarks/)). Stable releases for Apple silicon must also fit under a fixed size limit.
 - **Built-in tools**: fx finds, reads, and edits files, runs shell commands, searches the web and reads URLs, and delegates work to subagents. A development server or file watcher can keep running while it works ([tools](https://fx.sh/docs/capabilities/tools)).
-- **Model choice**: sign in to Vercel AI Gateway, use a ChatGPT or Grok subscription, or connect an OpenAI-compatible Chat Completions endpoint such as Ollama or OpenRouter ([custom model connections](https://fx.sh/docs/configure-fx/custom-model-connections)).
+- **Model choice**: sign in to Vercel AI Gateway, use a Google AI Ultra plan or a Gemini API key, use a ChatGPT or Grok subscription, or connect an OpenAI-compatible Chat Completions endpoint such as Ollama or OpenRouter ([custom model connections](https://fx.sh/docs/configure-fx/custom-model-connections)).
 - **Inline output**: you can scroll, search, and copy the conversation like any other command's output, and tmux bindings and copy mode keep working. Terminals that support the [Program Status Protocol](https://www.superlogical.com/rex/docs/build/program-status) can also show when fx is busy or waiting for you.
 - **Your own shell**: commands run in your login shell, with your aliases, functions, and `PATH`. fx runs your startup files once and reuses the result until one of them changes, so a slow `.zshrc` doesn't slow down every command. Commands also receive `AI_AGENT=fx` in their environment, so development tools can detect fx.
 - **Permissions**: the default `auto` mode runs routine work, such as editing project files and running tests, without asking. Anything else goes first to a model that checks the exact action for prompt injection or malicious behavior, and fx holds the action if the check finds a problem. Switch to `ask` to approve each action yourself, or to `full-access` to turn the checks off ([permissions](https://fx.sh/docs/configure-fx/permissions)).
@@ -46,10 +46,13 @@ fx runs on macOS and Linux, on x86_64 and arm64. The installer puts it in `~/.lo
 Sign in with one of these:
 
 ```bash
-fx login          # Vercel AI Gateway
-fx login codex    # ChatGPT subscription
-fx login grok     # Grok subscription
-fx setup          # AI Gateway API key
+fx login                    # choose a provider
+fx login vercel             # Vercel AI Gateway
+fx login vercel --api-key   # AI Gateway API key
+fx login google             # Google AI Ultra plan
+fx login google --api-key   # Gemini API key
+fx login codex              # ChatGPT subscription
+fx login grok               # Grok subscription
 ```
 
 Then open a project and start fx:
@@ -103,7 +106,7 @@ To learn fx, read the manual as Markdown. [fx.sh/llms.txt](https://fx.sh/llms.tx
 
 To run fx from your own tools, use `fx ask`. It takes the prompt as arguments or on stdin, writes its result to stdout and progress and diagnostics to stderr, and exits with a nonzero status when the request fails. With `--json`, the final answer is in `final_output`.
 
-To inspect a user's setup, run `fx status --json` for configuration and runtime information, or `fx doctor --json` for local health checks. Neither changes the setup.
+To inspect a user's setup, run `fx status --json` for configuration and runtime information, or `fx doctor --json` for health checks. Neither changes the setup.
 
 `fx ask` uses the user's saved permission mode, which is `auto` unless they changed it. Pass `--full-access` only when the user asks for it, because it turns off fx's permission checks.
 
@@ -111,11 +114,11 @@ To change fx itself, read [AGENTS.md](AGENTS.md) first, then build and verify th
 
 ## Feedback
 
-Run `/feedback` inside fx to open the feedback form, or [open an issue](https://github.com/vercel-labs/fx/issues/new/choose). If something looks wrong in your terminal, `/trace` creates a private diagnostic report you can attach ([share feedback](https://fx.sh/docs/using-fx/share-feedback)).
+Run `/feedback` inside fx to open the feedback form, or [open an issue](https://github.com/vercel-labs/fx/issues/new/choose). If something looks wrong in your terminal, `/trace` creates a private diagnostic trace that you can share as a link from [fx.sh/share](https://fx.sh/share) ([share feedback](https://fx.sh/docs/using-fx/share-feedback)).
 
 ## Contributing
 
-You need [Zig 0.17.0](https://ziglang.org/download/) to build fx:
+You need [Zig 0.17.1](https://ziglang.org/download/) to build fx:
 
 ```bash
 git clone https://github.com/vercel-labs/fx.git
@@ -125,6 +128,8 @@ zig build
 ```
 
 Test your changes with the freshly built `./zig-out/bin/fx`, because a bare `fx` may be an older copy on your `PATH`.
+
+Google AI Ultra plan sign-in uses fx's own Google OAuth client. Forks and redistributions of fx must register their own Google OAuth client and must not reuse fx's. Google gives a new client plan sign-in only after it approves that client. A Gemini API key works with any build. [CONTRIBUTING.md](CONTRIBUTING.md#set-up-a-checkout) shows where the client goes.
 
 `zig build test` runs the unit tests, which sit next to the code they cover. The end-to-end tests in [`tests/e2e/`](tests/e2e) drive the built binary through tmux and need [Bun](https://bun.sh).
 
@@ -139,7 +144,7 @@ fx/
 │   ├── tools/       built-in tools: files, shell, web, skills, subagents
 │   ├── ui/          terminal rendering and input
 │   ├── gateway/     model provider transport
-│   ├── mcp/         MCP v2 engine, behind FX_MCP_ENGINE=v2
+│   ├── mcp/         MCP engine
 │   └── acp/         Agent Client Protocol server
 ├── sdk/             libfx, the JavaScript library
 ├── tests/           end-to-end tests and model evals

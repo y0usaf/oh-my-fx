@@ -18,9 +18,6 @@ pub const ImageTokenSpan = struct {
     id: usize,
 };
 
-/// Projects a registered span through an insertion. Insertion at the start
-/// moves the entity; insertion at the end leaves it in place. Null means the
-/// edit entered the entity or arithmetic overflowed.
 pub fn afterInsert(span: Span, raw_offset: usize, byte_len: usize) ?Span {
     if (byte_len == 0 or raw_offset >= span.raw_end) return span;
     if (raw_offset > span.raw_start) return null;
@@ -30,8 +27,6 @@ pub fn afterInsert(span: Span, raw_offset: usize, byte_len: usize) ?Span {
     };
 }
 
-/// Projects a registered span through a deletion. Null means the deleted range
-/// overlapped the entity.
 pub fn afterDelete(span: Span, delete_start: usize, delete_end: usize) ?Span {
     if (delete_start >= delete_end or delete_start >= span.raw_end) return span;
     if (delete_end <= span.raw_start) {

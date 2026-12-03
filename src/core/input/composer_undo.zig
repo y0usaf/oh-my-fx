@@ -21,7 +21,6 @@ const Transition = struct {
     }
 };
 
-/// Purely validates one recorded delta and describes the mutation to apply.
 fn plan(
     input: []const u8,
     entities: *const registered_entities.State,
@@ -47,8 +46,6 @@ fn plan(
     };
 }
 
-/// Borrows the Core state changed by one composer undo or redo transition.
-/// The containing runtime retains ownership of every pointer and allocation.
 pub const State = struct {
     edit: *editor_state.State,
     history: *edit_history.State,

@@ -3,13 +3,8 @@ const entity_spans = @import("../shared/entity_spans.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const Allocator = std.mem.Allocator;
 
-/// Pasted text stays visible inline until it exceeds the threshold; oversized
-/// blocks collapse to placeholders and expand again before submit.
 pub const large_paste_char_threshold: usize = 1000;
 
-/// A block of pasted text replaced in the input by a short
-/// `[Pasted text #N, M lines]` placeholder. The containing list owns
-/// `text` and releases it through `clearBlocks` or `deinitBlocks`.
 pub const PastedBlock = struct {
     id: usize,
     text: []u8,
@@ -17,13 +12,11 @@ pub const PastedBlock = struct {
     span: entity_spans.Span = .{ .raw_start = 0, .raw_end = 0 },
 };
 
-/// Releases every backing text allocation and the list allocation.
 pub fn deinitBlocks(alloc: Allocator, blocks: *std.ArrayList(PastedBlock)) void {
     for (blocks.items) |block| alloc.free(block.text);
     blocks.deinit(alloc);
 }
 
-/// Releases every backing text allocation while retaining the list capacity.
 pub fn clearBlocks(alloc: Allocator, blocks: *std.ArrayList(PastedBlock)) void {
     for (blocks.items) |block| alloc.free(block.text);
     blocks.clearRetainingCapacity();
@@ -35,7 +28,6 @@ pub fn countLines(bytes: []const u8) usize {
     for (bytes) |b| {
         if (b == '\n') lines += 1;
     }
-    // A trailing newline shouldn't inflate the count.
     if (bytes[bytes.len - 1] == '\n' and lines > 1) lines -= 1;
     return lines;
 }
@@ -55,16 +47,11 @@ pub fn shouldUsePlaceholder(bytes: []const u8) bool {
     return countCodepoints(bytes) > large_paste_char_threshold;
 }
 
-/// Write the placeholder that stands in for a pasted block inside the input.
-/// Returns the slice of `buf` that was filled.
 pub fn formatPlaceholder(buf: []u8, id: usize, line_count: usize) ![]const u8 {
     const noun = if (line_count == 1) "line" else "lines";
     return std.mem.print(buf, "[Pasted text #{d}, {d} {s}]", .{ id, line_count, noun });
 }
 
-/// Replace every registered pasted-text span with its matching block content.
-/// If nothing matches, returns `text` and `owned=false` — callers must not free
-/// the result in that case.
 pub const ExpandResult = struct {
     text: []const u8,
     owned: bool,
@@ -98,8 +85,6 @@ pub fn expand(alloc: Allocator, text: []const u8, blocks: []const PastedBlock) !
     return .{ .text = try out.toOwnedSlice(alloc), .owned = true };
 }
 
-/// Expands registered paste spans fully contained in `[range_start, range_end)`.
-/// The returned text contains only that range.
 pub fn expandRange(
     alloc: Allocator,
     text: []const u8,
@@ -136,8 +121,6 @@ pub fn expandRange(
     return .{ .text = try out.toOwnedSlice(alloc), .owned = true };
 }
 
-/// Returns the byte length after registered paste placeholders are expanded.
-/// Null means the requested range is invalid or its length overflowed.
 pub fn expandedRangeLen(
     text: []const u8,
     blocks: []const PastedBlock,
@@ -229,8 +212,6 @@ pub fn registeredPlaceholderSpanStartingAt(
 
 pub const PlaceholderSpan = struct { start: usize, end: usize, id: usize };
 
-/// Maps a byte offset in placeholder-bearing input into the expanded text.
-/// Returns null when the offset lands inside a placeholder span.
 pub fn projectOffsetThroughExpansion(
     raw_input: []const u8,
     pasted_blocks: []const PastedBlock,

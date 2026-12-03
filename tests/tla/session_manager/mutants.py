@@ -1,14 +1,4 @@
 #!/usr/bin/env python3
-"""Check that every spec still catches the bugs it exists to catch.
-
-Each mutant plants one realistic design bug in a temporary copy of a spec
-and runs TLC on it. The run passes only if TLC reports the expected
-invariant as violated. Run after changing any spec:
-
-    ./mutants.py
-
-Needs the same Java runtime and tla2tools.jar as check.sh.
-"""
 import os
 import pathlib
 import shutil
@@ -19,7 +9,6 @@ import tempfile
 HERE = pathlib.Path(__file__).resolve().parent
 JAR = os.environ.get("TLA2TOOLS_JAR", os.path.expanduser("~/.local/share/tla/tla2tools.jar"))
 
-# (spec, bug description, text to replace, replacement, invariant that must fail)
 MUTANTS = [
     ("Wiring", "a fork reuses a session that exists",
      "    /\\ f \\notin {cur, next}\n    /\\ ~made[f]\n",
@@ -43,14 +32,25 @@ MUTANTS = [
     ('V1Conversion', 'an unreadable member leaves its staging', "            /\\ staged' = [i \\in Ids |-> IF i \\in Fam(conv[p].root) THEN FALSE ELSE staged[i]]\n", "            /\\ staged' = [i \\in Ids |-> IF i \\in copy THEN TRUE ELSE staged[i]]\n", 'NothingHalfConverted'),
     ('V1Conversion', 'a busy answer keeps the locks it took', '       ELSE /\\ Answer(p, "busy")\n            /\\ UNCHANGED <<v1lock, conv>>', '       ELSE /\\ Answer(p, "busy")\n            /\\ v1lock\' = [i \\in Ids |-> IF i \\in present /\\ v1lock[i] = "free" THEN p ELSE v1lock[i]]\n            /\\ UNCHANGED conv', 'NoStaleConvLock'),
     ('V1Conversion', 'a child loses its v1 folder before its root is published', "    /\\ base' = [base EXCEPT ![c] = stagedBase[c]]\n    /\\ UNCHANGED <<v1ver, v1lock,", "    /\\ base' = [base EXCEPT ![c] = stagedBase[c]]\n    /\\ v1ver' = [v1ver EXCEPT ![c] = 0]\n    /\\ UNCHANGED <<v1lock,", 'OrphansKeepV1'),
-    ('V1Conversion', 'a cleanup deletes a leftover an older build changed', '    /\\ pub[i] = "import" /\\ v1ver[i] > 0 /\\ v1ver[i] = base[i] /\\ ~bad[i]\n', '    /\\ pub[i] = "import" /\\ v1ver[i] > 0 /\\ ~bad[i]\n', 'NoLossOnDelete'),
+    ('V1Conversion', 'a cleanup deletes a leftover an older build changed', '    /\\ pub[i] = "import" /\\ v1ver[i] > 0 /\\ v1ver[i] = base[i] /\\ bad[i] = "ok"\n', '    /\\ pub[i] = "import" /\\ v1ver[i] > 0 /\\ bad[i] = "ok"\n', 'NoLossOnDelete'),
     ('V1Conversion', "a cleanup ignores a writer's lock", '    /\\ v1lock[i] = "free" /\\ i \\notin refused[p]', '    /\\ i \\notin refused[p]', 'NoLossOnDelete'),
     ('V1Conversion', 'a conversion keeps the v1 folders', '    /\\ \\A i \\in conv[p].members : ~Deletable(p, i) \\/ i \\in refused[p]\n', '', 'LeftoversGone'),
     ('V1Conversion', 'an open skips the leftover cleanup', '    /\\ ~\\E i \\in Fam(req[p].root) : Leftover(p, i)\n', '', 'LeftoversGone'),
-    ('V1Conversion', 'the locks go before the delete', '    /\\ UNCHANGED <<v1ver, v1lock, writing, locks, bad, stagedBase, extra, req,\n                   out, refused, reqs, crashes>>', '    /\\ v1lock\' = [i \\in Ids |-> IF i \\in conv[p].members THEN "free" ELSE v1lock[i]]\n    /\\ UNCHANGED <<v1ver, writing, locks, bad, stagedBase, extra, req,\n                   out, refused, reqs, crashes>>', 'LockHeld'),
-    ('V1Conversion', 'the converter writes a v1 file', '    /\\ UNCHANGED <<v1ver, writing, locks, bad, pub, base, extra, refused,\n                   reqs, crashes, famOf>>', "    /\\ bad' = [i \\in Ids |-> IF i \\in conv[p].members THEN TRUE ELSE bad[i]]\n    /\\ UNCHANGED <<v1ver, writing, locks, pub, base, extra, refused,\n                   reqs, crashes, famOf>>", 'ConverterOnlyDeletes'),
+    ('V1Conversion', 'the locks go before the delete', '    /\\ UNCHANGED <<v1ver, v1lock, writing, locks, bad, stagedBase, extra, req,\n                   out, refused, reqs, crashes, keeps>>', '    /\\ v1lock\' = [i \\in Ids |-> IF i \\in conv[p].members THEN "free" ELSE v1lock[i]]\n    /\\ UNCHANGED <<v1ver, writing, locks, bad, stagedBase, extra, req,\n                   out, refused, reqs, crashes, keeps>>', 'LockHeld'),
+    ('V1Conversion', 'the converter writes a v1 file', '    /\\ UNCHANGED <<v1ver, writing, locks, bad, pub, base, extra, refused,\n                   reqs, crashes, famOf, keeps>>', "    /\\ bad' = [i \\in Ids |-> IF i \\in conv[p].members THEN \"lost\" ELSE bad[i]]\n    /\\ UNCHANGED <<v1ver, writing, locks, pub, base, extra, refused,\n                   reqs, crashes, famOf, keeps>>", 'ConverterOnlyDeletes'),
     ('V1Conversion', 'a reused child is deleted after an older build changed it', '    /\\ i \\in conv[p].members /\\ v1ver[i] > 0 /\\ v1ver[i] = base[i]\n    /\\ i \\in conv[p].copied', '    /\\ i \\in conv[p].members /\\ v1ver[i] > 0\n    /\\ i \\in conv[p].copied', 'NoLossOnDelete'),
-    ('V1Conversion', 'a reused child is copied again', '        copy == {i \\in m : pub[i] = "none"} IN', '        copy == m IN', 'ChildrenStick'),
+    ('V1Conversion', 'a conversion deletes a v1 folder that keeps a file its copy left out',
+     '    /\\ i \\in conv[p].copied \\/ bad[i] = "ok"\n    /\\ i \\notin keeps\n',
+     '    /\\ i \\in conv[p].copied \\/ bad[i] = "ok"\n', 'NoLossOnDelete'),
+    ('V1Conversion', 'a cleanup deletes a v1 folder that keeps a file its copy left out',
+     '    /\\ v1lock[i] = "free" /\\ i \\notin refused[p]\n    /\\ i \\notin keeps\n',
+     '    /\\ v1lock[i] = "free" /\\ i \\notin refused[p]\n', 'NoLossOnDelete'),
+    ('V1Conversion', 'salvage deletes its damaged source', "                  [] OTHER -> \"unsalvageable\")\n    /\\ UNCHANGED <<v1ver, writing,", "                  [] OTHER -> \"unsalvageable\")\n    /\\ v1ver' = [v1ver EXCEPT ![r] = 0]\n    /\\ UNCHANGED <<writing,", 'NoLossOnDelete'),
+    ('V1Conversion', 'salvage writes into the v1 id', '       THEN \\E n \\in free : pub\' = [pub EXCEPT ![n] = "salvage"]', '       THEN pub\' = [pub EXCEPT ![r] = "salvage"]', 'SalvageLeavesSource'),
+    ('V1Conversion', 'an open calls a readable family unreadable', '    /\\ IF \\E i \\in copy : bad[i] # "ok"', '    /\\ IF copy # {}', 'RefusedOnlyWithCause'),
+    ('V1Conversion', 'salvage refuses a salvageable session', '                  [] bad[r] = "salvage" -> "recovered"\n', '', 'RefusedOnlyWithCause'),
+    ('V1Conversion', "salvage ignores a writer's lock", '    /\\ IF v1lock[r] = "free"\n       THEN /\\ v1lock\' = [v1lock EXCEPT ![r] = p]', '    /\\ IF TRUE\n       THEN /\\ v1lock\' = [v1lock EXCEPT ![r] = p]', 'LockHeld'),
+    ('V1Conversion', 'a reused child is copied again', "       ELSE /\\ staged' = [i \\in Ids |-> IF i \\in Fam(conv[p].root) THEN i \\in copy ELSE staged[i]]\n            /\\ stagedBase' = [i \\in Ids |->\n                                IF i \\in copy", "       ELSE /\\ staged' = [i \\in Ids |-> IF i \\in Fam(conv[p].root) THEN i \\in m ELSE staged[i]]\n            /\\ stagedBase' = [i \\in Ids |->\n                                IF i \\in m", 'ChildrenStick'),
     ("SessionLog", "fsync acks a half-written line",
      'Fsync ==\n    /\\ status = "open"',
      'Fsync ==\n    /\\ status \\in {"open", "writing"}',
@@ -86,29 +86,24 @@ MUTANTS = [
      "    /\\ ~Unfinished(c)\n    /\\ Works(c) < MaxWork",
      "    /\\ Works(c) < MaxWork",
      "OneOpenWork"),
-    ("Wiring", "a subagent opens its session on v1",
-     "ChildBackend == backend", 'ChildBackend == "v1"',
-     "OneBackend"),
     ("Wiring", "close without joining child threads",
-     "    /\\ child = \"none\"\n    /\\ cur' = IF s = cur",
-     "    /\\ cur' = IF s = cur",
+     'ChildrenJoined == child = "none"', 'ChildrenJoined == TRUE',
      "ParentOutlivesChildren"),
+    ("Wiring", "a switch closes before it stops the subagents",
+     "StoppedFirst == ChildrenJoined", "StoppedFirst == TRUE",
+     "temporal"),
     ("Wiring", "switch to the session already open",
      "    /\\ s # cur\n",
      "",
      "SwitchIsTwoSessions"),
-    ("Wiring", "charge usage before writing the marker",
-     "    /\\ marker[cur]\n    /\\ usageSplit'",
-     "    /\\ usageSplit'",
-     "UsageNeverSilent"),
-    ("Wiring", "clear the marker before usage is durable",
-     "    /\\ marker[s]\n    /\\ ~usageSplit[s]\n",
-     "    /\\ marker[s]\n",
-     "UsageNeverSilent"),
     ("Wiring", "continue a committed turn",
      "    /\\ lastEnd[cur] = \"interrupt\"\n",
      "",
      "ContinueLinksInterrupted"),
+    ("Subagents", "a failed start leaves the work unfinished",
+     "    /\\ plog' = Append(plog, [k |-> \"finished\", c |-> c, w |-> Works(c), o |-> \"failed\"])\n    /\\ thread' = [thread EXCEPT ![c] = \"none\"]\n    /\\ UNCHANGED <<childLog, up, repairing>>\n\n\\* 3. The child finishes",
+     "    /\\ plog' = plog\n    /\\ thread' = [thread EXCEPT ![c] = \"none\"]\n    /\\ UNCHANGED <<childLog, up, repairing>>\n\n\\* 3. The child finishes",
+     "NoIndeterminate"),
     ("Subagents", "reopen skips child repair",
      "    /\\ repairing' = TRUE\n    /\\ UNCHANGED <<plog, childLog, thread>>",
      "    /\\ repairing' = FALSE\n    /\\ UNCHANGED <<plog, childLog, thread>>",
@@ -131,12 +126,83 @@ MUTANTS = [
     ("Catalog", "an index refresh for a session never published",
      'Refresh(s) ==\n    /\\ dir[s] = "live"', "Refresh(s) ==\n    /\\ TRUE",
      "IndexNamesPublished"),
+    ("Catalog", "a turn's end is not written to the index",
+     '    /\\ pending\' = [pending EXCEPT ![s] = "put"]\n'
+     '    /\\ UNCHANGED <<dir, index, everDeleted, dropped>>',
+     '    /\\ pending\' = pending\n'
+     '    /\\ UNCHANGED <<dir, index, everDeleted, dropped>>',
+     "FreshListing"),
+    ("Catalog", "a crash forgets which index writes it dropped",
+     '    /\\ dropped\' = IF MaxTurns = 0 THEN dropped\n'
+     '                   ELSE dropped \\cup {s \\in Ids : pending[s] = "put"}',
+     "    /\\ dropped' = dropped",
+     "FreshListing"),
     ("Lifecycle", "rename before fsync of line 1",
      'Advance(s, "synced", "renamed")', 'Advance(s, "written", "renamed")',
      "VisibleHasLine1"),
     ("Lifecycle", "ack before fsync of the directory",
      'Advance(s, "renamed", "done")', 'Advance(s, "synced", "done")',
      "AckedIsVisible"),
+    ("PromptImages", "the note names an image the store refused",
+     'noted |-> {d \\in turn.asked : turn.form[d] = "ref"} \\cup Earlier(turn.s, "ref")',
+     'noted |-> turn.asked \\cup Earlier(turn.s, "ref")',
+     "NoteNamesBlob"),
+    ("PromptImages", "the request is built before its images are saved",
+     '    /\\ Saved\n'
+     '    /\\ requests\' = Append(requests,\n'
+     '         [s |-> turn.s,\n'
+     '          asked |-> turn.asked,\n'
+     '          sent |-> {d \\in turn.asked : turn.form[d] \\in Forms}\n'
+     '                   \\cup Earlier(turn.s, "ref") \\cup Earlier(turn.s, "inline"),\n'
+     '          noted |-> {d \\in turn.asked : turn.form[d] = "ref"} \\cup Earlier(turn.s, "ref")])',
+     '    /\\ requests\' = Append(requests,\n'
+     '         [s |-> turn.s,\n'
+     '          asked |-> turn.asked,\n'
+     '          sent |-> turn.asked \\cup Earlier(turn.s, "ref") \\cup Earlier(turn.s, "inline"),\n'
+     '          noted |-> {d \\in turn.asked : turn.form[d] \\in {"ref", "unsaved"}} \\cup Earlier(turn.s, "ref")])',
+     "NoteNamesBlob"),
+    ("PromptImages", "the item names blobs it does not list",
+     'listed |-> pending[turn.s]])]', 'listed |-> {}])]',
+     "RefHasBlob"),
+    ("PromptImages", "bytes already stored are not listed again",
+     "    /\\ pending' = [pending EXCEPT ![turn.s] = @ \\cup {d}]",
+     "    /\\ pending' = [pending EXCEPT ![turn.s] = IF d \\in blobs[turn.s] THEN @ ELSE @ \\cup {d}]",
+     "RefHasBlob"),
+    ("PromptImages", "a fork hard-links no blobs",
+     '    /\\ blobs\' = [blobs EXCEPT !["fork"] =\n'
+     '         UNION {log["source"][k].listed : k \\in 1..Len(log["source"])}]',
+     '    /\\ blobs\' = [blobs EXCEPT !["fork"] = {}]',
+     "RefHasBlob"),
+    ("PromptImages", "an import names an image it never saved",
+     'form |-> [d \\in Digests |-> IF d \\in asked THEN "unsaved" ELSE "none"],\n'
+     '                requested |-> TRUE',
+     'form |-> [d \\in Digests |-> IF d \\in asked THEN "ref" ELSE "none"],\n'
+     '                requested |-> TRUE',
+     "RefHasBlob"),
+    ("PromptImages", "a request leaves out an image kept inline",
+     'sent |-> {d \\in turn.asked : turn.form[d] \\in Forms}',
+     'sent |-> {d \\in turn.asked : turn.form[d] = "ref"}',
+     "RequestSendsAll"),
+    ("PromptImages", "an item leaves out an image kept inline",
+     'images |-> [d \\in Digests |-> IF d \\in turn.asked THEN turn.form[d] ELSE "none"]',
+     'images |-> [d \\in Digests |-> IF d \\in turn.asked /\\ turn.form[d] = "ref" THEN "ref" ELSE "none"]',
+     "ItemKeepsImages"),
+    ("ForkChildren", "the fork registers a copy before it is on disk",
+     "    /\\ \\A c \\in plan : copied[c]\n", "",
+     "RegisteredExist"),
+    ("ForkChildren", "a copy takes child lines after the fork point",
+     "copy' = [copy EXCEPT ![c] = Cut(clog[c], point)]", "copy' = [copy EXCEPT ![c] = Cut(clog[c], now)]",
+     "CopyAtPoint"),
+    ("ForkChildren", "the fork offers a child made after the point",
+     "plan' = IF yes THEN Eligible(p) ELSE {}", "plan' = IF yes THEN {c \\in Children : spawned[c] # Never} ELSE {}",
+     "OnlyEligible"),
+    ("ForkChildren", "a copy leaves the cut turn open",
+     'Cut(s, p) == LET c == Upto(s, p) IN IF IsOpen(c) THEN Append(c, L("interrupt", p)) ELSE c',
+     "Cut(s, p) == Upto(s, p)",
+     "CopyAtPoint"),
+    ("ForkChildren", "a yes copies only some of the children",
+     "    /\\ reg' = plan\n", "    /\\ reg' = IF plan = {} THEN {} ELSE {CHOOSE c \\in plan : TRUE}\n",
+     "AllOrNone"),
 ]
 
 
@@ -162,8 +228,11 @@ def main():
         print("needs a Java runtime and tla2tools.jar (see check.sh)", file=sys.stderr)
         return 2
     survivors = 0
+    wanted = set(sys.argv[1:])
     with tempfile.TemporaryDirectory(prefix="session-manager-mutants-") as tmp:
         for index, (spec, desc, old, new, expected) in enumerate(MUTANTS):
+            if wanted and spec not in wanted:
+                continue
             work = pathlib.Path(tmp) / f"{index:02d}-{spec}"
             work.mkdir()
             text = (HERE / f"{spec}.tla").read_text()
@@ -172,7 +241,6 @@ def main():
                 survivors += 1
                 continue
             (work / f"{spec}.tla").write_text(text.replace(old, new, 1))
-            # A smaller model, when the full one is too large to search per mutant.
             small = HERE / f"{spec}.mutants.cfg"
             shutil.copy(small if small.exists() else HERE / f"{spec}.cfg", work / f"{spec}.cfg")
             run = subprocess.run(
@@ -183,7 +251,8 @@ def main():
             )
             output = run.stdout + run.stderr
             if (f"Invariant {expected} is violated" in output
-                    or f"Action property {expected} is violated" in output):
+                    or f"Action property {expected} is violated" in output
+                    or (expected == "temporal" and "Temporal properties were violated" in output)):
                 print(f"{spec:15s} {desc:42s} caught by {expected}")
             else:
                 print(f"{spec:15s} {desc:42s} SURVIVED (expected {expected} to fail)")

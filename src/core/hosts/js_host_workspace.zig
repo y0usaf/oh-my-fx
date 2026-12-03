@@ -3,6 +3,7 @@ const command_contract = @import("../execution/command_contract.zig");
 const context_contract = @import("../workspace/context_contract.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
+const json_decode = @import("../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -11,8 +12,6 @@ pub const max_command_bytes: usize = 64 * 1024;
 const max_output_bytes: usize = 64 * 1024;
 pub const min_timeout_ms: u32 = 1;
 pub const max_timeout_ms: u32 = 30_000;
-/// Largest instruction file prefix one host read copies into fx. Matches the
-/// SDK's `workspaceInstructionFileLimit`.
 const max_instruction_file_bytes: usize = 1024 * 1024;
 const max_instruction_path_bytes: usize = 4 * 1024;
 const instruction_file_name = "AGENTS.md";
@@ -48,9 +47,6 @@ extern "fx" fn fx_workspace_exec(
     output_cap: usize,
     result_ptr: *ResultRecord,
 ) i32;
-/// Copies up to `out_cap` bytes of one instruction file. Status codes: 0
-/// copied, -1 host failure, -2 no instruction file access, -3 aborted,
-/// -4 rejected path, -5 deadline, -6 missing, -7 invalid UTF-8.
 extern "fx" fn fx_workspace_read_file(
     path_ptr: [*]const u8,
     path_len: usize,
@@ -210,7 +206,7 @@ pub fn Adapter(comptime Host: type) type {
             const len: usize = @intCast(result);
             if (len > buffer.len) return error.InvalidContract;
 
-            const parsed = std.json.parseFromSlice(JsonInfo, alloc, buffer[0..len], .{}) catch |err| switch (err) {
+            const parsed = json_decode.text_only.parseFromSlice(JsonInfo, alloc, buffer[0..len], .{}) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => return error.InvalidContract,
             };
@@ -329,8 +325,6 @@ pub fn Adapter(comptime Host: type) type {
             return formatted;
         }
 
-        /// Reads one AGENTS.md through the host. Returns null when it is
-        /// missing; returned bytes are owned by the caller through `alloc`.
         fn readInstructionFile(
             alloc: Allocator,
             path: []const u8,
@@ -353,7 +347,6 @@ pub fn Adapter(comptime Host: type) type {
                 -2 => return error.HostUnreadable,
                 -4 => return error.UnsafePath,
                 else => {
-                    // Abort, deadline, host failure, and invalid UTF-8 all read as unreadable.
                     debug_trace.logf("workspace", "instruction_read_failed status={d} path=\"{f}\"", .{ status, std.zig.fmtString(path) });
                     return error.Unreadable;
                 },
@@ -389,8 +382,6 @@ pub fn HostRuntime(comptime Host: type) type {
             return Adapter(Host).executor();
         }
 
-        /// Where the context provider reads AGENTS.md. A `.host` value borrows
-        /// `home` from this runtime, which must outlive it.
         pub fn instructionFiles(self: *const @This()) context_contract.InstructionFiles {
             const metadata = self.info() orelse return .none;
             if (!metadata.instruction_files) return .host_unreadable;
@@ -527,6 +518,8 @@ test "workspace info rejects invalid host contracts and stable error codes" {
         "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":true,\"ephemeral\":true,\"permission\":\"prompt\"}",
         "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":false,\"permission\":\"prompt\"}",
         "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":true,\"permission\":\"allow\"}",
+        "{\"version\":1,\"root\":[47,119],\"cwd\":[47,119],\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":true,\"permission\":\"prompt\"}",
+        "{\"version\":1,\"root\":\"/workspace\",\"cwd\":\"/workspace\",\"home\":\"/home/visitor\",\"git\":false,\"ephemeral\":true,\"permission\":[112,114,111,109,112,116]}",
     };
     for (invalid) |payload| {
         FakeInfoHost.info_json = payload;

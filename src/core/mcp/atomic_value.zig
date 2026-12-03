@@ -1,9 +1,6 @@
 const std = @import("std");
 const host_target = @import("../hosts/target.zig");
 
-/// wasm32 lacks 64-bit atomics, so `std.atomic.Value(u64)` fails to compile
-/// there. WASM builds run single-threaded, so a plain value with the same
-/// API is sound on that target while native builds keep real atomics.
 pub fn Value(comptime T: type) type {
     if (!host_target.is_wasm) return std.atomic.Value(T);
     return struct {

@@ -3,15 +3,17 @@ const result_store = @import("../../core/session/result_store.zig");
 const command_replay_store = @import("../../core/session/command_replay_store.zig");
 const session_child_store = @import("../../core/session/session_child_store.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const json_depth = @import("../../core/shared/json_depth.zig");
+const model_context_encoding = @import("../../core/shared/model_context_encoding.zig");
+const testing_allocator = @import("../../core/shared/testing_allocator.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const tool_dispatch = @import("../../core/tooling/tool_dispatch.zig");
+const tool_args = @import("../../core/tooling/tool_args.zig");
 const compactor = @import("../../core/compactor/compactor.zig");
+const read_result_presentation = @import("../../core/tooling/read_tool_result_presentation.zig");
+const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
-
-const HandleNormalization = struct {
-    trimmed: []const u8,
-    suffix: []const u8,
-};
 
 pub const Input = struct {
     handle: []u8,
@@ -21,10 +23,9 @@ pub const Input = struct {
             byte_count: usize = result_store.read_default_bytes,
         },
         query: []u8,
-        /// Searches every turn, tool call and earlier compaction saved by
-        /// context compaction.
         search: [][]u8,
     } = .{ .range = .{} },
+    opens_record: bool = false,
 
     pub fn deinit(self: *Input, alloc: Allocator) void {
         alloc.free(self.handle);
@@ -41,52 +42,49 @@ pub const Input = struct {
 };
 
 pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    var parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, args_json, .{}) catch {
-        return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result arguments must be valid JSON") };
-    };
+    var decoder: tool_args.ArgsDecoder = .{ .alloc = ctx.allocator, .scratch = ctx.scratch_allocator, .tool = "read_tool_result" };
+    var parsed = decoder.parse(args_json) catch |err| return .{ .failure = try decoder.takeFailure(err) };
     defer parsed.deinit();
-    if (parsed.value != .object) {
-        return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result arguments must be an object") };
-    }
-    const args = if (parsed.value.object.get("request")) |request| blk: {
-        if (request != .object) {
-            return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"request\" must be an object") };
-        }
-        break :blk request.object;
-    } else parsed.value.object;
-    if (args.get("search")) |value| return decodeSearch(ctx.allocator, value);
-    const handle_value = args.get("handle") orelse {
-        return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result requires string field \"handle\"") };
+    const args = (try tool_args.unwrapRequest(parsed.arena.allocator(), parsed.value.object)) orelse {
+        return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"request\" must be an object") };
     };
-    if (handle_value != .string) {
-        return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"handle\" must be a string") };
+    if (args.get("search")) |value| {
+        if (args.get("handle")) |handle| if (handle != .null) {
+            return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result: search finds saved turns and takes no handle; to find text in this handle's output, pass query instead") };
+        };
+        return decodeSearch(ctx.allocator, value);
     }
+    const handle = decoder.requiredString(args, "handle") catch |err| return .{ .failure = try decoder.takeFailure(err) };
 
-    const input = try ctx.allocator.create(Input);
-    errdefer ctx.allocator.destroy(input);
-    input.* = .{ .handle = try ctx.allocator.dupe(u8, handle_value.string) };
-    errdefer input.deinit(ctx.allocator);
-
+    var start_byte: ?usize = null;
     if (args.get("start_byte")) |value| {
-        const start_byte = parsePositiveInteger(value) orelse {
+        const parsed_start = parsePositiveInteger(value) orelse {
             return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"start_byte\" must be a positive integer") };
         };
-        input.selector.range.start_byte = @intCast(start_byte);
+        start_byte = @intCast(parsed_start);
     }
+    var byte_count: ?usize = null;
     if (args.get("byte_count")) |value| {
-        const byte_count = parsePositiveInteger(value) orelse {
+        const parsed_count = parsePositiveInteger(value) orelse {
             return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"byte_count\" must be a positive integer") };
         };
-        input.selector.range.byte_count = @intCast(@min(byte_count, result_store.read_max_bytes));
+        byte_count = @intCast(@min(parsed_count, result_store.read_max_bytes));
     }
+    var query: ?[]const u8 = null;
     if (args.get("query")) |value| {
         if (value != .string) {
             return .{ .failure = try ctx.allocator.dupe(u8, "read_tool_result field \"query\" must be a string") };
         }
-        if (value.string.len > 0) {
-            input.selector = .{ .query = try ctx.allocator.dupe(u8, value.string) };
-        }
+        if (value.string.len > 0) query = value.string;
     }
+
+    const input = try ctx.allocator.create(Input);
+    errdefer ctx.allocator.destroy(input);
+    input.* = .{ .handle = try ctx.allocator.dupe(u8, handle) };
+    errdefer input.deinit(ctx.allocator);
+    if (start_byte) |value| input.selector.range.start_byte = value;
+    if (byte_count) |value| input.selector.range.byte_count = value;
+    if (query) |value| input.selector = .{ .query = try ctx.allocator.dupe(u8, value) };
 
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
@@ -130,28 +128,17 @@ fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
     alloc.destroy(input);
 }
 
-fn classifyHandleNormalization(handle: []const u8) HandleNormalization {
-    const trimmed = std.mem.trim(u8, handle, " \t\r\n");
-    const suffix = if ((std.mem.startsWith(u8, trimmed, "result-") or result_store.isImageHandle(trimmed)) and
-        std.mem.findScalar(u8, trimmed, '.') == null)
-        ".txt"
-    else
-        "";
-    return .{ .trimmed = trimmed, .suffix = suffix };
-}
-
 pub fn validate(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!?[]u8 {
     const input = erased.as(Input);
     if (input.selector == .search) return null;
-    const normalization = classifyHandleNormalization(input.handle);
+    const normalization = read_result_presentation.classifyHandleNormalization(input.handle);
     if (normalization.trimmed.len == 0) return try ctx.allocator.dupe(u8, "read_tool_result field \"handle\" must not be empty");
     var record_buffer: compactor.RecordFileBuffer = undefined;
     if (compactor.recordFile(&record_buffer, normalization.trimmed)) |file| {
-        // A turn, tool call or earlier compaction saved by compaction, opened
-        // by its ID (M12, T12, L2).
         const owned = try ctx.allocator.dupe(u8, file);
         ctx.allocator.free(input.handle);
         input.handle = owned;
+        input.opens_record = true;
         return null;
     }
     if (normalization.suffix.len > 0 or !std.mem.eql(u8, input.handle, normalization.trimmed)) {
@@ -181,8 +168,8 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
         if (input.selector == .query or input.selector.range.start_byte != 1) return .{
             .failure = try ctx.allocator.dupe(u8, "Stored images are read as complete images. Use the handle without a query or byte offset."),
         };
-        const images = result_store.loadToolImages(ctx.allocator, capability, input.handle) catch |err| return .{
-            .failure = try formatReadFailure(ctx.allocator, input.handle, err),
+        const images = result_store.loadToolImages(ctx.allocator, capability, input.handle) catch |err| {
+            return formatReadFailureResult(ctx, input.handle, err);
         };
         errdefer @import("../../core/shared/types.zig").freeToolImages(ctx.allocator, images);
         return .{ .rich = .{
@@ -199,9 +186,33 @@ pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput)
     }
 
     const output = readOutput(ctx, input) catch |err| {
-        return .{ .failure = try formatReadFailure(ctx.allocator, input.handle, err) };
+        return formatReadFailureResult(ctx, input.handle, err);
     };
+    errdefer ctx.allocator.free(output);
+    if (input.opens_record) if (ctx.session_child_capability) |capability| try reportOpenedRecord(ctx, capability, input.handle);
     return .{ .success = output };
+}
+
+const max_record_head_bytes = 8 * 1024;
+
+fn reportOpenedRecord(
+    ctx: tool_dispatch.DispatchContext,
+    capability: *session_child_store.SessionChildCapability,
+    file: []const u8,
+) Allocator.Error!void {
+    if (ctx.tool_result_memory_sink == null) return;
+    var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = result_store.compactorStore(capability).read(arena, file, max_record_head_bytes) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
+    const record = try read_result_presentation.openedRecord(arena, head) orelse return;
+    tool_dispatch.reportToolResultMemory(ctx, .{ .opened_record = .{
+        .kind = record.kind,
+        .target = try ctx.allocator.dupe(u8, record.target),
+    } });
 }
 
 fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
@@ -261,14 +272,21 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
     };
 }
 
-fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
+fn formatReadFailureResult(ctx: tool_dispatch.DispatchContext, handle: []const u8, err: anyerror) !tool_dispatch.ToolResult {
+    const safe_handle = model_context_encoding.scalar(handle);
     if (err == error.ResultHandleNotFound) {
-        return alloc.print(
-            "read_tool_result failed for handle {s}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
-            .{handle},
+        return tool_dispatch.failureWithScalar(
+            ctx,
+            "read_tool_result failed for handle {f}: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
+            .{safe_handle},
         );
     }
-    return alloc.print("read_tool_result failed for handle {s}: {s}", .{ handle, @errorName(err) });
+    return tool_dispatch.failureWithScalar(ctx, "read_tool_result failed for handle {f}: {s}", .{ safe_handle, @errorName(err) });
+}
+
+fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
+    const res = try formatReadFailureResult(.{ .allocator = alloc }, handle, err);
+    return res.failure;
 }
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -277,6 +295,20 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
 
 pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
+}
+
+pub const presentation = read_result_presentation.presentation;
+
+test "read_tool_result decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments = "{\"handle\":\"result-1\",\"pad\":[" ++ text_utils.repeat("1,", 16 * 1024) ++ "0]}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments)) {
+        .input => |value| value.as(Input),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings("result-1", input.handle);
+    try std.testing.expect(turn.requested_bytes < 4096);
 }
 
 test "read_tool_result decodes range and query inputs" {
@@ -312,6 +344,54 @@ test "read_tool_result decodes range and query inputs" {
     }
 }
 
+test "read_tool_result rejects bad range and query fields without leaking" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { args: []const u8, message: []const u8 }{
+        .{ .args = "{\"handle\":\"h.txt\",\"start_byte\":0}", .message = "read_tool_result field \"start_byte\" must be a positive integer" },
+        .{ .args = "{\"handle\":\"h.txt\",\"byte_count\":-1}", .message = "read_tool_result field \"byte_count\" must be a positive integer" },
+        .{ .args = "{\"handle\":\"h.txt\",\"query\":7}", .message = "read_tool_result field \"query\" must be a string" },
+    };
+    for (cases) |case| {
+        const decoded = try decode(.{ .allocator = alloc }, case.args);
+        switch (decoded) {
+            .input => |input| {
+                input.deinit(alloc);
+                return error.TestUnexpectedResult;
+            },
+            .failure => |failure| {
+                defer alloc.free(failure);
+                try std.testing.expectEqualStrings(case.message, failure);
+            },
+        }
+    }
+}
+
+test "read_tool_result refuses search with a handle and points to query" {
+    const alloc = std.testing.allocator;
+    const decoded = try decode(.{ .allocator = alloc }, "{\"handle\":\"h.txt\",\"search\":[\"CHECKSUM\"]}");
+    switch (decoded) {
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+        .failure => |failure| {
+            defer alloc.free(failure);
+            try std.testing.expect(std.mem.find(u8, failure, "pass query") != null);
+        },
+    }
+    const without_handle = try decode(.{ .allocator = alloc }, "{\"handle\":null,\"search\":[\"CHECKSUM\"]}");
+    switch (without_handle) {
+        .input => |input| {
+            defer input.deinit(alloc);
+            try std.testing.expect(input.as(Input).selector == .search);
+        },
+        .failure => |failure| {
+            alloc.free(failure);
+            return error.TestUnexpectedResult;
+        },
+    }
+}
+
 test "read_tool_result decodes nested model requests" {
     const alloc = std.testing.allocator;
     const decoded = try decode(
@@ -330,6 +410,151 @@ test "read_tool_result decodes nested model requests" {
         .range => return error.TestUnexpectedDecodeFailure,
         .search => return error.TestUnexpectedDecodeFailure,
     }
+}
+
+const request_refusal = "read_tool_result field \"request\" must be an object";
+
+fn expectDecodeFailure(args_json: []const u8, expected: []const u8) !void {
+    const alloc = std.testing.allocator;
+    switch (try decode(.{ .allocator = alloc }, args_json)) {
+        .input => |input| {
+            input.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+        .failure => |failure| {
+            defer alloc.free(failure);
+            try std.testing.expectEqualStrings(expected, failure);
+        },
+    }
+}
+
+test "read_tool_result decodes a request sent as JSON text" {
+    const alloc = std.testing.allocator;
+    const decoded = try decode(.{ .allocator = alloc }, "{\"request\":\"{\\\"handle\\\":\\\"h.txt\\\",\\\"query\\\":\\\"needle\\\"}\"}");
+    const input = switch (decoded) {
+        .input => |value| value,
+        .failure => return error.TestUnexpectedDecodeFailure,
+    };
+    defer input.deinit(alloc);
+    const typed = input.as(Input);
+    try std.testing.expectEqualStrings("h.txt", typed.handle);
+    switch (typed.selector) {
+        .query => |query| try std.testing.expectEqualStrings("needle", query),
+        .range, .search => return error.TestUnexpectedDecodeFailure,
+    }
+
+    const search = try decode(.{ .allocator = alloc }, "{\"request\":\"{\\\"search\\\":[\\\"retry budget\\\"]}\"}");
+    switch (search) {
+        .input => |value| {
+            defer value.deinit(alloc);
+            try std.testing.expect(value.as(Input).selector == .search);
+        },
+        .failure => return error.TestUnexpectedDecodeFailure,
+    }
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const twice = try std.json.Stringify.valueAlloc(arena, "{\"handle\":\"h.txt\"}", .{});
+    const deep = text_utils.repeat("{\"a\":", 300) ++ "1" ++ text_utils.repeat("}", 300);
+    for ([_][]const u8{ "[1]", "x", "null", "", twice, deep }) |text| {
+        try expectDecodeFailure(try std.json.Stringify.valueAlloc(arena, .{ .request = text }, .{}), request_refusal);
+    }
+}
+
+const max_fuzz_request_text_bytes: usize = 16 * 1024;
+
+fn fuzzRequestText(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [max_fuzz_request_text_bytes + 1]u8 = undefined;
+    const text = buffer[0..smith.slice(&buffer)];
+    try expectBoundedOpenedRecord(text);
+    if (!std.unicode.utf8ValidateSlice(text)) return;
+
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const args_json = try std.json.Stringify.valueAlloc(arena, .{ .request = text }, .{});
+    const args = (try std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{})).object;
+    const request = try tool_args.unwrapRequest(arena, args);
+
+    switch (try decode(.{ .allocator = alloc }, args_json)) {
+        .input => |input| {
+            input.deinit(alloc);
+            try std.testing.expect(request != null);
+        },
+        .failure => |failure| {
+            defer alloc.free(failure);
+            try std.testing.expectEqual(request == null, std.mem.eql(u8, failure, request_refusal));
+        },
+    }
+
+    const from_text = presentation(args);
+    const object = request orelse {
+        if (from_text != null) try expectRefusedOnlyForRepeatedField(arena, text);
+        return;
+    };
+    const object_json = try std.json.Stringify.valueAlloc(arena, .{ .request = std.json.Value{ .object = object } }, .{});
+    const object_args = (try std.json.parseFromSliceLeaky(std.json.Value, arena, object_json, .{})).object;
+    const from_object = presentation(object_args);
+    const label = from_text orelse {
+        if (from_object != null) {
+            try std.testing.expect(object.get("search") == null);
+            const handle = object.get("handle") orelse return error.TestExpectedHandle;
+            try std.testing.expect(handle == .string);
+            try std.testing.expect(handle.string.len > read_result_presentation.max_escaped_handle_bytes);
+            try std.testing.expect(std.mem.findScalar(u8, text, '\\') != null);
+        }
+        return;
+    };
+    const expected = from_object orelse return error.TestRowNamesWhatTheObjectDoesNot;
+    try std.testing.expectEqual(expected.activity_kind, label.activity_kind);
+    try std.testing.expectEqualStrings(expected.action_label, label.action_label);
+    try std.testing.expectEqualStrings(expected.completed_action_label, label.completed_action_label);
+    try std.testing.expectEqualStrings(expected.label_arg_default, label.label_arg_default);
+}
+
+fn expectRefusedOnlyForRepeatedField(arena: Allocator, text: []const u8) !void {
+    try std.testing.expect(!json_depth.exceeds(text));
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{ .allocate = .alloc_always });
+    if (parsed) |_| return error.TestParseAcceptedTheText else |err| {
+        if (err != error.DuplicateField) return error.TestParseFailedForAnotherReason;
+    }
+}
+
+test "read_tool_result requests sent as JSON text decode and label alike" {
+    try std.testing.fuzz({}, fuzzRequestText, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"handle\":\"fx-command-replay-0123.bin\",\"query\":\"error:\"}",
+            "{\"handle\":\"result-x\",\"start_byte\":9}",
+            "{\"handle\":\" t5 \"}",
+            "{\"search\":[\"retry budget\"]}",
+            "{\"handle\":\"h.txt\",\"search\":[\"x\"]}",
+            "[1]",
+            "\"{\\\"handle\\\":\\\"h.txt\\\"}\"",
+            "{",
+            "{\"handle\":\"result-x\",\"query\":\"" ++ text_utils.repeat("q", 5000) ++ "\"}",
+            "{\"handle\":\"t5\",\"handle\":\"t6\"}",
+            "{\"handle\":\"t5\",\"x\":1,\"x\":2}",
+            "{\"h\\u0061ndle\":\"result-\\u0078\",\"query\":\"e\"}",
+            "{\"handle\":\"" ++ text_utils.repeat("\\u0078", 1030) ++ "\"}",
+            "T51 grep_files: ws.ping src\nCall ID: c\n\nArguments:\n{\"pattern\":\"ws.ping\",\"path\":\"src\"}\n\nResult:\nx",
+            "T9 toolbox: web_fetch\nCall ID: c\n\nArguments:\n{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://example.com\"}}\n\nResult:\n",
+        }) ++ @import("fuzz_corpus").read_tool_result_request_text.*),
+    });
+}
+
+test "every saved input of the read_tool_result_request_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").read_tool_result_request_text);
+}
+
+fn expectBoundedOpenedRecord(head: []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const record = try read_result_presentation.openedRecord(arena_state.allocator(), head) orelse return;
+    try std.testing.expect(compactor.recordedToolCall(head) != null);
+    try std.testing.expect(types.OpenedRecord.validTarget(record.target));
 }
 
 test "read_tool_result treats exact empty legacy query as range" {
@@ -663,4 +888,139 @@ test "read_tool_result opens and searches turns and tool calls saved by compacti
             return error.TestExpectedDecodeFailure;
         },
     };
+}
+
+fn runForTest(ctx: tool_dispatch.DispatchContext, args: []const u8) !struct { text: []u8, memory: ?types.ToolResultMemory } {
+    const alloc = ctx.allocator;
+    var memory: ?types.ToolResultMemory = null;
+    var with_sink = ctx;
+    with_sink.tool_result_memory_sink = &memory;
+    const input = switch (try decode(with_sink, args)) {
+        .input => |value| value,
+        .failure => |text| {
+            alloc.free(text);
+            return error.TestUnexpectedDecodeFailure;
+        },
+    };
+    defer input.deinit(alloc);
+    if (try validate(with_sink, input)) |text| {
+        alloc.free(text);
+        return error.TestUnexpectedValidationFailure;
+    }
+    return switch (try call(with_sink, input)) {
+        .success => |text| .{ .text = text, .memory = memory },
+        else => |result| {
+            result.deinit(alloc);
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+test "a reopened tool call record reports what the saved call did, and the model reads the same text (D105)" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, dir, .tool_results, .writable);
+    defer capability.deinit();
+    const saved = [_]struct { []const u8, []const u8 }{
+        .{ "T2270", "T2270 read_file: src/client.rs\nCall ID: c1\n\nArguments:\n{\"path\":\"src/client.rs\"}\n\nResult:\nfn keepalive() { ws.ping(); }\n" },
+        .{ "T2271", "T2271 grep_files: ws.ping src\nCall ID: c2\n\nArguments:\n{\"pattern\":\"ws.ping\",\"path\":\"src\"}\n\nResult:\nsrc/client.rs:1: ws.ping\n" },
+        .{ "T9", "T9 subagent: message scout\nCall ID: c3\n\nArguments:\n{\"action\":\"message\",\"agent\":\"scout\"}\n\nResult:\nsent\n" },
+        .{ "M3", "M3 turn: run the tests\nUser 3:\nrun the tests\n\nAssistant, final reply:\nThey pass.\n" },
+    };
+    for (saved) |record| {
+        const id, const content = record;
+        var name: compactor.RecordFileBuffer = undefined;
+        var entry = try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
+        entry.deinit(alloc);
+    }
+    const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
+    const Case = struct { args: []const u8, kind: ?types.OpenedRecord.Kind = null, target: []const u8 = "" };
+    const cases = [_]Case{
+        .{ .args = "{\"handle\":\"T2270\"}", .kind = .read, .target = "src/client.rs" },
+        .{ .args = "{\"handle\":\"t2271\",\"query\":\"ws.ping\"}", .kind = .search, .target = "ws.ping" },
+        .{ .args = "{\"request\":{\"handle\":\"T2270\",\"start_byte\":40}}", .kind = .read, .target = "src/client.rs" },
+        .{ .args = "{\"handle\":\"T9\"}" },
+        .{ .args = "{\"handle\":\"M3\"}" },
+    };
+    for (cases) |case| {
+        const reported = try runForTest(ctx, case.args);
+        defer alloc.free(reported.text);
+        defer if (reported.memory) |memory| types.freeToolResultMemory(alloc, memory);
+        if (case.kind) |kind| {
+            const memory = reported.memory orelse return error.TestExpectedResultMemory;
+            const opened = memory.opened_record orelse return error.TestExpectedOpenedRecord;
+            try std.testing.expectEqual(kind, opened.kind);
+            try std.testing.expectEqualStrings(case.target, opened.target);
+        } else {
+            try std.testing.expect(reported.memory == null);
+        }
+        const decoded = try decode(ctx, case.args);
+        const input = decoded.input;
+        defer input.deinit(alloc);
+        try std.testing.expect(try validate(ctx, input) == null);
+        const plain = try call(ctx, input);
+        defer plain.deinit(alloc);
+        try std.testing.expectEqualStrings(plain.success, reported.text);
+    }
+}
+
+test "a reopened record's head is read and parsed in the scratch allocator and leaves only its target in the turn" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, dir, .tool_results, .writable);
+    defer capability.deinit();
+    const note = text_utils.repeat("a line\\n", 768);
+    var name: compactor.RecordFileBuffer = undefined;
+    const file = compactor.recordFile(&name, "T7").?;
+    var entry = try capability.atomicReplace(alloc, .tool_results, file, "T7 read_file: notes.txt\nCall ID: c7\n\nArguments:\n{\"path\":\"notes.txt\",\"note\":\"" ++ note ++ "\"}\n\nResult:\nnotes\n");
+    entry.deinit(alloc);
+
+    var memory: ?types.ToolResultMemory = null;
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    try reportOpenedRecord(.{
+        .allocator = turn.allocator(),
+        .scratch_allocator = std.testing.allocator,
+        .tool_result_memory_sink = &memory,
+    }, &capability, file);
+    const opened = (memory orelse return error.TestExpectedResultMemory).opened_record orelse return error.TestExpectedOpenedRecord;
+    try std.testing.expectEqual(types.OpenedRecord.Kind.read, opened.kind);
+    try std.testing.expectEqualStrings("notes.txt", opened.target);
+    try std.testing.expect(turn.requested_bytes < 1024);
+}
+
+test "read_tool_result formatReadFailure encodes control bytes and quotes and leaves plain handles unchanged" {
+    const alloc = std.testing.allocator;
+    const raw_handle = "bad\x1b[31m\x07\n\"handle";
+    const encoded_handle = "bad&#x1b;[31m&#x07;&#x0a;&quot;handle";
+
+    const not_found = try formatReadFailure(alloc, raw_handle, error.ResultHandleNotFound);
+    defer alloc.free(not_found);
+    try std.testing.expect(std.mem.startsWith(u8, not_found, "read_tool_result failed for handle "));
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, 0x07) == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, '\n') == null);
+    try std.testing.expect(std.mem.findScalar(u8, not_found, '"') == null);
+    try std.testing.expect(std.mem.find(u8, not_found, encoded_handle) != null);
+
+    const other_err = try formatReadFailure(alloc, raw_handle, error.InvalidHandle);
+    defer alloc.free(other_err);
+    try std.testing.expectEqualStrings("read_tool_result failed for handle " ++ encoded_handle ++ ": InvalidHandle", other_err);
+
+    const plain_not_found = try formatReadFailure(alloc, "unknown-dogfood-handle", error.ResultHandleNotFound);
+    defer alloc.free(plain_not_found);
+    try std.testing.expectEqualStrings(
+        "read_tool_result failed for handle unknown-dogfood-handle: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
+        plain_not_found,
+    );
+
+    const plain_other = try formatReadFailure(alloc, "plain-handle-1", error.InvalidHandle);
+    defer alloc.free(plain_other);
+    try std.testing.expectEqualStrings("read_tool_result failed for handle plain-handle-1: InvalidHandle", plain_other);
 }

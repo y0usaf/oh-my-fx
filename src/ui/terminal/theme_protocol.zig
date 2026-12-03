@@ -12,9 +12,6 @@ pub const ResponseStatus = enum { invalid, pending, complete };
 
 const primary_device_attributes_prefix = "\x1b[?";
 
-/// Classifies a primary device attributes reply (`ESC [ ? Ps ; ... c`). Every
-/// terminal answers that query, so fx sends it as a fence after a query the
-/// terminal may ignore.
 pub fn classifyPrimaryDeviceAttributes(bytes: []const u8) ResponseStatus {
     if (std.mem.startsWith(u8, primary_device_attributes_prefix, bytes)) return .pending;
     if (!std.mem.startsWith(u8, bytes, primary_device_attributes_prefix)) return .invalid;
@@ -41,8 +38,6 @@ pub fn classifyPrimaryDeviceAttributes(bytes: []const u8) ResponseStatus {
     return .pending;
 }
 
-/// Returns where a complete primary device attributes reply starts when
-/// `bytes` ends with one.
 pub fn trailingPrimaryDeviceAttributes(bytes: []const u8) ?usize {
     const start = std.mem.findLast(u8, bytes, primary_device_attributes_prefix) orelse return null;
     return if (classifyPrimaryDeviceAttributes(bytes[start..]) == .complete) start else null;
@@ -79,8 +74,6 @@ pub fn parseOsc11Response(bytes: []const u8) ?Background {
     };
 }
 
-// Terminal.app is the one mainstream terminal that quantizes 38;2 colors
-// itself; every other target either sets COLORTERM or renders RGB exactly.
 pub fn truecolorSupportedForValues(colorterm: ?[]const u8, term_program: ?[]const u8) bool {
     if (colorterm) |value| {
         if (std.mem.find(u8, value, "truecolor") != null) return true;

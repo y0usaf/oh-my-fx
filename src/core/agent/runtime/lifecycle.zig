@@ -3,6 +3,9 @@ const testing_allocator = @import("../../shared/testing_allocator.zig");
 const hooks = @import("../../hooks/hooks.zig");
 const types = @import("../../shared/types.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
+const host_target = @import("../../hosts/target.zig");
+const hooks_host = @import("../../hooks_host/hooks_host.zig");
+const runtime_user_hooks = @import("user_hooks.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
@@ -12,10 +15,15 @@ const PreToolUseDispatchError = Allocator.Error || error{
     LifecycleFailedClosed,
 };
 
+pub const UserHooksRuntime = if (host_target.is_wasm) opaque {} else hooks_host.Runtime;
+
 pub const LifecycleContext = struct {
     view: hooks.RuntimeView,
     scope: hooks.Scope,
     outcome_allocator: Allocator,
+    user_hooks: ?*UserHooksRuntime = null,
+    trust_required: bool = true,
+    libfx: bool = false,
 };
 
 pub const StopCheckpoint = struct {
@@ -291,7 +299,6 @@ fn prepareToolCallFromCheckpoint(
     if (integrity != .valid) {
         var rejected = call;
         rejected.argument_integrity = integrity;
-        // Raw arguments reach this point only when the provider did not classify them.
         if (integrity == .malformed_json and call.argument_integrity == .valid) {
             rejected.argument_diagnostic = try types.ToolArgumentDiagnostic.diagnose(result_allocator, call.arguments_json);
         }
@@ -374,6 +381,11 @@ pub fn dispatchAttentionRequiredCheckpoint(
         },
         .kind = checkpoint.kind,
     });
+    switch (checkpoint.kind) {
+        .permission => runtime_user_hooks.notification(lifecycle, "permission_prompt", "fx needs your permission to continue"),
+        .question => runtime_user_hooks.notification(lifecycle, "question", "fx has a question for you"),
+        .route_recovery => runtime_user_hooks.notification(lifecycle, "route_recovery", "fx needs you to choose how to continue the request"),
+    }
 }
 
 fn dispatchPreToolUseCheckpoint(
@@ -434,7 +446,6 @@ fn preparedCallFromPreToolUseOutcome(
     };
 }
 
-/// Returns an owned copy for an already-blocked call, never for execution.
 pub fn dupeBlockedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
     var replay = call;
     if (call.provenance != .provider_executed) {
@@ -447,7 +458,7 @@ pub fn dupeBlockedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
     return types.dupeToolCall(alloc, replay);
 }
 
-fn makePreparedBlocked(
+pub fn makePreparedBlocked(
     alloc: Allocator,
     call: ToolCall,
     kind: PreparedToolBlockKind,

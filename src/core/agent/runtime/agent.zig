@@ -1,31 +1,84 @@
 const std = @import("std");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
+const durable_model = @import("../../shared/durable_model.zig");
 const types = @import("../../shared/types.zig");
 const checkpoint_codec = @import("checkpoint.zig");
+const session_codec = @import("../../session/session_codec.zig");
 const runtime_prompt_context = @import("prompt_context.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const toolbox = @import("../../tooling/toolbox.zig");
+const compactor = @import("../../compactor/compactor.zig");
+const io_mod = @import("../../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The provider-neutral state for one conversation. Product session metadata,
-/// persistence, permissions, credentials, and host effects live outside it.
+pub const ToolboxMenu = struct {
+    bytes: ?[]u8 = null,
+    entries_hash: u64 = 0,
+    noted_hash: u64 = 0,
+
+    pub fn clear(self: *ToolboxMenu, alloc: Allocator) void {
+        if (self.bytes) |buf| alloc.free(buf);
+        self.* = .{};
+    }
+
+    pub fn get(self: *const ToolboxMenu) ?[]const u8 {
+        return self.bytes;
+    }
+
+    pub fn keep(self: *ToolboxMenu, alloc: Allocator, lead: []const u8, menu: []const u8, entries_hash: u64) Allocator.Error!void {
+        std.debug.assert(menu.len <= toolbox.max_menu_bytes);
+        const kept_lead = if (lead.len <= toolbox.max_lead_bytes) lead else "";
+        const buf = try alloc.alloc(u8, kept_lead.len + menu.len);
+        @memcpy(buf[0..kept_lead.len], kept_lead);
+        @memcpy(buf[kept_lead.len..][0..menu.len], menu);
+        if (self.bytes) |old| alloc.free(old);
+        self.bytes = buf;
+        self.entries_hash = entries_hash;
+        self.noted_hash = entries_hash;
+    }
+
+    fn keepSaved(self: *ToolboxMenu, alloc: Allocator, text: []const u8, entries_hash: u64) Allocator.Error!void {
+        if (text.len > toolbox.max_lead_bytes + toolbox.max_menu_bytes) {
+            debug_trace.logf("toolbox", "saved menu dropped bytes={d}: larger than any menu; the next request renders one", .{text.len});
+            self.clear(alloc);
+            return;
+        }
+        const buf = try alloc.dupe(u8, text);
+        if (self.bytes) |old| alloc.free(old);
+        self.bytes = buf;
+        self.entries_hash = entries_hash;
+        self.noted_hash = entries_hash;
+    }
+
+    fn restoreTurn(self: *ToolboxMenu, alloc: Allocator, execution: types.ExecutionMemory, compactions: usize) Allocator.Error!void {
+        if (self.bytes == null) if (execution.toolbox_menu) |menu| try self.keepSaved(alloc, menu.text, menu.entries_hash);
+        const noted = execution.toolbox_noted orelse return;
+        if (self.bytes != null and noted.compaction_count >= compactions) self.noted_hash = noted.entries_hash;
+    }
+};
+
+pub fn compactionCount(history: []const types.HistoryTurn) usize {
+    var count: usize = 0;
+    for (history) |turn| switch (turn) {
+        .compacted_summary => |entry| if (compactor.replacesPriorContext(entry.summary)) {
+            count = entry.compaction_count;
+        },
+        .assistant, .interrupted => {},
+    };
+    return count;
+}
+
 pub const Agent = struct {
     history: std.ArrayList(types.HistoryTurn) = .empty,
     turn_usage: types.Usage = .{},
     fresh: bool = true,
-    /// Last exact provider input-token usage paired with the measured request
-    /// it came from. Carried across turns so the first request of a new turn
-    /// calibrates from real usage instead of the raw serialization estimate.
-    /// Plain value state: no allocation, no deinit work.
     request_token_calibration: ?RequestTokenCalibrationState = null,
-    /// Estimated tokens of the last request's instructions and tool
-    /// definitions, which compaction cannot shrink. Manual compaction sizes
-    /// its result with it.
     request_fixed_tokens: ?usize = null,
-    /// A request size limit learned from a provider rejection, kept for later
-    /// requests to the same model in this conversation. Plain value state.
     request_byte_limit: ?RequestByteLimitState = null,
+    compaction_requested: bool = false,
+    toolbox_menu: ToolboxMenu = .{},
 
     pub fn deinit(self: *Agent, alloc: Allocator) void {
         self.clearHistory(alloc);
@@ -38,15 +91,19 @@ pub const Agent = struct {
         self.turn_usage = .{};
     }
 
-    /// The history and usage as checkpoint bytes, recording `meta` about the
-    /// agent that saves them. Caller owns the bytes.
     pub fn checkpoint(self: *const Agent, alloc: Allocator, meta: checkpoint_codec.Meta) checkpoint_codec.Error![]u8 {
         return checkpoint_codec.encode(alloc, self.history.items, self.turn_usage, meta);
     }
 
-    /// Restores `bytes` into this fresh agent. Returns what the checkpoint
-    /// recorded about the agent that saved it, owned by `alloc`
-    /// (`Meta.free`).
+    pub fn checkpointNamingImages(
+        self: *const Agent,
+        alloc: Allocator,
+        meta: checkpoint_codec.Meta,
+        stored: *const session_codec.StoredImages,
+    ) checkpoint_codec.Error![]u8 {
+        return checkpoint_codec.encodeNamingImages(alloc, self.history.items, self.turn_usage, meta, stored);
+    }
+
     pub fn restoreCheckpoint(
         self: *Agent,
         alloc: Allocator,
@@ -70,11 +127,7 @@ pub const Agent = struct {
     }
 
     pub fn observeUsage(self: *Agent, usage: types.Usage) void {
-        addOptional(&self.turn_usage.input_tokens, usage.input_tokens);
-        addOptional(&self.turn_usage.output_tokens, usage.output_tokens);
-        addOptional(&self.turn_usage.cache_read_tokens, usage.cache_read_tokens);
-        addOptional(&self.turn_usage.cache_write_tokens, usage.cache_write_tokens);
-        addOptional(&self.turn_usage.reasoning_tokens, usage.reasoning_tokens);
+        self.turn_usage.add(usage);
     }
 
     pub fn appendHistoryEntry(
@@ -88,23 +141,69 @@ pub const Agent = struct {
         self.fresh = false;
     }
 
-    pub fn clearHistory(self: *Agent, alloc: Allocator) void {
-        for (self.history.items) |turn| types.freeHistoryTurn(alloc, turn);
-        self.history.clearRetainingCapacity();
-        // Cleared history no longer resembles the calibrated request.
-        self.request_token_calibration = null;
-        self.request_byte_limit = null;
+    pub fn cancelRequestedCompaction(self: *Agent) bool {
+        if (!self.compaction_requested) return false;
+        debug_trace.logf("agent", "dropping the requested compaction: the person cancelled it", .{});
+        self.compaction_requested = false;
+        return true;
     }
 
-    /// Returns the learned request size limit for `model`, if any.
+    pub fn clearHistory(self: *Agent, alloc: Allocator) void {
+        self.dropHistory(alloc);
+        self.toolbox_menu.clear(alloc);
+        if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the conversation was cleared", .{});
+        self.compaction_requested = false;
+        self.request_fixed_tokens = null;
+    }
+
+    pub fn dropHistory(self: *Agent, alloc: Allocator) void {
+        for (self.history.items) |turn| types.freeHistoryTurn(alloc, turn);
+        self.history.clearRetainingCapacity();
+        self.request_token_calibration = null;
+        self.request_byte_limit = null;
+        self.toolbox_menu.noted_hash = self.toolbox_menu.entries_hash;
+    }
+
+    pub fn restoreToolboxMenu(
+        self: *Agent,
+        alloc: Allocator,
+        arena: Allocator,
+        history: []const types.HistoryTurn,
+        attempt: ?types.ExecutionMemory,
+    ) Allocator.Error!void {
+        if (self.toolbox_menu.bytes != null) return;
+        var compactions: usize = 0;
+        for (history) |turn| switch (turn) {
+            .compacted_summary => |entry| {
+                if (!compactor.replacesPriorContext(entry.summary)) continue;
+                self.toolbox_menu.clear(alloc);
+                compactions = entry.compaction_count;
+                const kept = (try compactor.toolboxMenu(arena, entry.summary)) orelse {
+                    debug_trace.logf("toolbox", "checkpoint without a saved menu compaction={d}: the next request renders one unless a later turn saved one", .{entry.compaction_count});
+                    continue;
+                };
+                try self.toolbox_menu.keepSaved(alloc, kept.text, kept.entries_hash);
+            },
+            .assistant => |entry| try self.toolbox_menu.restoreTurn(alloc, entry.execution, compactions),
+            .interrupted => |entry| try self.toolbox_menu.restoreTurn(alloc, entry.execution, compactions),
+        };
+        if (attempt) |execution| try self.toolbox_menu.restoreTurn(alloc, execution, compactions);
+        if (self.toolbox_menu.bytes) |buf| debug_trace.logf("toolbox", "menu restored bytes={d} noted_changed={}", .{ buf.len, self.toolbox_menu.noted_hash != self.toolbox_menu.entries_hash });
+    }
+
+    pub fn compactionToolboxMenu(self: *Agent, alloc: Allocator, arena: Allocator, history: []const types.HistoryTurn) Allocator.Error!?compactor.ToolboxMenu {
+        if (comptime !toolbox.built) return null;
+        try self.restoreToolboxMenu(alloc, arena, history, null);
+        const text = self.toolbox_menu.get() orelse return null;
+        return .{ .text = text, .entries_hash = self.toolbox_menu.entries_hash };
+    }
+
     pub fn requestByteLimit(self: *const Agent, model: []const u8) ?usize {
         const state = self.request_byte_limit orelse return null;
         if (!std.mem.eql(u8, state.modelSlice(), model)) return null;
         return state.bytes;
     }
 
-    /// Lowers the learned limit for `model` to `bytes`. A limit learned for
-    /// another model is replaced, and an unmatchable model id is ignored.
     pub fn lowerRequestByteLimit(self: *Agent, model: []const u8, bytes: usize) void {
         if (model.len == 0 or model.len > max_request_calibration_model_bytes) {
             debug_trace.logf("agent", "request size limit not learned: unmatchable model id len={d}", .{model.len});
@@ -116,8 +215,6 @@ pub const Agent = struct {
         self.request_byte_limit = state;
     }
 
-    /// Records the calibration for later turns. An empty or oversized model
-    /// id clears instead of storing a value that could never be matched.
     pub fn storeRequestTokenCalibration(
         self: *Agent,
         model: []const u8,
@@ -132,6 +229,70 @@ pub const Agent = struct {
         var state = RequestTokenCalibrationState{ .model_len = model.len, .cost = cost };
         @memcpy(state.model[0..model.len], model);
         self.request_token_calibration = state;
+    }
+
+    pub fn restoreRequestTokenCalibration(
+        self: *Agent,
+        history: []const types.HistoryTurn,
+        model: []const u8,
+    ) void {
+        if (self.request_token_calibration != null) return;
+        var compactions: usize = 0;
+        var kept_left: usize = 0;
+        for (history) |turn| switch (turn) {
+            .compacted_summary => |entry| if (compactor.replacesPriorContext(entry.summary)) {
+                self.request_token_calibration = null;
+                compactions = entry.compaction_count;
+                kept_left = entry.kept_turns;
+            },
+            .assistant => |entry| self.restoreCalibrationFromCalls(entry.execution.model_calls, model, nextCallPlace(compactions, &kept_left)),
+            .interrupted => |entry| self.restoreCalibrationFromCalls(entry.execution.model_calls, model, nextCallPlace(compactions, &kept_left)),
+        };
+    }
+
+    const CallPlace = struct {
+        compactions: usize,
+        kept: bool,
+    };
+
+    fn nextCallPlace(compactions: usize, kept_left: *usize) CallPlace {
+        const kept = kept_left.* > 0;
+        if (kept) kept_left.* -= 1;
+        return .{ .compactions = compactions, .kept = kept };
+    }
+
+    fn measuredAfterNewestCompaction(estimate: types.RequestEstimate, place: CallPlace) bool {
+        if (estimate.compaction_count) |count| return count == place.compactions;
+        return !place.kept;
+    }
+
+    fn restoreCalibrationFromCalls(self: *Agent, calls: []const types.ModelCallRecord, model: []const u8, place: CallPlace) void {
+        for (calls) |call| {
+            if (call.purpose == .compaction) {
+                if (call.outcome == .completed) self.request_token_calibration = null;
+                continue;
+            }
+            if (!liveStoresCalibration(call, model)) continue;
+            const exact_input_tokens = call.input_tokens orelse continue;
+            const estimate = call.request_estimate orelse continue;
+            if (!measuredAfterNewestCompaction(estimate, place)) continue;
+            const request = runtime_prompt_context.costOfEstimate(estimate) orelse continue;
+            self.storeRequestTokenCalibration(model, .{
+                .request = request,
+                .exact_input_tokens = std.math.cast(usize, exact_input_tokens) orelse continue,
+            });
+        }
+    }
+
+    fn liveStoresCalibration(call: types.ModelCallRecord, model: []const u8) bool {
+        if (call.purpose != .turn or call.outcome != .completed) return false;
+        if (!std.mem.eql(u8, call.model, model)) return false;
+        if (call.input_tokens == null or call.request_estimate == null) return false;
+        const reason = std.meta.stringToEnum(types.ProviderFinishReason, call.finish orelse return false) orelse return false;
+        return switch (reason) {
+            .stop, .tool_calls, .other, .length => true,
+            .content_filter, .provider_error => false,
+        };
     }
 
     pub fn snapshotHistory(
@@ -170,9 +331,12 @@ pub const Agent = struct {
         self.history = replacement;
         for (previous.items) |turn| types.freeHistoryTurn(alloc, turn);
         previous.deinit(alloc);
-        // Replaced history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
+        self.request_fixed_tokens = null;
+        if (self.compaction_requested) debug_trace.logf("agent", "dropping the requested compaction: the history was replaced turns={d}", .{history.len});
+        self.compaction_requested = false;
+        self.toolbox_menu.clear(alloc);
         self.fresh = false;
     }
 };
@@ -187,7 +351,7 @@ pub const RequestByteLimitState = struct {
     }
 };
 
-const max_request_calibration_model_bytes: usize = 128;
+const max_request_calibration_model_bytes: usize = durable_model.max_bytes;
 
 pub const RequestTokenCalibrationState = struct {
     model: [max_request_calibration_model_bytes]u8 = undefined,
@@ -202,9 +366,29 @@ pub const RequestTokenCalibrationState = struct {
     }
 };
 
-fn addOptional(total: *?u64, value: ?u64) void {
-    const amount = value orelse return;
-    total.* = std.math.add(u64, total.* orelse 0, amount) catch std.math.maxInt(u64);
+test "request calibration keeps a model id of 300 and 1024 bytes and refuses 1025" {
+    const cost = runtime_prompt_context.RequestTokenCalibration{
+        .request = .{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 },
+        .exact_input_tokens = 90,
+    };
+    inline for (.{ 300, 1024 }) |len| {
+        var agent: Agent = .{};
+        defer agent.deinit(std.testing.allocator);
+        const model = text_utils.repeat("m", len);
+        agent.storeRequestTokenCalibration(model, cost);
+        try std.testing.expect(agent.request_token_calibration != null);
+        try std.testing.expectEqual(@as(usize, len), agent.request_token_calibration.?.modelSlice().len);
+        agent.lowerRequestByteLimit(model, 4000);
+        try std.testing.expectEqual(@as(?usize, 4000), agent.requestByteLimit(model));
+    }
+
+    var agent: Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    const too_long = text_utils.repeat("m", 1025);
+    agent.storeRequestTokenCalibration(too_long, cost);
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
+    agent.lowerRequestByteLimit(too_long, 4000);
+    try std.testing.expectEqual(@as(?usize, null), agent.requestByteLimit(too_long));
 }
 
 test "Agent request token calibration survives startTurn and dies with cleared history" {
@@ -221,12 +405,9 @@ test "Agent request token calibration survives startTurn and dies with cleared h
     try std.testing.expectEqualStrings("fixture/model", agent.request_token_calibration.?.modelSlice());
     try std.testing.expectEqual(@as(usize, 90), agent.request_token_calibration.?.cost.exact_input_tokens);
 
-    // startTurn must not reset the calibration: the next turn's first request
-    // is exactly what it exists for.
     agent.startTurn();
     try std.testing.expect(agent.request_token_calibration != null);
 
-    // An unmatchable model id clears rather than stores.
     agent.storeRequestTokenCalibration(text_utils.repeat("x", max_request_calibration_model_bytes + 1), cost);
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
 
@@ -234,10 +415,401 @@ test "Agent request token calibration survives startTurn and dies with cleared h
     agent.clearHistory(alloc);
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
 
-    // A replaced history invalidates the calibration too.
     agent.storeRequestTokenCalibration("fixture/model", cost);
     try agent.restoreHistory(alloc, &.{});
     try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
+}
+
+fn calibratedHistory(calls: []types.ModelCallRecord) [1]types.HistoryTurn {
+    return .{.{ .assistant = .{
+        .user = .{ .text = @constCast("question") },
+        .assistant = @constCast("answer"),
+        .execution = .{ .model_calls = calls },
+    } }};
+}
+
+test "a resumed Agent takes its calibration from the last saved turn request for its model" {
+    const alloc = std.testing.allocator;
+    const measured = runtime_prompt_context.RequestCost{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 };
+    const other = runtime_prompt_context.RequestCost{ .serialized_bytes = 800, .text_tokens = 300, .estimated_input_tokens = 300 };
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = runtime_prompt_context.estimateOf(measured) },
+        .{ .at_ms = 2, .provider = "gateway", .model = "other/model", .input_tokens = 700, .request_estimate = runtime_prompt_context.estimateOf(other) },
+        .{ .at_ms = 3, .provider = "gateway", .model = "fixture/model", .input_tokens = 45 },
+    };
+    var history = calibratedHistory(&calls);
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, "fixture/model");
+    const restored = agent.request_token_calibration orelse return error.TestExpectedCalibration;
+    try std.testing.expectEqualStrings("fixture/model", restored.modelSlice());
+    try std.testing.expectEqual(@as(usize, 90), restored.cost.exact_input_tokens);
+    try std.testing.expectEqual(@as(usize, 400), restored.cost.request.serialized_bytes);
+    try std.testing.expectEqual(@as(usize, 100), restored.cost.request.text_tokens);
+
+    var unmatched: Agent = .{};
+    defer unmatched.deinit(alloc);
+    unmatched.restoreRequestTokenCalibration(&history, "third/model");
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), unmatched.request_token_calibration);
+}
+
+test "a compaction after a saved estimate leaves no calibration, and a calibrated Agent keeps its own" {
+    const alloc = std.testing.allocator;
+    const measured = runtime_prompt_context.RequestCost{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 };
+    const estimate = runtime_prompt_context.estimateOf(measured);
+
+    var compacted_after = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .purpose = .compaction, .input_tokens = 50 },
+    };
+    var compacted_history = calibratedHistory(&compacted_after);
+    var compacted: Agent = .{};
+    defer compacted.deinit(alloc);
+    compacted.restoreRequestTokenCalibration(&compacted_history, "fixture/model");
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), compacted.request_token_calibration);
+
+    var failed_compaction = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .purpose = .compaction, .outcome = .failed, .failure = "Timeout" },
+    };
+    var failed_history = calibratedHistory(&failed_compaction);
+    var failed: Agent = .{};
+    defer failed.deinit(alloc);
+    failed.restoreRequestTokenCalibration(&failed_history, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 90), failed.request_token_calibration.?.cost.exact_input_tokens);
+
+    const before = calibratedHistory(&failed_compaction);
+    var summarized = [_]types.HistoryTurn{ before[0], checkpointTurn("<context_handoff>summary</context_handoff>", 1) };
+    var summary_agent: Agent = .{};
+    defer summary_agent.deinit(alloc);
+    summary_agent.restoreRequestTokenCalibration(&summarized, "fixture/model");
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), summary_agent.request_token_calibration);
+
+    var live = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate }};
+    var live_history = calibratedHistory(&live);
+    var calibrated: Agent = .{};
+    defer calibrated.deinit(alloc);
+    calibrated.storeRequestTokenCalibration("fixture/model", .{ .request = measured, .exact_input_tokens = 7 });
+    calibrated.restoreRequestTokenCalibration(&live_history, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 7), calibrated.request_token_calibration.?.cost.exact_input_tokens);
+}
+
+test "a resumed Agent skips a saved call the live path would not store" {
+    const alloc = std.testing.allocator;
+    const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "content_filter", .input_tokens = 500, .request_estimate = estimate },
+        .{ .at_ms = 3, .provider = "gateway", .model = "fixture/model", .input_tokens = 700, .request_estimate = estimate },
+        .{ .at_ms = 4, .provider = "gateway", .model = "fixture/model", .outcome = .cancelled, .finish = "stop", .input_tokens = 800, .request_estimate = estimate },
+        .{ .at_ms = 5, .provider = "gateway", .model = "fixture/model", .finish = "provider_error", .input_tokens = 600, .request_estimate = estimate },
+    };
+    var history = calibratedHistory(&calls);
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 90), agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    var length_calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "length", .input_tokens = 120, .request_estimate = estimate },
+    };
+    var length_history = calibratedHistory(&length_calls);
+    var length_agent: Agent = .{};
+    defer length_agent.deinit(alloc);
+    length_agent.restoreRequestTokenCalibration(&length_history, "fixture/model");
+    try std.testing.expectEqual(@as(usize, 120), length_agent.request_token_calibration.?.cost.exact_input_tokens);
+
+    var only_skipped = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "content_filter", .input_tokens = 500, .request_estimate = estimate },
+    };
+    var skipped_history = calibratedHistory(&only_skipped);
+    var skipped: Agent = .{};
+    defer skipped.deinit(alloc);
+    skipped.restoreRequestTokenCalibration(&skipped_history, "fixture/model");
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), skipped.request_token_calibration);
+}
+
+test "a resumed Agent takes no calibration from a turn the compaction kept" {
+    const alloc = std.testing.allocator;
+    const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    var kept_calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate }};
+    var failed_calls = [_]types.ModelCallRecord{.{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .outcome = .failed, .failure = "BadRequest" }};
+    var summary = checkpointTurn("<context_handoff>summary</context_handoff>", 1);
+    summary.compacted_summary.kept_turns = 1;
+    var history = [_]types.HistoryTurn{ summary, calibratedHistory(&kept_calls)[0], calibratedHistory(&failed_calls)[0] };
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, "fixture/model");
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
+}
+
+test "a resumed Agent takes no calibration from a request its turn sent before compacting" {
+    const alloc = std.testing.allocator;
+    var estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    estimate.compaction_count = 0;
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "tool_calls", .input_tokens = 90, .request_estimate = estimate },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .outcome = .failed, .failure = "BadRequest", .after_tool_step_count = 1 },
+    };
+    var history = [_]types.HistoryTurn{ checkpointTurn("<context_handoff>summary</context_handoff>", 1), calibratedHistory(&calls)[0] };
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, "fixture/model");
+    try std.testing.expectEqual(@as(?RequestTokenCalibrationState, null), agent.request_token_calibration);
+}
+
+test "a request its turn sent after compacting calibrates a resumed Agent" {
+    const alloc = std.testing.allocator;
+    var before = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    before.compaction_count = 0;
+    var after = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 200, .text_tokens = 50, .estimated_input_tokens = 50 });
+    after.compaction_count = 1;
+    var calls = [_]types.ModelCallRecord{
+        .{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "tool_calls", .input_tokens = 90, .request_estimate = before },
+        .{ .at_ms = 2, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 45, .request_estimate = after, .after_tool_step_count = 1 },
+    };
+    var history = [_]types.HistoryTurn{ checkpointTurn("<context_handoff>summary</context_handoff>", 1), calibratedHistory(&calls)[0] };
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, "fixture/model");
+    const restored = agent.request_token_calibration orelse return error.TestExpectedCalibration;
+    try std.testing.expectEqual(@as(usize, 45), restored.cost.exact_input_tokens);
+    try std.testing.expectEqual(@as(usize, 200), restored.cost.request.serialized_bytes);
+}
+
+test "a resumed Agent calibrates from a call an older fx saved after the newest compaction" {
+    const alloc = std.testing.allocator;
+    const estimate = runtime_prompt_context.estimateOf(.{ .serialized_bytes = 400, .text_tokens = 100, .estimated_input_tokens = 100 });
+    var calls = [_]types.ModelCallRecord{.{ .at_ms = 1, .provider = "gateway", .model = "fixture/model", .finish = "stop", .input_tokens = 90, .request_estimate = estimate }};
+    var history = [_]types.HistoryTurn{ checkpointTurn("<context_handoff>summary</context_handoff>", 6), calibratedHistory(&calls)[0] };
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.restoreRequestTokenCalibration(&history, "fixture/model");
+    const restored = agent.request_token_calibration orelse return error.TestExpectedCalibration;
+    try std.testing.expectEqual(@as(usize, 90), restored.cost.exact_input_tokens);
+}
+
+test "Agent keeps its toolbox menu when compaction drops the history and loses it when the history is cleared" {
+    const alloc = std.testing.allocator;
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.toolbox_menu.keep(alloc, "", "- review", 7);
+    const menu = agent.toolbox_menu.get().?;
+
+    agent.toolbox_menu.noted_hash = 11;
+    agent.dropHistory(alloc);
+    try std.testing.expectEqualStrings("- review", agent.toolbox_menu.get().?);
+    try std.testing.expectEqualStrings("- review", menu);
+    try std.testing.expectEqual(@as(u64, 7), agent.toolbox_menu.noted_hash);
+
+    agent.clearHistory(alloc);
+    try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+}
+
+fn menuTurn(execution: types.ExecutionMemory) types.HistoryTurn {
+    return .{ .assistant = .{ .user = .{ .text = @constCast("question") }, .assistant = @constCast("answer"), .execution = execution } };
+}
+
+fn checkpointTurn(summary: []const u8, compaction_count: usize) types.HistoryTurn {
+    return .{ .compacted_summary = .{ .summary = @constCast(summary), .removed_turn_count = 1, .compaction_count = compaction_count } };
+}
+
+test "an Agent that kept one history's menu sends the menu of the history restored into it, never the old one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.toolbox_menu.keep(alloc, "", "- menu of A", 7);
+    agent.toolbox_menu.noted_hash = 11;
+
+    const saved_b = [_]types.HistoryTurn{menuTurn(.{ .toolbox_menu = .{ .text = @constCast("- menu of B"), .entries_hash = 9 } })};
+    try agent.restoreHistory(alloc, &saved_b);
+    try agent.restoreToolboxMenu(alloc, arena, agent.history.items, null);
+    try std.testing.expectEqualStrings("- menu of B", agent.toolbox_menu.get().?);
+    try std.testing.expectEqual(@as(u64, 9), agent.toolbox_menu.entries_hash);
+    try std.testing.expectEqual(@as(u64, 9), agent.toolbox_menu.noted_hash);
+
+    try agent.toolbox_menu.keep(alloc, "", "- menu of A", 7);
+    const unsaved = [_]types.HistoryTurn{menuTurn(.{})};
+    try agent.restoreHistory(alloc, &unsaved);
+    try agent.restoreToolboxMenu(alloc, arena, agent.history.items, null);
+    try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+}
+
+test "a /compact that waits for the next message can be cancelled, once" {
+    var agent: Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    try std.testing.expect(!agent.cancelRequestedCompaction());
+    agent.compaction_requested = true;
+    try std.testing.expect(agent.cancelRequestedCompaction());
+    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expect(!agent.cancelRequestedCompaction());
+}
+
+test "a restored history compacts only when it is due and measures its own fixed request part" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+
+    agent.compaction_requested = true;
+    agent.request_fixed_tokens = 1200;
+    const saved = [_]types.HistoryTurn{menuTurn(.{})};
+    try agent.restoreHistory(alloc, &saved);
+    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
+
+    agent.compaction_requested = true;
+    try agent.restoreHistory(alloc, &.{});
+    try std.testing.expect(!agent.compaction_requested);
+
+    agent.request_fixed_tokens = 1200;
+    try agent.restoreHistory(alloc, &saved);
+    try agent.restoreHistory(alloc, &.{});
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
+
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    const line = "[agent] dropping the requested compaction: the history was replaced turns=";
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, line));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line ++ "1\n"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, line ++ "0\n"));
+}
+
+test "a cleared conversation measures its own fixed request part, and a compaction keeps it" {
+    const alloc = std.testing.allocator;
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    agent.request_fixed_tokens = 1200;
+
+    agent.dropHistory(alloc);
+    try std.testing.expectEqual(@as(?usize, 1200), agent.request_fixed_tokens);
+
+    agent.clearHistory(alloc);
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
+}
+
+test "a resumed conversation sends the menu its history saved, and the newest change note counts as told (D103)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = [_]types.HistoryTurn{
+        menuTurn(.{ .toolbox_menu = .{ .text = @constCast("lead\n- review"), .entries_hash = 7 } }),
+        menuTurn(.{ .toolbox_noted = .{ .entries_hash = 11, .compaction_count = 0 } }),
+        menuTurn(.{ .toolbox_noted = .{ .entries_hash = 13, .compaction_count = 0 } }),
+        menuTurn(.{}),
+    };
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.restoreToolboxMenu(alloc, arena, &history, null);
+    try std.testing.expectEqualStrings("lead\n- review", agent.toolbox_menu.get().?);
+    try std.testing.expectEqual(@as(u64, 7), agent.toolbox_menu.entries_hash);
+    try std.testing.expectEqual(@as(u64, 13), agent.toolbox_menu.noted_hash);
+
+    var unnoted: Agent = .{};
+    defer unnoted.deinit(alloc);
+    try unnoted.restoreToolboxMenu(alloc, arena, history[0..1], null);
+    try std.testing.expectEqual(@as(u64, 7), unnoted.toolbox_menu.noted_hash);
+}
+
+test "after a compaction the menu it saved is sent, and only the notes added after it count as told (D103)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const saved = "fx-compactor-v1\n{\"toolbox_menu\":{\"text\":\"- review\\n- fixture\",\"entries_hash\":7}}";
+    const history = [_]types.HistoryTurn{
+        checkpointTurn(saved, 1),
+        menuTurn(.{ .toolbox_noted = .{ .entries_hash = 11, .compaction_count = 0 } }),
+        menuTurn(.{ .toolbox_noted = .{ .entries_hash = 13, .compaction_count = 1 } }),
+    };
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.restoreToolboxMenu(alloc, arena, &history, null);
+    try std.testing.expectEqualStrings("- review\n- fixture", agent.toolbox_menu.get().?);
+    try std.testing.expectEqual(@as(u64, 13), agent.toolbox_menu.noted_hash);
+
+    var kept_only: Agent = .{};
+    defer kept_only.deinit(alloc);
+    try kept_only.restoreToolboxMenu(alloc, arena, history[0..2], null);
+    try std.testing.expectEqual(@as(u64, 7), kept_only.toolbox_menu.noted_hash);
+}
+
+test "a checkpoint that saved no menu leaves the next request to render one (D103)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const trace_path = try std.Io.Dir.path.join(arena, &.{ root, "trace.log" });
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+    const before = menuTurn(.{ .toolbox_menu = .{ .text = @constCast("- review"), .entries_hash = 7 } });
+    for ([_][]const u8{ "fx-compactor-v1\n{\"earlier\":\"e\"}", "<context_handoff>summary</context_handoff>" }) |summary| {
+        const history = [_]types.HistoryTurn{ before, checkpointTurn(summary, 1), menuTurn(.{}) };
+        var agent: Agent = .{};
+        defer agent.deinit(alloc);
+        try agent.restoreToolboxMenu(alloc, arena, &history, null);
+        try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
+    }
+    debug_trace.shutdown();
+    const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), "trace.log", arena, .limited(1 << 16));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, trace, "[toolbox] checkpoint without a saved menu compaction=1: the next request renders one unless a later turn saved one"));
+}
+
+test "a recovered turn's first attempt is the newest saved turn, and a kept menu is never replaced (D103)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const history = [_]types.HistoryTurn{menuTurn(.{ .toolbox_menu = .{ .text = @constCast("- review"), .entries_hash = 7 } })};
+
+    var recovered: Agent = .{};
+    defer recovered.deinit(alloc);
+    try recovered.restoreToolboxMenu(alloc, arena, &history, .{ .toolbox_noted = .{ .entries_hash = 5, .compaction_count = 0 } });
+    try std.testing.expectEqual(@as(u64, 5), recovered.toolbox_menu.noted_hash);
+    var first: Agent = .{};
+    defer first.deinit(alloc);
+    try first.restoreToolboxMenu(alloc, arena, &.{}, .{ .toolbox_menu = .{ .text = @constCast("- attempt"), .entries_hash = 3 } });
+    try std.testing.expectEqualStrings("- attempt", first.toolbox_menu.get().?);
+
+    var live: Agent = .{};
+    defer live.deinit(alloc);
+    try live.toolbox_menu.keep(alloc, "", "- live", 9);
+    live.toolbox_menu.noted_hash = 10;
+    try live.restoreToolboxMenu(alloc, arena, &history, null);
+    try std.testing.expectEqualStrings("- live", live.toolbox_menu.get().?);
+    try std.testing.expectEqual(@as(u64, 10), live.toolbox_menu.noted_hash);
+}
+
+test "a saved menu larger than any menu fx renders is left out (D103)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const oversized = try arena.alloc(u8, toolbox.max_lead_bytes + toolbox.max_menu_bytes + 1);
+    @memset(oversized, 'x');
+    const history = [_]types.HistoryTurn{menuTurn(.{ .toolbox_menu = .{ .text = oversized, .entries_hash = 7 } })};
+    var agent: Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.restoreToolboxMenu(alloc, arena, &history, null);
+    try std.testing.expectEqual(@as(?[]const u8, null), agent.toolbox_menu.get());
 }
 
 test "Agent request size limit only lowers, follows the model, and dies with cleared history" {
@@ -304,6 +876,8 @@ test "Agent history restore is transactional" {
         .user = .{ .text = @constCast("new") },
         .assistant = @constCast("response"),
     } }};
+    agent.compaction_requested = true;
+    agent.request_fixed_tokens = 1200;
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(
         error.OutOfMemory,
@@ -311,9 +885,13 @@ test "Agent history restore is transactional" {
     );
     try std.testing.expectEqual(@as(usize, 1), agent.history.items.len);
     try std.testing.expectEqualStrings("old", agent.history.items[0].assistant.user.text);
+    try std.testing.expect(agent.compaction_requested);
+    try std.testing.expectEqual(@as(?usize, 1200), agent.request_fixed_tokens);
 
     try agent.restoreHistory(alloc, &replacement);
     try std.testing.expectEqualStrings("new", agent.history.items[0].assistant.user.text);
+    try std.testing.expect(!agent.compaction_requested);
+    try std.testing.expectEqual(@as(?usize, null), agent.request_fixed_tokens);
 }
 
 test "Agent checkpoint restores only into a fresh owner" {

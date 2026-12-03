@@ -1,4 +1,3 @@
-"""Distributed PGSO qualification primitives."""
 
 from __future__ import annotations
 
@@ -31,6 +30,7 @@ from scripts.pgso.pipeline import (
     GENERATION_FLAGS,
     PipelinePaths,
     apply_profile,
+    exempt_cold_startup_functions,
     link_candidate,
     merge_profile_batch,
     verify_candidate,
@@ -38,9 +38,10 @@ from scripts.pgso.pipeline import (
 from scripts.pgso.qualify import (
     BENCHMARK_PLANS,
     STARTUP_COMMANDS,
-    STARTUP_MINIMUM_SAMPLES,
+    TAIL_SAMPLES,
     BenchmarkPair,
     build_profile_linked_benchmarks,
+    heavy_workload_samples,
     measure_heavy_workloads,
     measure_startup,
     measurement_payload,
@@ -49,7 +50,8 @@ from scripts.pgso.qualify import (
     require_measurements_passed,
 )
 from scripts.pgso.runner import cancellation_guard, run_checked
-from scripts.pgso.toolchain import SUPPORTED_TARGET, Toolchain
+from scripts.pgso import platforms
+from scripts.pgso.toolchain import Toolchain
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -191,8 +193,12 @@ def identity_from_mapping(value: object) -> BuildIdentity:
 
 
 def validate_seed_identity(identity: BuildIdentity) -> None:
-    if identity.target != SUPPORTED_TARGET or identity.host_arch != "arm64":
-        raise PgsoError("seed identity is not native macOS arm64")
+    try:
+        host = platforms.for_target(identity.target)
+    except PgsoError:
+        raise PgsoError(f"seed identity has an unsupported target: {identity.target}") from None
+    if identity.host_arch != host.HOST_ARCH:
+        raise PgsoError(f"seed identity is not native {host.DISPLAY_NAME}")
     if identity.update_channel != "stable":
         raise PgsoError("seed identity must use the stable update channel")
     if identity.generation_flags != GENERATION_FLAGS:
@@ -340,7 +346,9 @@ def aggregate_measurement_shards(
             raise PgsoError(f"duplicate {phase} measurement: {name}")
         if measurement.get("passed") is not True:
             raise PgsoError(f"{phase} measurement failed: {name}")
-        required_samples = STARTUP_MINIMUM_SAMPLES if phase == "startup" else 50
+        required_samples = (
+            TAIL_SAMPLES if phase == "startup" else heavy_workload_samples(name)
+        )
         if measurement.get("requested_samples") != required_samples:
             raise PgsoError(
                 f"{phase} measurement requires exactly {required_samples} samples: {name}"
@@ -487,6 +495,41 @@ def _validate_toolchain(identity: BuildIdentity, toolchain: Toolchain) -> None:
         llvm_version=toolchain.llvm_version,
     )
     verify_identity(identity, actual)
+
+
+def shard_startup_scenarios(
+    platform_scenarios: Sequence[str],
+    assigned: Sequence[str],
+) -> tuple[str, ...]:
+    return tuple(name for name in platform_scenarios if name in assigned)
+
+
+def collect_startup_profiles(
+    manifest_paths: Sequence[pathlib.Path],
+    documents: Sequence[Mapping[str, object]],
+    expected_names: Sequence[str],
+    destination: pathlib.Path,
+) -> dict[str, str]:
+    found: dict[str, tuple[pathlib.Path, str]] = {}
+    for manifest_path, document in zip(manifest_paths, documents, strict=True):
+        recorded = _mapping(
+            document.get("startup_profiles", {}),
+            "training shard startup profiles",
+        )
+        for name, digest in recorded.items():
+            if name not in expected_names:
+                raise PgsoError(f"unexpected startup profile: {name}")
+            if name in found:
+                raise PgsoError(f"duplicate startup profile: {name}")
+            profile = manifest_path.parent / "profiles" / "startup" / f"{name}.profdata"
+            found[name] = profile, _require_hash(profile, digest, f"{name} startup profile")
+    missing = sorted(set(expected_names) - set(found))
+    if missing:
+        raise PgsoError("missing startup profile: " + ", ".join(missing))
+    destination.mkdir(parents=True, exist_ok=True)
+    for name, (profile, _digest) in found.items():
+        shutil.copy2(profile, destination / f"{name}.profdata")
+    return {name: found[name][1] for name in expected_names}
 
 
 def _require_version(
@@ -788,6 +831,11 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
     _require_version("tmux", "", "tmux", log_dir / "tmux-version.json")
     names = _parse_names(arguments.scenarios)
     selected = select_corpus(corpus, "training", names)
+    startup_scenarios = shard_startup_scenarios(
+        toolchain.platform.STARTUP_SCENARIOS,
+        names,
+    )
+    startup_profile_dir = output / "profiles" / "startup"
     instrumented = _mapping(
         seed_evidence.get("instrumented"),
         "seed instrumented evidence",
@@ -802,6 +850,8 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
             output / "profile.profdata",
             toolchain=toolchain,
             bun=bun,
+            startup_scenarios=startup_scenarios,
+            startup_profile_dir=startup_profile_dir,
         )
         payload: dict[str, object] = {
             "schema_version": 1,
@@ -813,6 +863,10 @@ def run_training_shard(arguments: argparse.Namespace) -> pathlib.Path:
             "assigned_scenarios": list(names),
             "result": dataclasses.asdict(result),
             "profile_sha256": sha256_file(output / "profile.profdata"),
+            "startup_profiles": {
+                name: sha256_file(startup_profile_dir / f"{name}.profdata")
+                for name in startup_scenarios
+            },
         }
     except CorpusRunError as error:
         payload = {
@@ -874,6 +928,17 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
     )
     if merged_count != len(documents):
         raise PgsoError("distributed profile merge count mismatch")
+    startup_scenarios = toolchain.platform.STARTUP_SCENARIOS
+    startup_profiles = collect_startup_profiles(
+        manifest_paths,
+        documents,
+        startup_scenarios,
+        paths.startup_profiles,
+    )
+
+    control_link = seed_paths.logs / "control-link.json"
+    if control_link.is_file():
+        shutil.copy2(control_link, paths.logs / control_link.name)
 
     linked_benchmarks = build_profile_linked_benchmarks(
         toolchain,
@@ -881,12 +946,26 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         paths,
     )
 
-    # Zig 0.17 can number anonymous symbols differently on another runner, so
-    # rebuilding the same commit is not byte-identical. Profile the seed's
-    # verified bitcode, which the training profiles were collected from.
     shutil.copy2(seed_paths.bitcode, paths.bitcode)
     _require_hash(paths.bitcode, identity.bitcode_sha256, "candidate bitcode")
-    apply_profile(toolchain, paths, identity.bitcode_sha256)
+    startup_exemption = None
+    if startup_scenarios:
+        benchmark_profiles = [linked.pair.merged_profile for linked in linked_benchmarks.values()]
+        if any(profile is None for profile in benchmark_profiles):
+            raise PgsoError("benchmark training profile is incomplete")
+        startup_exemption = exempt_cold_startup_functions(
+            toolchain,
+            paths,
+            identity.bitcode_sha256,
+            startup_scenarios,
+            benchmark_profiles=benchmark_profiles,
+        )
+    apply_profile(
+        toolchain,
+        paths,
+        identity.bitcode_sha256,
+        no_outline_functions=paths.startup_order if startup_scenarios else None,
+    )
     link_candidate(toolchain, paths)
     linked_benchmarks = relink_profile_linked_benchmarks(
         toolchain,
@@ -894,10 +973,8 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         linked_benchmarks,
     )
     control = _mapping(seed_evidence.get("control"), "seed control evidence")
-    minimum_macos = control.get("minimum_macos")
-    if not isinstance(minimum_macos, str):
-        raise PgsoError("seed control minimum macOS is invalid")
-    candidate = verify_candidate(toolchain, paths, expected_minos=minimum_macos)
+    control_identity = toolchain.platform.control_identity_from_evidence(control)
+    candidate = verify_candidate(toolchain, paths, control_identity)
     if not candidate.artifact.preferred_headroom_met:
         raise PgsoError(
             "candidate meets the hard size ceiling but lacks 0.250 MiB preferred adoption headroom"
@@ -906,14 +983,12 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         "control": {
             "sha256": sha256_file(paths.control_binary),
             "size_bytes": paths.control_binary.stat().st_size,
-            "minimum_macos": minimum_macos,
+            **control_identity,
         },
         "candidate": {
             "sha256": candidate.sha256,
             "size": dataclasses.asdict(candidate.artifact),
-            "architecture": candidate.metadata.architecture,
-            "minimum_macos": candidate.metadata.min_macos,
-            "signature_valid": candidate.metadata.signature_valid,
+            **toolchain.platform.candidate_evidence(candidate.metadata),
             "version": candidate.version_output,
         },
         "warnings": 0,
@@ -938,6 +1013,9 @@ def run_candidate(arguments: argparse.Namespace) -> pathlib.Path:
         + int(smoke_profile.get("merged_raw_profiles", 0)),
         "supplements": supplement_evidence,
     }
+    if startup_exemption is not None:
+        profile["startup_profiles"] = startup_profiles
+        profile["startup_exemption"] = startup_exemption
     payload = {
         "schema_version": 1,
         "status": "passed",
@@ -1214,7 +1292,7 @@ def _add_common(parser: argparse.ArgumentParser) -> None:
 
 
 def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run distributed macOS arm64 PGSO qualification")
+    parser = argparse.ArgumentParser(description="Run distributed PGSO qualification")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     plan = subparsers.add_parser("plan")

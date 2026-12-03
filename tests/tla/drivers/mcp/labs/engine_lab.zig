@@ -1,43 +1,8 @@
-//! Written for the next MCP-v2 version: it does not build against this
-//! checkout's src/mcp/ until that version lands, so the driver runs its
-//! scenarios only with --next.
-//!
-//! U12 lab: runs a script of host actions against `mcp.engine`, playing the
-//! host: its permission answers, its stderr sink, and what it does with each
-//! event. One run traces every server's machines into one file, the engine
-//! gate's under the server's name and each server's under "<name>.". Dev
-//! only; never moves into fx.
-//!
-//! Usage: engine_lab <trace-path> <script> [--deny TOOL]... [--capabilities JSON]
-//!          [--max-attempts N] [--no-listen] [--preferred V1,V2] [--probe-ms N]
-//!          [--define NAME=VALUE]... (each {NAME} in the script becomes VALUE)
-//!
-//! Script, one action per line (blank lines and lines starting with # are skipped):
-//!   server <name> stdio <argv-json>        declare a server; before the first action
-//!   server <name> http <url>               they are the engine's, after it `reload` uses them
-//!   tools <name> | disconnect <name> | reconnect <name>
-//!   call <name> <tool> [arguments-json]    calls are numbered from 1 in this order
-//!   cancel <k> | respond <k> <values-json-array>
-//!   elicit <name> <slot> accept|decline|cancel [content-json]
-//!   reload <name>...                       the declared servers to keep or add, in order
-//!   status
-//!   expect <tag-prefix> [timeout_ms]       an event whose tag starts so, seen and not yet
-//!                                          expected, or the next one (default 10000)
-//!   drain <ms>                             handle whatever arrives for that long; what was
-//!                                          seen is no longer expected
-//!
-//! Event tags: <server>.phase.<phase>, <server>.called.<k>.<outcome>,
-//! <server>.input.<k>, <server>.<server event>[.ok|.fail], for example
-//! "a.tools.ok" or "b.elicit". Output lines: {"did":...}, {"allow":...},
-//! {"event":...}, {"status":[...]}, and one {"final":...} with the stderr
-//! lines each server's sink took. Exit: 0 the script ran, 1 an expectation
-//! wasn't met, 2 usage.
 
 const std = @import("std");
 const mcp = @import("mcp");
 const engine = mcp.engine;
 
-/// Trace code is compiled in.
 pub const mcpv2_trace = true;
 
 const max_servers = 8;
@@ -45,7 +10,6 @@ const max_servers = 8;
 const Declared = struct {
     name: []const u8,
     transport: engine.Transport,
-    /// Lines the stderr sink took, from reader tasks.
     logged: std.atomic.Value(u32) = .init(0),
 };
 
@@ -57,12 +21,8 @@ const Lab = struct {
     declared: [max_servers]Declared = undefined,
     count: usize = 0,
     e: ?*engine.Engine = null,
-    /// Engine handles by call number.
     calls: std.ArrayList(engine.Handle) = .empty,
-    /// The 2025 elicitations shown, in order; scripts name them from 1.
     elicits: std.ArrayList(mcp.core.elicitation.Id) = .empty,
-    /// Tags of events no `expect` has claimed yet, so a script needn't
-    /// know in which order two servers answer.
     unclaimed: std.ArrayList([]const u8) = .empty,
 
     fn print(lab: *Lab, comptime kind: []const u8, value: anytype) !void {
@@ -121,6 +81,8 @@ const Lab = struct {
             .phase => |p| lab.arena.print("{s}.phase.{s}", .{ s, @tagName(p) }),
             .called => |c| lab.arena.print("{s}.called.{d}.{s}", .{ s, lab.number(c.call), @tagName(c.outcome) }),
             .input => |q| lab.arena.print("{s}.input.{d}", .{ s, lab.number(q.call) }),
+            .progress => |p| lab.arena.print("{s}.progress.{d}", .{ s, lab.number(p.call) }),
+            .stopped_idle => lab.arena.print("{s}.stopped_idle", .{s}),
             .server => |v| switch (v) {
                 .tools => |t| lab.arena.print("{s}.tools.{s}", .{ s, if (t.ok) "ok" else "fail" }),
                 else => lab.arena.print("{s}.{s}", .{ s, @tagName(v) }),
@@ -128,7 +90,6 @@ const Lab = struct {
         };
     }
 
-    /// Prints one event, keeps its tag, and returns it.
     fn show(lab: *Lab, event: engine.Event) ![]const u8 {
         const t = try lab.tag(event);
         try lab.unclaimed.append(lab.arena, t);
@@ -137,12 +98,17 @@ const Lab = struct {
             .called => |c| {
                 const answer: ?[]const u8 = if (c.answer) |a| switch (a) {
                     .result => |r| r.content,
-                    .failure => |f| try lab.arena.print("error {d}", .{f.code}),
+                    .failure => |f| try lab.arena.print("error {d} {s}", .{ f.code, f.message }),
                     else => @tagName(a),
                 } else null;
-                try lab.print("event", .{ .tag = t, .maybe_ran = c.maybe_ran, .timed_out = c.timed_out, .answer = answer });
+                const is_error: ?bool = if (c.answer) |a| switch (a) {
+                    .result => |r| r.is_error,
+                    else => null,
+                } else null;
+                try lab.print("event", .{ .tag = t, .maybe_ran = c.maybe_ran, .timed_out = c.timed_out, .answer = answer, .is_error = is_error });
             },
             .input => |q| try lab.print("event", .{ .tag = t, .requests = q.requests.len }),
+            .progress => |p| try lab.print("event", .{ .tag = t, .progress = p.progress, .total = p.total, .message = p.message }),
             .server => |v| switch (v) {
                 .tools => {
                     const list = try e.toolList(event.server);
@@ -161,6 +127,7 @@ const Lab = struct {
                 else => try lab.print("event", .{ .tag = t }),
             },
             .phase => try lab.print("event", .{ .tag = t }),
+            .stopped_idle => try lab.print("event", .{ .tag = t }),
         }
         return t;
     }
@@ -178,6 +145,12 @@ const Lab = struct {
         const list = try lab.arena.alloc(engine.Status, e.len());
         for (list, 0..) |*s, i| s.* = e.status(i);
         try lab.print("status", list);
+        const tails = try lab.arena.alloc(?[]const u8, e.len());
+        for (tails, 0..) |*t, i| {
+            const buf = try lab.arena.create([mcp.stdio.tail_max]u8);
+            t.* = if (e.stderrTail(i, buf)) |tail| try lab.arena.dupe(u8, tail) else null;
+        }
+        try lab.print("stderr_tails", tails);
     }
 
     fn run(lab: *Lab, line: []const u8) !bool {
@@ -310,6 +283,8 @@ pub fn main(init: std.process.Init) !void {
             options.gate.max_attempts = try std.fmt.parseInt(u8, value, 10);
         } else if (std.mem.eql(u8, flag, "--stable-ms")) {
             options.gate.stable_ms = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, flag, "--idle-ms")) {
+            options.gate.idle_ms = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, flag, "--define")) {
             const eq = std.mem.findScalar(u8, value, '=') orelse {
                 std.debug.print("engine_lab: --define needs NAME=VALUE\n", .{});
@@ -320,6 +295,12 @@ pub fn main(init: std.process.Init) !void {
             options.era.probe_timeout_ms = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, flag, "--timeout-ms")) {
             options.timeouts.idle_ms = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, flag, "--hard-ms")) {
+            options.timeouts.hard_ms = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, flag, "--refused-ms")) {
+            options.timeouts.refused_ms = try std.fmt.parseInt(u32, value, 10);
+        } else if (std.mem.eql(u8, flag, "--start-ms")) {
+            options.timeouts.start_ms = try std.fmt.parseInt(u32, value, 10);
         } else if (std.mem.eql(u8, flag, "--preferred")) {
             var list: std.ArrayList([]const u8) = .empty;
             var it = std.mem.splitScalar(u8, value, ',');

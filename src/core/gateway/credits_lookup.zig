@@ -1,0 +1,358 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
+const secret = @import("../auth/secret.zig");
+const credentials = @import("../auth/credentials.zig");
+const auth_runtime = @import("../auth/auth_runtime.zig");
+const oauth_transport = @import("../auth/oauth_transport.zig");
+const gateway_provider = @import("gateway_provider.zig");
+const output_contracts = @import("../output/output_contracts.zig");
+
+pub const Start = enum { started, busy };
+
+const renewal_failed_message = "Could not renew the sign-in to check credits. Try again.";
+const renewal_sign_in_message = "Your sign-in has expired. Run /login, then check credits again.";
+
+pub const Renewal = struct {
+    transport: oauth_transport.Provider,
+    source: credentials.Source,
+    account_id: ?[]const u8,
+};
+
+pub const Result = struct {
+    snapshot: output_contracts.CreditsSnapshot,
+    renewed: ?credentials.Credential = null,
+    epoch: u32 = 0,
+
+    pub fn deinit(self: *Result) void {
+        self.snapshot.deinit(std.heap.c_allocator);
+        if (self.renewed) |*credential| credential.deinit(std.heap.c_allocator);
+        self.* = undefined;
+    }
+};
+
+pub const Lookup = struct {
+    task: ?*Task = null,
+    epoch: u32 = 0,
+
+    pub fn start(
+        self: *Lookup,
+        provider: gateway_provider.CreditsProvider,
+        input: gateway_provider.CreditsLookupInput,
+        renewal: ?Renewal,
+        epoch: u32,
+    ) !Start {
+        if (self.task != null) return .busy;
+        self.task = try Task.start(provider, input, renewal);
+        self.epoch = epoch;
+        return .started;
+    }
+
+    pub fn take(self: *Lookup) ?Result {
+        const task = self.task orelse return null;
+        if (!task.done.isSet()) return null;
+        self.task = null;
+        var result = task.finish();
+        result.epoch = self.epoch;
+        return result;
+    }
+
+    pub fn wakeCount(self: *const Lookup) u32 {
+        const task = self.task orelse return 0;
+        return task.wake_count.load(.acquire);
+    }
+
+    pub fn awaitFinish(self: *Lookup, seen: u32, wait_ms: i64) std.Io.Cancelable!void {
+        const task = self.task orelse return;
+        _ = task.sleepers.fetchAdd(1, .monotonic);
+        defer _ = task.sleepers.fetchSub(1, .monotonic);
+        try io_mod.getIo().futexWaitTimeout(u32, &task.wake_count.raw, seen, .{ .duration = .{
+            .raw = .fromMilliseconds(wait_ms),
+            .clock = .awake,
+        } });
+    }
+
+    pub fn wake(self: *Lookup) void {
+        const task = self.task orelse return;
+        task.wakeWaiters();
+    }
+
+    pub fn leaveForExit(self: *Lookup) void {
+        const task = self.task orelse return;
+        if (task.done.isSet()) return self.deinit();
+        self.task = null;
+        task.cancel.store(true, .seq_cst);
+        debug_trace.logf("credits", "lookup left running reason=process_exit", .{});
+    }
+
+    pub fn deinit(self: *Lookup) void {
+        const task = self.task orelse return;
+        self.task = null;
+        if (!task.done.isSet()) {
+            debug_trace.logf("credits", "lookup dropped reason=shutdown", .{});
+        }
+        task.cancel.store(true, .seq_cst);
+        var result = task.finish();
+        result.deinit();
+    }
+};
+
+const Task = struct {
+    provider: gateway_provider.CreditsProvider,
+    credential: ?[]u8,
+    credential_source: ?credentials.Source,
+    tenant: ?[]u8,
+    renewal: ?Renewal,
+    renewal_account_id: ?[]u8,
+    cancel: std.atomic.Value(bool) = .init(false),
+    done: std.Io.Event = .unset,
+    wake_count: std.atomic.Value(u32) = .init(0),
+    sleepers: std.atomic.Value(u32) = .init(0),
+    result: Result = .{ .snapshot = .{} },
+    future: std.Io.Future(void) = undefined,
+
+    fn start(
+        provider: gateway_provider.CreditsProvider,
+        input: gateway_provider.CreditsLookupInput,
+        renewal: ?Renewal,
+    ) !*Task {
+        const alloc = std.heap.c_allocator;
+        const task = try alloc.create(Task);
+        errdefer alloc.destroy(task);
+        const credential = if (input.credential) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (credential) |value| secret.zeroAndFree(alloc, value);
+        const tenant = if (input.tenant) |value| try alloc.dupe(u8, value) else null;
+        errdefer if (tenant) |value| alloc.free(value);
+        const account_id = if (renewal) |value| if (value.account_id) |id| try alloc.dupe(u8, id) else null else null;
+        errdefer if (account_id) |id| alloc.free(id);
+        task.* = .{
+            .provider = provider,
+            .credential = credential,
+            .credential_source = input.credential_source,
+            .tenant = tenant,
+            .renewal = renewal,
+            .renewal_account_id = account_id,
+        };
+        task.future = try io_mod.getIo().concurrent(run, .{task});
+        return task;
+    }
+
+    fn run(self: *Task) void {
+        const alloc = std.heap.c_allocator;
+        var credential: ?[]const u8 = self.credential;
+        var tenant: ?[]const u8 = self.tenant;
+        if (self.renewal) |renewal| {
+            var transport: oauth_transport.Cancellable = .{ .inner = renewal.transport, .cancel_flag = &self.cancel };
+            const renewed = auth_runtime.refreshCredentialForAccount(
+                transport.provider(),
+                alloc,
+                renewal.source,
+                .if_needed,
+                self.renewal_account_id,
+                null,
+            ) catch |err| {
+                if (err == error.Cancelled) {
+                    self.finished();
+                    return;
+                }
+                debug_trace.logf("credits", "lookup could not renew source={t} err={s}", .{ renewal.source, @errorName(err) });
+                const message = if (auth_runtime.classifyCredentialFailure(renewal.source, err).requiresSignIn())
+                    renewal_sign_in_message
+                else
+                    renewal_failed_message;
+                self.result.snapshot = .{ .err_message = alloc.dupe(u8, message) catch null };
+                self.finished();
+                return;
+            };
+            if (renewed) |value| {
+                self.result.renewed = value;
+                credential = value.token;
+                tenant = value.gatewayTeam();
+            }
+        }
+        self.result.snapshot = self.provider.fetch(alloc, .{
+            .credential = credential,
+            .credential_source = self.credential_source,
+            .tenant = tenant,
+            .cancel_flag = &self.cancel,
+        });
+        self.finished();
+    }
+
+    fn finished(self: *Task) void {
+        self.done.set(io_mod.getIo());
+        debug_trace.logf("credits", "lookup finished", .{});
+        self.wakeWaiters();
+    }
+
+    fn wakeWaiters(self: *Task) void {
+        _ = self.wake_count.fetchAdd(1, .release);
+        io_mod.getIo().futexWake(u32, &self.wake_count.raw, std.math.maxInt(u32));
+    }
+
+    fn finish(self: *Task) Result {
+        self.future.await(io_mod.getIo());
+        const result = self.result;
+        const alloc = std.heap.c_allocator;
+        if (self.credential) |value| secret.zeroAndFree(alloc, value);
+        if (self.tenant) |value| alloc.free(value);
+        if (self.renewal_account_id) |id| alloc.free(id);
+        alloc.destroy(self);
+        return result;
+    }
+};
+
+const HeldCredits = @import("credits_lookup_testing.zig").HeldCredits;
+
+fn takeWhenDone(lookup: *Lookup) Result {
+    while (true) {
+        if (lookup.take()) |result| return result;
+        std.Thread.yield() catch {};
+    }
+}
+
+test "credits lookup hands over its finished snapshot once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var fake: HeldCredits = .{};
+    var lookup: Lookup = .{};
+    defer lookup.deinit();
+
+    var credential = "credential".*;
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{
+        .credential = &credential,
+        .tenant = "tenant",
+    }, null, 0));
+    @memset(&credential, 'x');
+    try std.testing.expect(lookup.take() == null);
+
+    fake.release();
+    var result = takeWhenDone(&lookup);
+    defer result.deinit();
+    try std.testing.expectEqualStrings("42", result.snapshot.balance.?);
+    try std.testing.expect(result.renewed == null);
+    try std.testing.expect(fake.saw_input.load(.seq_cst));
+    try std.testing.expect(lookup.take() == null);
+}
+
+test "credits lookup reports busy while one runs" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var fake: HeldCredits = .{};
+    var lookup: Lookup = .{};
+    defer lookup.deinit();
+
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    try std.testing.expectEqual(Start.busy, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+
+    fake.release();
+    var result = takeWhenDone(&lookup);
+    result.deinit();
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.seq_cst));
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+}
+
+test "credits lookup wakes a waiter when it finishes, and a wait with none running returns at once" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const wait_ms: i64 = 5_000;
+    var fake: HeldCredits = .{};
+    var lookup: Lookup = .{};
+    defer lookup.deinit();
+
+    var started_ms = io_mod.awakeMilliTimestamp();
+    try lookup.awaitFinish(lookup.wakeCount(), wait_ms);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started_ms < @divTrunc(wait_ms, 2));
+
+    _ = try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0);
+    const seen = lookup.wakeCount();
+    const releaser = try std.Thread.spawn(.{}, HeldCredits.releaseOnceWaiting, .{ &fake, &lookup.task.?.sleepers, 2 * wait_ms });
+    started_ms = io_mod.awakeMilliTimestamp();
+    try lookup.awaitFinish(seen, wait_ms);
+    const waited_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    releaser.join();
+
+    var result = lookup.take() orelse return error.TestExpectedFinished;
+    result.deinit();
+    try std.testing.expect(waited_ms < @divTrunc(wait_ms, 2));
+}
+
+test "credits lookup at exit is cancelled and left running instead of waited for" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var fake: HeldCredits = .{ .ignores_cancel = true };
+    var lookup: Lookup = .{};
+
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    while (fake.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    const task = lookup.task.?;
+    lookup.leaveForExit();
+    try std.testing.expect(lookup.task == null);
+    try std.testing.expect(task.cancel.load(.seq_cst));
+    try std.testing.expect(!task.done.isSet());
+
+    fake.release();
+    var result = task.finish();
+    result.deinit();
+}
+
+test "credits lookup shutdown cancels a stalled fetch and waits for it" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    var fake: HeldCredits = .{};
+    var lookup: Lookup = .{};
+
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, null, 0));
+    while (fake.calls.load(.seq_cst) == 0) std.Thread.yield() catch {};
+    lookup.deinit();
+
+    try std.testing.expect(lookup.task == null);
+    try std.testing.expect(!fake.released.load(.seq_cst));
+}
+
+const CancelledRenewal = struct {
+    fn execute(_: ?*anyopaque, _: std.mem.Allocator, _: oauth_transport.Request) !oauth_transport.Response {
+        return error.Cancelled;
+    }
+
+    const provider: oauth_transport.Provider = .{ .context = null, .execute_fn = execute };
+};
+
+fn traceText(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
+    const zio = io_mod.getIo();
+    var file = std.Io.Dir.openFileAbsolute(zio, path, .{}) catch |err| switch (err) {
+        error.FileNotFound => return alloc.dupe(u8, ""),
+        else => return err,
+    };
+    defer file.close(zio);
+    return io_mod.readFileToEnd(alloc, &file, 8192);
+}
+
+test "credits lookup ends a cancelled sign-in renewal as a cancel, with no failure message or trace" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const stored_login_testing = @import("../auth/stored_login_testing.zig");
+    const alloc = std.testing.allocator;
+    var home: stored_login_testing.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("expired-access", "team_fixture", 1);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ home.home, "trace.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTest(alloc, trace_path);
+
+    var fake: HeldCredits = .{};
+    var lookup: Lookup = .{};
+    defer lookup.deinit();
+    try std.testing.expectEqual(Start.started, try lookup.start(fake.provider(), .{ .credential = null, .tenant = null }, .{
+        .transport = CancelledRenewal.provider,
+        .source = .fx_login,
+        .account_id = null,
+    }, 0));
+    var result = takeWhenDone(&lookup);
+    defer result.deinit();
+    try std.testing.expect(result.snapshot.err_message == null);
+    try std.testing.expect(result.renewed == null);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.seq_cst));
+
+    const trace = try traceText(alloc, trace_path);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "lookup could not renew") == null);
+}

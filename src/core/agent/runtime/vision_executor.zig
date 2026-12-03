@@ -9,6 +9,7 @@ const types = @import("../../shared/types.zig");
 const image_provider = @import("image_provider.zig");
 const tool_contracts = @import("tool_contracts.zig");
 const vision_contracts = @import("vision_contracts.zig");
+const testing_allocator = @import("../../shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -37,6 +38,7 @@ pub const Config = struct {
     cancel_flag: ?*std.atomic.Value(bool),
     trace_ctx: debug_trace.TraceContext,
     output_limit: context_limits.Resolved,
+    model: []const u8 = image_provider.default_model,
 };
 
 pub fn execute(
@@ -241,16 +243,12 @@ pub fn executeRequest(
     };
 }
 
-/// Outcome of one provider round trip for a single batch. Only `.parsed` owns memory.
 const BatchAttempt = union(enum) {
     parsed: vision_contracts.VisionResult,
     invalid_response,
     unavailable,
     output_limit_exceeded: vision_contracts.OutputLimit,
 
-    /// Only a structurally invalid successful response earns the single retry. An outage
-    /// and an over-limit response are terminal provider verdicts, and a parsed result is
-    /// already final even when its records report per-image failures.
     fn retryable(self: BatchAttempt) bool {
         return switch (self) {
             .invalid_response => true,
@@ -259,8 +257,6 @@ const BatchAttempt = union(enum) {
     }
 };
 
-/// Sends one batch of already-verified snapshots and classifies the response. Reuses the
-/// caller's verified bytes, so a retry never reopens a source path or re-authorizes.
 fn runBatchAttempt(
     alloc: Allocator,
     user_prompt: []const u8,
@@ -296,6 +292,7 @@ fn runBatchAttempt(
             .credential_source = config.credential_source,
             .gateway_team = config.gateway_team,
             .session_id = config.session_id,
+            .model = config.model,
             .retry_count = config.retry_count,
             .cancel_flag = cancel_flag,
             .trace_ctx = config.trace_ctx,
@@ -400,16 +397,27 @@ fn buildUserPrompt(
     focus: []const u8,
     image_ids: []const usize,
     images: []const types.ImageAttachment,
-) ![]u8 {
+) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("Focus:\n");
-    try out.writer.writeAll(focus);
-    try out.writer.writeAll("\n\nRequested images:\n");
-    for (image_ids, images) |image_id, image| {
-        try out.writer.print("- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
-    }
+    writeUserPrompt(&out.writer, focus, image_ids, images) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
+}
+
+fn writeUserPrompt(
+    writer: *std.Io.Writer,
+    focus: []const u8,
+    image_ids: []const usize,
+    images: []const types.ImageAttachment,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("Focus:\n");
+    try writer.writeAll(focus);
+    try writer.writeAll("\n\nRequested images:\n");
+    for (image_ids, images) |image_id, image| {
+        try writer.print("- image_id={d} media_type={s}\n", .{ image_id, image.media_type });
+    }
 }
 
 fn providerRecordsAuthorizedForBatch(
@@ -597,4 +605,23 @@ test "Vision total failures have status detail while mixed success remains succe
     };
     try std.testing.expect(hasSuccess(&mixed_success_records));
     try std.testing.expect(totalFailureStatusDetail(&mixed_success_records) == null);
+}
+
+test "FXC-2296: buildUserPrompt allocation sweep returns OutOfMemory and never WriteFailed" {
+    const Sweep = struct {
+        fn run(alloc: Allocator) !void {
+            const ids = [_]usize{ 1, 2 };
+            const imgs = [_]types.ImageAttachment{
+                .{ .path = @constCast("a.png"), .media_type = @constCast("image/png") },
+                .{ .path = @constCast("b.jpg"), .media_type = @constCast("image/jpeg") },
+            };
+            const prompt = buildUserPrompt(alloc, "inspect layout", &ids, &imgs) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(prompt);
+            try std.testing.expect(std.mem.find(u8, prompt, "image_id=2 media_type=image/jpeg") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
 }

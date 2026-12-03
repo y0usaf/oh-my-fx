@@ -14,6 +14,7 @@ pub fn writeHeading(
     out: *std.ArrayList(u8),
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
+    mode: inline_render.Mode,
 ) !void {
     switch (level) {
         1 => {
@@ -40,6 +41,7 @@ pub fn writeHeading(
         level == 1 or level == 3 or level == 5,
         footnotes,
         link_id,
+        mode,
     );
     switch (level) {
         1 => {
@@ -64,14 +66,13 @@ pub fn writeBlockquoteLine(
     out: *std.ArrayList(u8),
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
+    mode: inline_render.Mode,
 ) !void {
     try out.appendNTimes(alloc, ' ', blockquote.indent);
     for (0..blockquote.depth) |_| try ansi.writeDim(alloc, out, ansi.vertical_rule_prefix);
-    try writeQuotedBlockContent(alloc, content, line_has_lf, out, footnotes, link_id);
+    try writeQuotedBlockContent(alloc, content, line_has_lf, out, footnotes, link_id, mode);
 }
 
-/// Renders headings and list items inside a blockquote with their usual
-/// styling; everything else is inline prose.
 fn writeQuotedBlockContent(
     alloc: Allocator,
     content: []const u8,
@@ -79,49 +80,62 @@ fn writeQuotedBlockContent(
     out: *std.ArrayList(u8),
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
+    mode: inline_render.Mode,
 ) !void {
     if (bp.parseHeader(tu.withoutTerminalHardBreakMarker(content, line_has_lf))) |header| {
-        try writeHeading(alloc, header.level, header.content, out, footnotes, link_id);
+        try writeHeading(alloc, header.level, header.content, out, footnotes, link_id, mode);
         return;
     }
-    if (try writeListLine(alloc, content, line_has_lf, out, footnotes, link_id)) return;
-    try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(content, line_has_lf), out, false, footnotes, link_id);
+    if (try writeListLine(alloc, content, line_has_lf, .as_written, out, footnotes, link_id, mode)) return;
+    try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(content, line_has_lf), out, false, footnotes, link_id, mode);
 }
 
-/// Renders an unordered, ordered, or task list line without a trailing
-/// newline. Returns false when `line` is not a list item.
+pub const OrderedMarkers = enum {
+    as_written,
+    right_aligned,
+};
+
 pub fn writeListLine(
     alloc: Allocator,
     line: []const u8,
     line_has_lf: bool,
+    ordered_markers: OrderedMarkers,
     out: *std.ArrayList(u8),
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
+    mode: inline_render.Mode,
 ) !bool {
     if (bp.parseUnorderedList(line)) |parsed| {
         try out.appendSlice(alloc, parsed.indent);
         if (bp.parseTaskListItem(parsed.content)) |task| {
             try writeTaskListMarker(alloc, out, task);
-            try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(task.content, line_has_lf), out, false, footnotes, link_id);
+            try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(task.content, line_has_lf), out, false, footnotes, link_id, mode);
             return true;
         }
         try ansi.writeDim(alloc, out, ansi.bullet_marker);
-        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(parsed.content, line_has_lf), out, false, footnotes, link_id);
+        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(parsed.content, line_has_lf), out, false, footnotes, link_id, mode);
         return true;
     }
     if (bp.parseOrderedList(line)) |parsed| {
         try out.appendSlice(alloc, parsed.indent);
+        if (ordered_markers == .right_aligned) try out.appendNTimes(alloc, ' ', orderedMarkerPad(parsed.marker));
         try ansi.writeDim(alloc, out, parsed.marker);
         try out.append(alloc, ' ');
         if (bp.parseTaskListItem(parsed.content)) |task| {
             try writeTaskListMarker(alloc, out, task);
-            try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(task.content, line_has_lf), out, false, footnotes, link_id);
+            try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(task.content, line_has_lf), out, false, footnotes, link_id, mode);
             return true;
         }
-        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(parsed.content, line_has_lf), out, false, footnotes, link_id);
+        try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(parsed.content, line_has_lf), out, false, footnotes, link_id, mode);
         return true;
     }
     return false;
+}
+
+const ordered_number_columns = 3;
+
+pub fn orderedMarkerPad(marker: []const u8) usize {
+    return ordered_number_columns -| (marker.len - 1);
 }
 
 pub fn writeDefinitionLine(
@@ -131,9 +145,10 @@ pub fn writeDefinitionLine(
     out: *std.ArrayList(u8),
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
+    mode: inline_render.Mode,
 ) !void {
     try ansi.writeDim(alloc, out, "  ");
-    try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(body, line_has_lf), out, false, footnotes, link_id);
+    try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(body, line_has_lf), out, false, footnotes, link_id, mode);
     try out.append(alloc, '\n');
 }
 
@@ -152,7 +167,6 @@ pub fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.P
     try out.appendSlice(alloc, ansi.dim_close);
 }
 
-// Width excludes ANSI escape bytes so table dividers stay aligned.
 const RenderedCell = struct {
     bytes: std.ArrayList(u8),
     width: usize,
@@ -161,17 +175,23 @@ const RenderedCell = struct {
 const RenderedRow = std.ArrayList(RenderedCell);
 const RenderedTable = std.ArrayList(RenderedRow);
 
+pub const OpenRows = struct {
+    first: ?usize = null,
+    mode: inline_render.Mode = .committed,
+};
+
 pub fn renderTable(
     alloc: Allocator,
     buf: []const u8,
     out: *std.ArrayList(u8),
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
+    open: OpenRows,
 ) !void {
     var table: RenderedTable = .empty;
     defer deinitRenderedTable(alloc, &table);
 
-    try parseAndRenderRows(alloc, buf, &table, footnotes, link_id);
+    try parseAndRenderRows(alloc, buf, &table, footnotes, link_id, open);
 
     const col_count = maxRowLen(table.items);
     if (table.items.len == 0 or col_count == 0) return;
@@ -197,6 +217,7 @@ fn parseAndRenderRows(
     table: *RenderedTable,
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
+    open: OpenRows,
 ) !void {
     var line_idx: usize = 0;
     var start: usize = 0;
@@ -212,10 +233,17 @@ fn parseAndRenderRows(
         defer raw.deinit(alloc);
         try splitCells(buf[start..end], alloc, &raw);
 
-        var row = try renderRowCells(alloc, raw.items, footnotes, link_id);
+        const row_mode = rowMode(open, line_idx);
+        var row = try renderRowCells(alloc, raw.items, footnotes, link_id, row_mode);
         errdefer deinitRenderedRow(alloc, &row);
         try table.append(alloc, row);
     }
+}
+
+fn rowMode(open: OpenRows, line_idx: usize) inline_render.Mode {
+    if (comptime !inline_render.builds_previews) return .committed;
+    const first = open.first orelse return .committed;
+    return if (line_idx >= first) open.mode else .committed;
 }
 
 fn renderRowCells(
@@ -223,6 +251,7 @@ fn renderRowCells(
     raw_cells: []const []const u8,
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
+    mode: inline_render.Mode,
 ) !RenderedRow {
     var row: RenderedRow = .empty;
     errdefer deinitRenderedRow(alloc, &row);
@@ -230,7 +259,7 @@ fn renderRowCells(
     for (raw_cells) |raw_cell| {
         var bytes: std.ArrayList(u8) = .empty;
         errdefer bytes.deinit(alloc);
-        try inline_render.writeInline(alloc, raw_cell, &bytes, false, footnotes, link_id);
+        try inline_render.writeInline(alloc, raw_cell, &bytes, false, footnotes, link_id, mode);
         const width = display_width.visibleWidthIgnoringAnsi(bytes.items);
         try row.append(alloc, .{ .bytes = bytes, .width = width });
     }
@@ -275,7 +304,6 @@ fn maxRowLen(rows: []const RenderedRow) usize {
     return max;
 }
 
-// ANSI escape bytes do not contribute to table column width.
 fn writeTableRow(
     alloc: Allocator,
     cells: []const RenderedCell,
@@ -417,7 +445,7 @@ fn maxTablePayloadRowLen(rows: []const payload.TableRow) usize {
 }
 
 pub fn parseTablePayload(alloc: Allocator, buf: []const u8, link_id: *u32) !payload.TablePayload {
-    return parseTablePayloadWithFootnotes(alloc, buf, null, link_id);
+    return parseTablePayloadWithFootnotes(alloc, buf, null, link_id, .{});
 }
 
 pub fn parseTablePayloadWithFootnotes(
@@ -425,6 +453,7 @@ pub fn parseTablePayloadWithFootnotes(
     buf: []const u8,
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
+    open: OpenRows,
 ) !payload.TablePayload {
     var rows: std.ArrayList(payload.TableRow) = .empty;
     errdefer {
@@ -455,7 +484,7 @@ pub fn parseTablePayloadWithFootnotes(
         for (raw.items) |raw_cell| {
             var rendered: std.ArrayList(u8) = .empty;
             errdefer rendered.deinit(alloc);
-            try inline_render.writeInline(alloc, raw_cell, &rendered, false, footnotes, link_id);
+            try inline_render.writeInline(alloc, raw_cell, &rendered, false, footnotes, link_id, rowMode(open, line_idx));
             rendered_cells.appendAssumeCapacity(try rendered.toOwnedSlice(alloc));
         }
 
@@ -504,6 +533,7 @@ pub fn writeFootnoteBody(
     sink: *const payload.FootnoteSink,
     number: usize,
     link_id: *u32,
+    last_line_mode: inline_render.Mode,
 ) !void {
     var start: usize = 0;
     var is_first = true;
@@ -516,7 +546,8 @@ pub fn writeFootnoteBody(
             @memset(marker[0..marker_bytes.len], ' ');
             try ansi.writeDim(alloc, out, marker[0..marker_bytes.len]);
         }
-        try inline_render.writeInline(alloc, body[start..end], out, false, sink, link_id);
+        const line_mode = if (end == body.len) last_line_mode else .committed;
+        try inline_render.writeInline(alloc, body[start..end], out, false, sink, link_id, line_mode);
         if (end == body.len) break;
         is_first = false;
         start = end + 1;

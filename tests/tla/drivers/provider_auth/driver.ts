@@ -1,9 +1,3 @@
-// Runs a target worktree's real credential edge (the authorizer libfx's
-// transportFetch calls) through scripted scenarios, recording each event in
-// the vocabulary of ProviderAuth's `ev`. Every endpoint is a local fake; the
-// fakes follow the model's rules: the issuer rotates refresh tokens and
-// refuses spent ones, the provider rejects the host's first token when the
-// scenario says so, and userinfo answers with a token's real account.
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Setup } from "./tlc";
@@ -24,13 +18,11 @@ export interface Run {
   setup: Setup;
   events: AuthEvent[];
   outcomes: Record<string, string>;
-  /** Anything the driver saw that the model has no event for. */
   anomalies: string[];
 }
 
 type Provider = Setup["provider"];
 
-/** Which providers the worktree's SDK has, and how to reach its authorizer. */
 export async function loadEdge(worktree: string) {
   const sdk = join(worktree, "sdk");
   if (existsSync(join(sdk, "subscription.js"))) {
@@ -41,7 +33,6 @@ export async function loadEdge(worktree: string) {
     return {
       shape: "subscription" as const,
       providers: ["codex", "grok", ...(custom ? ["custom"] : [])] as Provider[],
-      /** A memory engines can share, when this worktree has one (the follow-up fix). */
       memory: createCredentialMemory as (() => unknown) | undefined,
       create(provider: Provider, options: { credentials: Function; onCredentials: Function; fetch: Function; memory?: unknown; refreshLock?: Function }, sessionId: () => string | undefined) {
         const specs = provider === "custom"
@@ -56,7 +47,6 @@ export async function loadEdge(worktree: string) {
     };
   }
   const { createChatgptAuthorizer, isCodexRequest } = await import(join(sdk, "chatgpt.js"));
-  // Before #1210 the authorizer took the credentials callback as `chatgpt`.
   const legacy = (await Bun.file(join(sdk, "chatgpt.js")).text()).includes("createChatgptAuthorizer({ chatgpt,");
   return {
     shape: legacy ? ("chatgpt-legacy" as const) : ("chatgpt" as const),
@@ -81,7 +71,6 @@ const endpoints: Record<Provider, { provider: string; other: string; token?: str
 const part = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
 const lifetime = (fresh: boolean) => (fresh ? 10 * 24 * 3600 * 1000 : 60 * 1000);
 
-/** Token n as each provider carries it. */
 function accessToken(provider: Provider, n: number, acct: string, fresh: boolean): string {
   if (provider === "codex") {
     const exp = Math.floor((Date.now() + lifetime(fresh)) / 1000);
@@ -111,7 +100,6 @@ function hostCredentials(provider: Provider, n: number, acct: string, fresh: boo
 const bodyText = (init: RequestInit = {}) =>
   init.body === undefined || init.body === null ? "" : typeof init.body === "string" ? init.body : new TextDecoder().decode(init.body as Uint8Array);
 
-/** A gate a scenario opens to let a held response through. */
 function gate() {
   let open!: () => void;
   const opened = new Promise<void>((resolve) => { open = resolve; });
@@ -119,19 +107,12 @@ function gate() {
 }
 
 export interface World {
-  /** Starts request `r` (in `setup.requests`); resolves to its outcome. */
   send(r: string): Promise<string>;
-  /** Holds the provider's answer to `r` until `release(r)`. */
   hold(r: string): void;
   release(r: string): void;
-  /** Resolves once `r`'s request has reached the provider. */
   arrived(r: string): Promise<void>;
 }
 
-/**
- * Runs `script` against fresh fakes and one real authorizer per engine.
- * `accounts` lists the account each successful redemption issues, in order.
- */
 export async function runScenario(
   worktree: string,
   scenario: string,
@@ -154,14 +135,12 @@ export async function runScenario(
   const holds = new Map<string, ReturnType<typeof gate>>();
   const arrivals = new Map<string, ReturnType<typeof gate>>();
   const arrival = (r: string) => { if (!arrivals.has(r)) arrivals.set(r, gate()); return arrivals.get(r)!; };
-  // The redemption a failing refresh task ran, per engine, until its failure is recorded.
   const failing = new Map<string, number>();
   const ep = endpoints[provider];
 
   const authorizers = new Map<string, ReturnType<typeof edge.create>>();
   if (setup.sharedMemory && !edge.memory) throw new Error("this worktree has no shared credential memory");
   const shared = setup.sharedMemory ? edge.memory!() : undefined;
-  // One lock for every engine, as servers sharing a host lock would have.
   let held: Promise<unknown> = Promise.resolve();
   const refreshLock = (_info: unknown, refresh: () => Promise<void>) => {
     const run = held.then(refresh);
@@ -192,7 +171,6 @@ export async function runScenario(
         const at = tokenNumber(provider, new Headers(init.headers).get("authorization"));
         const acct = acctOf.get(at) ?? "none";
         events.push({ k: "verify", e: engine, at, acct });
-        // The task fails if the account changed; otherwise it goes on to save.
         if (acct === "A") failing.delete(engine);
         return Response.json({ sub: `acct-${acct}`, email: "user@example.com" });
       }
@@ -251,7 +229,6 @@ export async function runScenario(
     arrived(r) { return arrival(r).opened; },
   };
   await script(world);
-  // `bypass` is recorded after the call returns; the model records it on entry.
   for (let n = 0; n < events.length; n++) {
     const event = events[n]!;
     if (event.k !== "bypass") continue;
@@ -261,7 +238,6 @@ export async function runScenario(
   return { scenario, setup, events, outcomes, anomalies };
 }
 
-/** The observed run as a TLA+ module, with the model's constants fixed. */
 export function observedModule(run: Run, constants: string): string {
   const val = (v: unknown) => (typeof v === "string" ? `"${v.replace(/[^a-z0-9_-]/gi, "")}"` : typeof v === "boolean" ? (v ? "TRUE" : "FALSE") : String(v));
   const record = (event: AuthEvent) => `[${Object.entries(event).map(([key, value]) => `${key} |-> ${val(value)}`).join(", ")}]`;

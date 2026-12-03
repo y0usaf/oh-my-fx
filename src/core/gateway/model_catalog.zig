@@ -21,6 +21,17 @@ pub const FetchInput = struct {
     endpoint: []const u8,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     view: View = .full,
+    connected: ?*std.atomic.Value(bool) = null,
+    renew_after_rejection: ?RenewAfterRejection = null,
+};
+
+pub const RenewAfterRejection = struct {
+    context: *anyopaque,
+    renew_fn: *const fn (context: *anyopaque, rejected: []const u8) ?[]const u8,
+
+    pub fn renew(self: RenewAfterRejection, rejected: []const u8) ?[]const u8 {
+        return self.renew_fn(self.context, rejected);
+    }
 };
 
 pub const FailureCategory = enum {
@@ -69,6 +80,15 @@ pub const Failure = struct {
     }
 };
 
+pub fn serviceName(provider: model_provider.ProviderId) []const u8 {
+    return if (provider == .gateway) "AI Gateway" else "the model provider";
+}
+
+pub fn clockMs() i64 {
+    const timestamp = std.Io.Clock.boot.now(io_mod.getIo());
+    return @intCast(@divFloor(timestamp.nanoseconds, std.time.ns_per_ms));
+}
+
 pub fn failureForHttpStatus(status: std.http.Status) Failure {
     if (status == .unauthorized or status == .forbidden) {
         return .{ .category = .authentication, .http_status = status };
@@ -82,10 +102,7 @@ pub fn failureForHttpStatus(status: std.http.Status) Failure {
         return .{
             .category = .gateway_unavailable,
             .http_status = status,
-            .retryable = switch (status) {
-                .internal_server_error, .bad_gateway, .service_unavailable, .gateway_timeout => true,
-                else => false,
-            },
+            .retryable = types.isRetryableServerStatus(code),
         };
     }
     return .{ .category = .http_status, .http_status = status };
@@ -137,20 +154,19 @@ pub const FetchFn = *const fn (
 ) Allocator.Error!ProviderResult;
 
 pub const Provider = struct {
-    /// When set, context must outlive every in-flight fetch and capability lookup.
     context: ?*anyopaque = null,
     fetch_fn: FetchFn,
-    /// Reads already-owned metadata without allocation, I/O, or waiting.
     lookup_capabilities_fn: ?*const fn (?*anyopaque, []const u8) model_capabilities.Capabilities = null,
     provider_id: model_provider.ProviderId = .gateway,
     refresh_interval_ms: ?i64 = null,
+    reports_connection: bool = false,
+    shows_display_names: bool = false,
+    fetch_starts_helper: bool = false,
 
-    /// Returns owned catalog entries; the caller frees them with `freeModelCatalog`.
     pub fn fetch(self: Provider, alloc: Allocator, input: FetchInput) Allocator.Error!ProviderResult {
         return self.fetch_fn(self.context, alloc, input);
     }
 
-    /// Null means lookup is unsupported, not that the model is unknown.
     pub fn lookupCapabilities(self: Provider, model: []const u8) ?model_capabilities.Capabilities {
         const lookup = self.lookup_capabilities_fn orelse return null;
         return lookup(self.context, model);
@@ -178,13 +194,12 @@ test "catalog capability lookup distinguishes unsupported and unknown without fe
     try std.testing.expect(provider.lookupCapabilities("known") == null);
     provider.lookup_capabilities_fn = Fixture.lookup;
     try std.testing.expectEqual(@as(?u32, 512), provider.lookupCapabilities("known").?.max_output_tokens);
-    try std.testing.expectEqualDeep(model_capabilities.Capabilities{}, provider.lookupCapabilities("unknown").?);
+    try model_capabilities.expectCapabilitiesEqualForTest(.{}, provider.lookupCapabilities("unknown").?);
     try std.testing.expectEqual(@as(usize, 0), fixture.fetches);
 }
 
 pub const FetchResult = union(enum) {
     loaded: struct {
-        /// Owned catalog entries; the caller frees them with `freeModelCatalog`.
         catalog: std.ArrayList(ModelCatalogEntry),
         provenance: Provenance,
     },
@@ -223,7 +238,20 @@ fn fetchWithPublicFallbackUntraced(
             .catalog = catalog,
             .provenance = .{ .access = .init(attempt.access) },
         } },
-        .failure => |failure| {
+        .failure => |first_failure| {
+            var failure = first_failure;
+            if (renewedAccess(attempt, failure)) |renewed| {
+                attempt.access = renewed;
+                const retried = provider.fetch(alloc, attempt) catch
+                    return failedOutcome(attempt.access, false, .{ .category = .resource_exhausted });
+                switch (retried) {
+                    .catalog => |catalog| return .{ .loaded = .{
+                        .catalog = catalog,
+                        .provenance = .{ .access = .init(attempt.access) },
+                    } },
+                    .failure => |retry_failure| failure = retry_failure,
+                }
+            }
             if (!failure.allowsPublicFallback()) {
                 return failedOutcome(attempt.access, false, failure);
             }
@@ -245,6 +273,15 @@ fn fetchWithPublicFallbackUntraced(
             };
         },
     }
+}
+
+fn renewedAccess(attempt: FetchInput, failure: Failure) ?credentials.CatalogAccess {
+    if (failure.http_status != .unauthorized) return null;
+    const renew = attempt.renew_after_rejection orelse return null;
+    const rejected = attempt.access.authorizationCredential() orelse return null;
+    const token = renew.renew(rejected) orelse return null;
+    if (std.mem.eql(u8, token, rejected)) return null;
+    return attempt.access.withCredential(token);
 }
 
 fn traceCatalogLoad(requested: AccessMetadata, result: *const FetchResult) void {
@@ -313,7 +350,6 @@ fn traceCatalogLoadOutcome(
 
 pub const ModelCatalogEntry = struct {
     id: []u8,
-    /// The catalog's display name, trimmed; null when the catalog has none.
     name: ?[]u8 = null,
     model_type: []u8,
     released: i64 = 0,
@@ -330,6 +366,8 @@ pub const ModelCatalogEntry = struct {
     context_window: u32 = 0,
     max_tokens: u32 = 0,
     web_search_price: ?[]u8 = null,
+    fast_variant_of: ?[]u8 = null,
+    token_pass: bool = false,
 };
 
 pub fn freeModelCatalog(alloc: std.mem.Allocator, entries: *std.ArrayList(ModelCatalogEntry)) void {
@@ -344,9 +382,17 @@ pub fn freeModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry)
     var reasoning_efforts = entry.reasoning_efforts;
     reasoning_efforts.deinit(alloc);
     if (entry.web_search_price) |price| alloc.free(price);
+    if (entry.fast_variant_of) |base| alloc.free(base);
 }
 
-/// Returns owned model id strings in catalog order; caller frees with `collections.freeStringList`.
+pub fn cloneModelCatalog(alloc: std.mem.Allocator, entries: []const ModelCatalogEntry) !std.ArrayList(ModelCatalogEntry) {
+    var copy: std.ArrayList(ModelCatalogEntry) = .empty;
+    errdefer freeModelCatalog(alloc, &copy);
+    try copy.ensureTotalCapacity(alloc, entries.len);
+    for (entries) |entry| try appendClonedModelCatalogEntry(alloc, &copy, entry);
+    return copy;
+}
+
 pub fn projectModelIds(alloc: std.mem.Allocator, candidates: []const ModelCatalogEntry) !std.ArrayList([]u8) {
     var ids: std.ArrayList([]u8) = .empty;
     errdefer collections.freeStringList(alloc, &ids);
@@ -394,11 +440,24 @@ fn cloneModelCatalogEntry(alloc: std.mem.Allocator, entry: ModelCatalogEntry) !M
         .context_window = entry.context_window,
         .max_tokens = entry.max_tokens,
         .web_search_price = null,
+        .token_pass = entry.token_pass,
     };
+    errdefer if (cloned.web_search_price) |price| alloc.free(price);
     if (entry.web_search_price) |price| {
         cloned.web_search_price = try alloc.dupe(u8, price);
     }
+    if (entry.fast_variant_of) |base| {
+        cloned.fast_variant_of = try alloc.dupe(u8, base);
+    }
     return cloned;
+}
+
+pub fn foldsIntoFastMode(entry: ModelCatalogEntry, catalog: []const ModelCatalogEntry) bool {
+    const base_id = entry.fast_variant_of orelse return false;
+    for (catalog) |candidate| {
+        if (std.mem.eql(u8, candidate.id, base_id)) return candidate.supports_fast_mode;
+    }
+    return false;
 }
 
 pub fn compareModelCatalogEntries(_: void, a: ModelCatalogEntry, b: ModelCatalogEntry) bool {
@@ -411,6 +470,11 @@ pub fn compareModelCatalogEntries(_: void, a: ModelCatalogEntry, b: ModelCatalog
     const a_provider = modelProviderRank(a.id);
     const b_provider = modelProviderRank(b.id);
     if (a_provider != b_provider) return a_provider < b_provider;
+
+    const unranked = gemini_lineup.len;
+    const a_lineup = geminiLineupRank(a.id) orelse unranked;
+    const b_lineup = geminiLineupRank(b.id) orelse unranked;
+    if (a_lineup != b_lineup) return a_lineup < b_lineup;
 
     if (a.released != b.released) return a.released > b.released;
     return std.mem.order(u8, a.id, b.id) == .lt;
@@ -434,12 +498,12 @@ fn modelTierRank(id: []const u8) u8 {
     if (text_utils.containsIgnoreCase(id, "flash")) return 2;
     if (text_utils.containsIgnoreCase(id, "opus") or
         text_utils.containsIgnoreCase(id, "sonnet") or
-        text_utils.containsIgnoreCase(id, "gpt-5") or
+        text_utils.hasMajorVersionAtLeast(id, "gpt-", 5) or
         text_utils.containsIgnoreCase(id, "o1") or
         text_utils.containsIgnoreCase(id, "o3") or
         text_utils.containsIgnoreCase(id, "o4") or
         text_utils.containsIgnoreCase(id, "pro") or
-        text_utils.containsIgnoreCase(id, "grok-4"))
+        text_utils.hasMajorVersionAtLeast(id, "grok-", 4))
     {
         return 0;
     }
@@ -454,8 +518,6 @@ const FeaturedPickerFamily = struct {
     count: usize,
 };
 
-// These are product preferences, but the model version in each slot always
-// comes from the live Gateway catalog instead of a pinned model ID.
 const featured_picker_families = [_]FeaturedPickerFamily{
     .{ .family = "anthropic/claude-fable", .count = 1 },
     .{ .family = "openai/gpt", .count = 1 },
@@ -465,6 +527,37 @@ const featured_picker_families = [_]FeaturedPickerFamily{
     .{ .family = "deepseek/deepseek", .count = 1 },
     .{ .family = "minimax/minimax", .count = 1 },
 };
+
+pub const gemini_lineup = [_][]const u8{ "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen" };
+
+const gateway_google_prefix = "google/";
+
+pub fn geminiLineupRank(id: []const u8) ?usize {
+    const bare = if (std.mem.startsWith(u8, id, gateway_google_prefix)) id[gateway_google_prefix.len..] else id;
+    for (gemini_lineup, 0..) |lineup_id, rank| {
+        if (std.mem.eql(u8, bare, lineup_id)) return rank;
+    }
+    return null;
+}
+
+pub fn leadWithGeminiLineup(entries: []ModelCatalogEntry) void {
+    sort_utils.sort(ModelCatalogEntry, entries, {}, geminiLineupFirst);
+}
+
+fn geminiLineupFirst(_: void, a: ModelCatalogEntry, b: ModelCatalogEntry) bool {
+    const unranked = gemini_lineup.len;
+    return (geminiLineupRank(a.id) orelse unranked) < (geminiLineupRank(b.id) orelse unranked);
+}
+
+fn appendGatewayGeminiLineup(alloc: std.mem.Allocator, selected: *std.ArrayList(ModelCatalogEntry), candidates: []const ModelCatalogEntry) !void {
+    inline for (gemini_lineup) |lineup_id| {
+        for (candidates) |candidate| {
+            if (!std.mem.eql(u8, candidate.id, gateway_google_prefix ++ lineup_id)) continue;
+            if (!isPickerCandidate(candidate) or pickerCatalogContains(selected.items, candidate.id)) continue;
+            try appendClonedModelCatalogEntry(alloc, selected, candidate);
+        }
+    }
+}
 
 pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const ModelCatalogEntry) !std.ArrayList(ModelCatalogEntry) {
     var selected: std.ArrayList(ModelCatalogEntry) = .empty;
@@ -489,17 +582,14 @@ pub fn projectPickerModelCatalog(alloc: std.mem.Allocator, candidates: []const M
     }
     sort_utils.sort([]const u8, providers.items, {}, lessThanStrings);
 
-    // After the product highlights, scan providers alphabetically. Each
-    // provider contributes its current models, rather than inheriting the
-    // Gateway's global quality ranking.
     for (providers.items) |provider| {
+        if (std.mem.eql(u8, provider, google_picker_provider)) try appendGatewayGeminiLineup(alloc, &selected, candidates);
         while (pickerProviderSelectionCount(selected.items, provider) < pickerProviderLimit(provider)) {
             const candidate = newestUnselectedPickerProviderCandidate(candidates, provider, selected.items) orelse break;
             try appendClonedModelCatalogEntry(alloc, &selected, candidate.*);
         }
     }
 
-    // Highlights stay on top; the rest of the catalog follows so any model is selectable.
     for (candidates) |candidate| {
         if (pickerCatalogContains(selected.items, candidate.id)) continue;
         try appendClonedModelCatalogEntry(alloc, &selected, candidate);
@@ -535,6 +625,7 @@ fn newestUnselectedPickerProviderCandidate(candidates: []const ModelCatalogEntry
 
 fn isPickerCandidate(candidate: ModelCatalogEntry) bool {
     if (text_utils.containsIgnoreCase(candidate.id, "claude-sonnet")) return false;
+    if (candidate.fast_variant_of != null) return false;
     if (isGlmFastVariant(candidate.id)) return false;
 
     const excluded_variants = [_][]const u8{ "-mini", "-nano", "-oss", "-safeguard" };
@@ -589,10 +680,13 @@ fn modelPickerProvider(id: []const u8) []const u8 {
     return id[0..slash];
 }
 
+const google_picker_provider = "google";
+
 fn pickerProviderLimit(provider: []const u8) usize {
     if (std.mem.eql(u8, provider, "anthropic") or std.mem.eql(u8, provider, "openai")) {
         return extended_picker_provider_limit;
     }
+    if (std.mem.eql(u8, provider, google_picker_provider)) return gemini_lineup.len;
     return picker_provider_limit;
 }
 
@@ -619,7 +713,6 @@ fn isPickerProviderCandidate(provider: []const u8, candidate: ModelCatalogEntry,
 }
 
 fn pickerFamilyLimit(family: []const u8) usize {
-    // Let the picker show two general models next to one coding-focused model.
     if (std.mem.eql(u8, family, "openai/gpt")) return 2;
     if (std.mem.eql(u8, family, "openai/gpt-codex")) return 1;
     return extended_picker_provider_limit;
@@ -688,6 +781,87 @@ const FallbackProbe = struct {
         return .{ .context = self, .fetch_fn = fetch };
     }
 };
+
+const TokenProbe = struct {
+    accepted: []const u8,
+    status: std.http.Status = .unauthorized,
+    tokens: [3][]const u8 = .{ "", "", "" },
+    calls: usize = 0,
+
+    fn fetch(raw: ?*anyopaque, _: Allocator, input: FetchInput) Allocator.Error!ProviderResult {
+        const self: *TokenProbe = @ptrCast(@alignCast(raw.?));
+        const token = input.access.authorizationCredential() orelse "";
+        self.tokens[self.calls] = token;
+        self.calls += 1;
+        if (token.len == 0 or std.mem.eql(u8, token, self.accepted)) return .{ .catalog = .empty };
+        return .{ .failure = failureForHttpStatus(self.status) };
+    }
+
+    fn provider(self: *TokenProbe) Provider {
+        return .{ .context = self, .fetch_fn = fetch };
+    }
+};
+
+const RenewProbe = struct {
+    token: ?[]const u8,
+    calls: usize = 0,
+
+    fn renew(raw: *anyopaque, _: []const u8) ?[]const u8 {
+        const self: *RenewProbe = @ptrCast(@alignCast(raw));
+        self.calls += 1;
+        return self.token;
+    }
+
+    fn hook(self: *RenewProbe) RenewAfterRejection {
+        return .{ .context = self, .renew_fn = renew };
+    }
+};
+
+test "catalog renews a rejected token once before the public list" {
+    const access = credentials.catalogAccessForCredential(.fx_login, "stale-key", "team_123");
+
+    var probe = TokenProbe{ .accepted = "fresh-key" };
+    var renewed = RenewProbe{ .token = "fresh-key" };
+    var loaded = fetchWithPublicFallback(probe.provider(), std.testing.allocator, .{
+        .access = access,
+        .endpoint = "/v1/models",
+        .renew_after_rejection = renewed.hook(),
+    });
+    defer freeModelCatalog(std.testing.allocator, &loaded.loaded.catalog);
+    try std.testing.expectEqual(AccessLevel.authenticated, loaded.loaded.provenance.access.level);
+    try std.testing.expect(!loaded.loaded.provenance.anonymous_fallback_used);
+    try std.testing.expectEqual(@as(usize, 1), renewed.calls);
+    try std.testing.expectEqual(@as(usize, 2), probe.calls);
+    try std.testing.expectEqualStrings("stale-key", probe.tokens[0]);
+    try std.testing.expectEqualStrings("fresh-key", probe.tokens[1]);
+
+    for ([_]?[]const u8{ null, "stale-key", "also-stale" }) |token| {
+        var rejected = TokenProbe{ .accepted = "fresh-key" };
+        var renew = RenewProbe{ .token = token };
+        var fallback = fetchWithPublicFallback(rejected.provider(), std.testing.allocator, .{
+            .access = access,
+            .endpoint = "/v1/models",
+            .renew_after_rejection = renew.hook(),
+        });
+        defer freeModelCatalog(std.testing.allocator, &fallback.loaded.catalog);
+        try std.testing.expect(fallback.loaded.provenance.anonymous_fallback_used);
+        try std.testing.expectEqual(@as(usize, 1), renew.calls);
+        const retried = token != null and !std.mem.eql(u8, token.?, "stale-key");
+        try std.testing.expectEqual(@as(usize, if (retried) 3 else 2), rejected.calls);
+        try std.testing.expectEqualStrings("", rejected.tokens[rejected.calls - 1]);
+    }
+
+    var forbidden = TokenProbe{ .accepted = "fresh-key", .status = .forbidden };
+    var unused = RenewProbe{ .token = "fresh-key" };
+    var public = fetchWithPublicFallback(forbidden.provider(), std.testing.allocator, .{
+        .access = access,
+        .endpoint = "/v1/models",
+        .renew_after_rejection = unused.hook(),
+    });
+    defer freeModelCatalog(std.testing.allocator, &public.loaded.catalog);
+    try std.testing.expectEqual(@as(usize, 0), unused.calls);
+    try std.testing.expectEqual(@as(usize, 2), forbidden.calls);
+}
 
 test "catalog HTTP failure classification preserves policy evidence" {
     for ([_]struct { status: std.http.Status, category: FailureCategory, retryable: bool }{
@@ -861,6 +1035,52 @@ test "catalog fallback classification stays bounded across repeated cycles" {
     }
 }
 
+test "picker curation shows Google's Neon, Carbon, Hydrogen in that order, before newer Google models" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 1_788_307_200, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 1_791_849_600, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 1_794_268_800, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 1_794_441_600, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 1_794_960_000, .has_tool_use = true },
+        .{ .id = @constCast("google/test-newer-model"), .model_type = @constCast("language"), .released = 1_800_000_000, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    const expected = [_][]const u8{
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-3.8-flash",
+        "google/gemini-4-argon",
+        "google/test-newer-model",
+    };
+    try std.testing.expectEqual(expected.len, curated.items.len);
+    for (expected, curated.items) |want, entry| try std.testing.expectEqualStrings(want, entry.id);
+}
+
+test "picker curation fills Google's slots with its newest models when the lineup is missing" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.6-flash"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-3.7-flash"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 30, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 25, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    const expected = [_][]const u8{
+        "google/gemini-4-neon",
+        "google/gemini-3.8-flash",
+        "google/gemini-3.7-flash",
+        "google/gemini-3.6-flash",
+    };
+    try std.testing.expectEqual(expected.len, curated.items.len);
+    for (expected, curated.items) |want, entry| try std.testing.expectEqualStrings(want, entry.id);
+}
+
 test "picker curation skips fast variants in provider scan but keeps them selectable" {
     const candidates = [_]ModelCatalogEntry{
         .{ .id = @constCast("zai/glm-5.2"), .model_type = @constCast("language"), .released = 100, .has_tool_use = true },
@@ -875,6 +1095,45 @@ test "picker curation skips fast variants in provider scan but keeps them select
     try std.testing.expectEqualStrings("zai/glm-5.2", curated.items[0].id);
     try std.testing.expectEqualStrings("zai/glm-5.1", curated.items[1].id);
     try std.testing.expectEqualStrings("zai/glm-5.2-fast", curated.items[2].id);
+}
+
+test "picker curation keeps a marked fast variant selectable without a highlight slot" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("moonshotai/kimi-k3"), .model_type = @constCast("language"), .released = 100, .has_tool_use = true },
+        .{
+            .id = @constCast("moonshotai/kimi-k3-fast"),
+            .model_type = @constCast("language"),
+            .released = 100,
+            .has_tool_use = true,
+            .fast_variant_of = @constCast("moonshotai/kimi-k3"),
+        },
+        .{ .id = @constCast("moonshotai/kimi-k2"), .model_type = @constCast("language"), .released = 90, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    try std.testing.expectEqual(@as(usize, 3), curated.items.len);
+    try std.testing.expectEqualStrings("moonshotai/kimi-k3", curated.items[0].id);
+    try std.testing.expectEqualStrings("moonshotai/kimi-k2", curated.items[1].id);
+    try std.testing.expectEqualStrings("moonshotai/kimi-k3-fast", curated.items[2].id);
+    try std.testing.expectEqualStrings("moonshotai/kimi-k3", curated.items[2].fast_variant_of.?);
+}
+
+test "a fast variant folds into its base only when the base is listed and offers Fast mode" {
+    const catalog = [_]ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-opus-5"), .model_type = @constCast("language"), .supports_fast_mode = true },
+        .{ .id = @constCast("anthropic/claude-opus-5-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("anthropic/claude-opus-5") },
+        .{ .id = @constCast("provider/plain"), .model_type = @constCast("language") },
+        .{ .id = @constCast("provider/plain-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("provider/plain") },
+        .{ .id = @constCast("provider/orphan-fast"), .model_type = @constCast("language"), .fast_variant_of = @constCast("provider/orphan") },
+        .{ .id = @constCast("provider/unmarked-fast"), .model_type = @constCast("language") },
+    };
+
+    const expected = [_]bool{ false, true, false, false, false, false };
+    for (catalog, expected) |entry, folds| {
+        try std.testing.expectEqual(folds, foldsIntoFastMode(entry, &catalog));
+    }
 }
 
 test "projectModelIds preserves order and returns owned copies" {
@@ -898,9 +1157,9 @@ test "projectModelIds preserves order and returns owned copies" {
 
 test "catalog order prefers tool use, tier, provider, then recency" {
     var entries = [_]ModelCatalogEntry{
-        .{ .id = @constCast("mistral/large-x"), .model_type = @constCast("language"), .released = 100 },
+        .{ .id = @constCast("mistral/mistral-large-4"), .model_type = @constCast("language"), .released = 100 },
         .{ .id = @constCast("anthropic/claude-haiku-4.5"), .model_type = @constCast("language"), .released = 99, .has_tool_use = true },
-        .{ .id = @constCast("xai/grok-flash"), .model_type = @constCast("language"), .released = 90, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-code-fast-1"), .model_type = @constCast("language"), .released = 90, .has_tool_use = true },
         .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
         .{ .id = @constCast("anthropic/claude-opus-4.5"), .model_type = @constCast("language"), .released = 3, .has_tool_use = true },
         .{ .id = @constCast("anthropic/claude-opus-4.6"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
@@ -911,9 +1170,63 @@ test "catalog order prefers tool use, tier, provider, then recency" {
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.6", entries[0].id);
     try std.testing.expectEqualStrings("anthropic/claude-opus-4.5", entries[1].id);
     try std.testing.expectEqualStrings("openai/gpt-5", entries[2].id);
-    try std.testing.expectEqualStrings("xai/grok-flash", entries[3].id);
+    try std.testing.expectEqualStrings("xai/grok-code-fast-1", entries[3].id);
     try std.testing.expectEqualStrings("anthropic/claude-haiku-4.5", entries[4].id);
-    try std.testing.expectEqualStrings("mistral/large-x", entries[5].id);
+    try std.testing.expectEqualStrings("mistral/mistral-large-4", entries[5].id);
+}
+
+test "catalog order leads Google's models with Neon, Carbon, Hydrogen whatever their release dates" {
+    var entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("google/gemini-3.8-flash"), .model_type = @constCast("language"), .released = 450, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-hydrogen"), .model_type = @constCast("language"), .released = 300, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-2.5-pro"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-argon"), .model_type = @constCast("language"), .released = 500, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-carbon"), .model_type = @constCast("language"), .released = 200, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-5"), .model_type = @constCast("language"), .released = 1, .has_tool_use = true },
+        .{ .id = @constCast("google/gemini-4-neon"), .model_type = @constCast("language"), .released = 250, .has_tool_use = true },
+    };
+
+    sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
+
+    const expected = [_][]const u8{
+        "openai/gpt-5",
+        "xai/grok-4.7",
+        "google/gemini-4-neon",
+        "google/gemini-4-carbon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-4-argon",
+        "google/gemini-3.8-flash",
+        "google/gemini-2.5-pro",
+    };
+    for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
+}
+
+test "catalog order lists newer gpt and grok releases before older ones" {
+    var entries = [_]ModelCatalogEntry{
+        .{ .id = @constCast("openai/gpt-4.1"), .model_type = @constCast("language"), .released = 5, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-5.6-sol"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-5.6-sol-fast"), .model_type = @constCast("language"), .released = 10, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.5"), .model_type = @constCast("language"), .released = 20, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-6-sol"), .model_type = @constCast("language"), .released = 30, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-6.1-sol"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-6.1-sol-fast"), .model_type = @constCast("language"), .released = 40, .has_tool_use = true },
+        .{ .id = @constCast("xai/grok-4.7"), .model_type = @constCast("language"), .released = 50, .has_tool_use = true },
+    };
+
+    sort_utils.sort(ModelCatalogEntry, &entries, {}, compareModelCatalogEntries);
+
+    const expected = [_][]const u8{
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-sol-fast",
+        "openai/gpt-6-sol",
+        "openai/gpt-5.6-sol",
+        "openai/gpt-5.6-sol-fast",
+        "xai/grok-4.7",
+        "xai/grok-4.5",
+        "openai/gpt-4.1",
+    };
+    for (expected, entries) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
 }
 
 test "featured deepseek slot prefers the pro variant at equal recency" {
@@ -930,4 +1243,31 @@ test "featured deepseek slot prefers the pro variant at equal recency" {
     try std.testing.expectEqualStrings("deepseek/deepseek-v4-pro", curated.items[0].id);
     try std.testing.expectEqualStrings("deepseek/deepseek-v4", curated.items[1].id);
     try std.testing.expectEqualStrings("deepseek/deepseek-v4-flash", curated.items[2].id);
+}
+
+test "picker keeps its highlights first and every Token Pass mark" {
+    const candidates = [_]ModelCatalogEntry{
+        .{ .id = @constCast("anthropic/claude-fable-5"), .model_type = @constCast("language"), .released = 300, .has_tool_use = true },
+        .{ .id = @constCast("openai/gpt-6-sol"), .model_type = @constCast("language"), .released = 290, .has_tool_use = true },
+        .{ .id = @constCast("deepseek/deepseek-v4-pro"), .model_type = @constCast("language"), .released = 260, .has_tool_use = true },
+        .{ .id = @constCast("deepseek/deepseek-v4.1-flash"), .model_type = @constCast("language"), .released = 255, .has_tool_use = true, .token_pass = true },
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .released = 250, .has_tool_use = true, .token_pass = true },
+        .{ .id = @constCast("zai/glm-5.3-flash"), .model_type = @constCast("language"), .released = 240, .has_tool_use = true, .token_pass = true },
+        .{ .id = @constCast("moonshotai/kimi-k3.1-pro"), .model_type = @constCast("language"), .released = 235, .has_tool_use = true, .token_pass = true },
+        .{ .id = @constCast("moonshotai/kimi-k3"), .model_type = @constCast("language"), .released = 230, .has_tool_use = true, .token_pass = true },
+        .{ .id = @constCast("zai/glm-5.2"), .model_type = @constCast("language"), .released = 100, .has_tool_use = true },
+    };
+
+    var curated = try projectPickerModelCatalog(std.testing.allocator, &candidates);
+    defer freeModelCatalog(std.testing.allocator, &curated);
+
+    const highlights = [_][]const u8{ "anthropic/claude-fable-5", "openai/gpt-6-sol", "zai/glm-5.3", "deepseek/deepseek-v4-pro" };
+    for (highlights, curated.items[0..highlights.len]) |id, entry| try std.testing.expectEqualStrings(id, entry.id);
+    try std.testing.expectEqual(candidates.len, curated.items.len);
+    for (candidates) |candidate| {
+        const kept = for (curated.items) |entry| {
+            if (std.mem.eql(u8, entry.id, candidate.id)) break entry;
+        } else return error.TestExpectedModel;
+        try std.testing.expectEqual(candidate.token_pass, kept.token_pass);
+    }
 }

@@ -1,7 +1,6 @@
 const std = @import("std");
 const observation = @import("observation.zig");
 
-/// Unit-test capture copies only scalar facts, never borrowed event payloads.
 pub const Capture = struct {
     mutex: std.Io.Mutex = .init,
     counts: [@typeInfo(observation.Event).@"union".field_names.len]usize = @splat(0),

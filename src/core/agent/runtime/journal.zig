@@ -1,68 +1,22 @@
-//! The libfx journal: one session as the ordered events a host stores.
-//!
-//! A host passes a `persistence` store to `createFxEngine`; fx appends an
-//! event for each state change and rebuilds the session from the stored
-//! events. This file
-//! only encodes and folds events. Sending them is the ACP layer's job.
-//!
-//! Each event is one JSON object:
-//!
-//!   {"v":1,"seq":N,"turn":T,"type":"...","data":...}
-//!
-//! `seq` counts from 1 with no gaps. `turn` is the turn the event belongs to:
-//! one more than the number of turns committed before it. `data` uses the
-//! session codecs fx already persists, so its shape is fx's to change.
-//!
-//! - `turn_committed`: a finished turn, as one history entry
-//! - `turn_progress`: the open turn so far, before each model request
-//! - `tool_intent`: the tool calls about to run, before any of them starts
-//! - `turn_progress_cleared`: the open turn ended without a history entry
-//! - `history_replaced`: the whole history, after compaction
-//! - `input_accepted`: a steer or follow-up the host handed in, before the
-//!   model sees it
-//! - `input_withdrawn`: a steer the host took back before it was placed, or
-//!   a follow-up whose turn ended before its first progress
-//! - `turn_yielded`: the open turn stopped before its next model request at
-//!   the time the host gave it, to continue later without being told it was
-//!   interrupted
-//! - `tool_result`: one call of the running batch finished, with what the
-//!   model sees, so a crash before the next progress leaves it answered
-//!
-//! A `turn_progress` after the turn's first may carry only what is new since
-//! the one before it, named by its `seq` in `base`: `data` then leaves out
-//! the user's turn, and its execution lists only the items after the base's,
-//! while `steps` counts all of the turn's tool steps. The first progress of a
-//! turn carries everything, and so does one after anything earlier changed,
-//! such as a compaction during the turn. Events that use `base` or are a
-//! `tool_result` are version 2; every other event stays version 1, so an fx
-//! that reads only version 1 still loads a journal without them.
-//!
-//! A `turn_progress` event lists the inputs its model request carries for
-//! the first time in `inputs`, so placement is stored with the text it
-//! places, and names the model the request goes to in `model`. A turn's
-//! first progress carries the host's id for the turn in `turnId`. A steer
-//! belongs to the turn it arrives in; a follow-up waits for the turn that
-//! runs it.
 const std = @import("std");
+const text_utils = @import("../../shared/text_utils.zig");
 const types = @import("../../shared/types.zig");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const session_codec = @import("../../session/session_codec.zig");
+const image_data = @import("../../images/image_data.zig");
 const checkpoint_codec = @import("checkpoint.zig");
 const compactor = @import("../../compactor/compactor.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// The newest event version this fx reads and writes.
-pub const version: u8 = 2;
-/// The version of an event that needs none of version 2's additions.
+pub const version: u8 = resumed_version;
 const plain_version: u8 = 1;
-/// The most event bytes one load accepts, and the most bytes one snapshot
-/// holds: each travels as one host attachment, and an attachment holds at
-/// most one kernel checkpoint. Longer sessions need snapshots.
+const delta_version: u8 = 2;
+const naming_version: u8 = 3;
+const notes_version: u8 = 4;
+const resumed_version: u8 = 5;
 pub const max_load_bytes: usize = checkpoint_codec.max_checkpoint_bytes;
 pub const max_snapshot_bytes: usize = checkpoint_codec.max_checkpoint_bytes;
-/// The largest `seq` or turn a host can carry: hosts in JavaScript hold them
-/// as numbers.
 const max_safe_position: u64 = (1 << 53) - 1;
 pub const max_history_turns = checkpoint_codec.max_history_turns;
 
@@ -76,48 +30,40 @@ const EventType = enum {
     input_withdrawn,
     turn_yielded,
     tool_result,
+    turn_resumed,
 };
 
 const InputKind = enum { steer, follow_up };
 
-/// A steer or follow-up the host handed in.
 pub const Input = struct {
     id: []const u8,
     text: []const u8,
     kind: InputKind = .steer,
 };
 
-/// The open turn so far, before a model request, the inputs that request
-/// carries for the first time, and the model it goes to.
 pub const Progress = struct {
     checkpoint: session_codec.RecoveryCheckpoint,
     placed: []const []const u8 = &.{},
     model: ?[]const u8 = null,
-    /// The host's id for the turn, on the turn's first progress only.
     turn_id: ?[]const u8 = null,
-    /// Set to write only what is new since an earlier progress of the turn.
     delta: ?Delta = null,
 };
 
-/// What a progress that carries only what is new extends: the earlier
-/// progress, by `seq`, and how many execution items it holds.
 pub const Delta = struct {
     base_seq: u64,
     from: session_codec.ExecutionCounts,
 };
 
-/// One call of the running batch, finished: what the model sees of it.
 pub const ToolResult = struct {
     id: []const u8,
     name: []const u8,
     failed: bool,
     output: []const u8,
+    images: []const types.ToolImage = &.{},
 };
 
-/// The longest turn id a host may give.
 pub const max_turn_id_bytes = 128;
 
-/// Borrows its payload only for `Cursor.write`.
 pub const Event = union(EventType) {
     turn_committed: types.HistoryTurn,
     turn_progress: Progress,
@@ -125,37 +71,43 @@ pub const Event = union(EventType) {
     turn_progress_cleared,
     history_replaced: []const types.HistoryTurn,
     input_accepted: Input,
-    /// The withdrawn input's id.
     input_withdrawn: []const u8,
     turn_yielded,
     tool_result: ToolResult,
+    turn_resumed: u8,
 
-    /// The version `Cursor.write` gives the event.
-    fn eventVersion(self: Event) u8 {
+    fn eventVersion(self: Event, stored: ?*const session_codec.StoredImages) u8 {
+        if (eventUsesNotesSchema(self)) return notes_version;
+        if (eventNamesImages(self, stored)) return naming_version;
         return switch (self) {
-            .tool_result => version,
-            .turn_progress => |progress| if (progress.delta != null) version else plain_version,
+            .tool_result => delta_version,
+            .turn_resumed => resumed_version,
+            .turn_progress => |progress| if (progress.delta != null) delta_version else plain_version,
             else => plain_version,
         };
     }
 };
 
-/// An input the open turn accepted and has not placed or withdrawn.
 pub const PendingInput = struct {
     id: []u8,
     text: []u8,
 };
 
-/// Where the next event goes. A copy advances only when its caller stores
-/// the cursor `write` returns, so an event that fails to send leaves no gap.
 pub const Cursor = struct {
     next_seq: u64 = 1,
     turn: u64 = 1,
 
-    /// Writes `event` as one JSON object and returns the cursor after it.
     pub fn write(self: Cursor, writer: *std.Io.Writer, event: Event) !Cursor {
+        return self.writeWith(writer, event, null);
+    }
+
+    pub fn writeNamingImages(self: Cursor, writer: *std.Io.Writer, event: Event, stored: *const session_codec.StoredImages) !Cursor {
+        return self.writeWith(writer, event, stored);
+    }
+
+    fn writeWith(self: Cursor, writer: *std.Io.Writer, event: Event, stored: ?*const session_codec.StoredImages) !Cursor {
         try writer.print("{{\"v\":{d},\"seq\":{d},\"turn\":{d},\"type\":\"{s}\"", .{
-            event.eventVersion(),
+            event.eventVersion(stored),
             self.next_seq,
             self.turn,
             @tagName(event),
@@ -163,28 +115,36 @@ pub const Cursor = struct {
         switch (event) {
             .turn_committed => |turn| {
                 try writer.writeAll(",\"data\":");
-                try session_codec.writeHistoryTurn(writer, turn);
+                if (stored) |names|
+                    try session_codec.writeHistoryTurnNamingImages(writer, turn, .{ .stored = names })
+                else
+                    try session_codec.writeHistoryTurn(writer, turn);
             },
             .turn_progress => |progress| {
                 try writer.writeAll(",\"data\":");
                 if (progress.delta) |delta| {
                     if (delta.base_seq >= self.next_seq) return error.InvalidDurableField;
-                    try session_codec.writeRecoveryCheckpointDelta(writer, progress.checkpoint, delta.from);
+                    if (stored) |names|
+                        try session_codec.writeRecoveryCheckpointDeltaNamingImages(writer, progress.checkpoint, delta.from, .{ .stored = names })
+                    else
+                        try session_codec.writeRecoveryCheckpointDelta(writer, progress.checkpoint, delta.from);
                     try writer.print(",\"base\":{d},\"steps\":{d}", .{ delta.base_seq, progress.checkpoint.execution.tool_steps.len });
+                } else if (stored) |names| {
+                    try session_codec.writeRecoveryCheckpointNamingImages(writer, progress.checkpoint, .{ .stored = names });
                 } else {
                     try session_codec.writeRecoveryCheckpoint(writer, progress.checkpoint);
                 }
                 if (progress.placed.len > 0) {
                     try writer.writeAll(",\"inputs\":");
-                    try std.json.Stringify.value(progress.placed, .{}, writer);
+                    try text_utils.writeJsonCompact(progress.placed, writer);
                 }
                 if (progress.model) |model| {
                     try writer.writeAll(",\"model\":");
-                    try std.json.Stringify.value(model, .{}, writer);
+                    try text_utils.writeJsonCompact(model, writer);
                 }
                 if (progress.turn_id) |id| {
                     try writer.writeAll(",\"turnId\":");
-                    try std.json.Stringify.value(id, .{}, writer);
+                    try text_utils.writeJsonCompact(id, writer);
                 }
             },
             .tool_intent => |calls| {
@@ -197,7 +157,10 @@ pub const Cursor = struct {
                 try writer.writeAll(",\"data\":[");
                 for (history, 0..) |turn, index| {
                     if (index > 0) try writer.writeByte(',');
-                    try session_codec.writeHistoryTurn(writer, turn);
+                    if (stored) |names|
+                        try session_codec.writeHistoryTurnNamingImages(writer, turn, .{ .stored = names })
+                    else
+                        try session_codec.writeHistoryTurn(writer, turn);
                 }
                 try writer.writeByte(']');
             },
@@ -207,18 +170,23 @@ pub const Cursor = struct {
             },
             .input_withdrawn => |id| {
                 try writer.writeAll(",\"data\":");
-                try std.json.Stringify.value(.{ .id = id }, .{}, writer);
+                try text_utils.writeJsonCompact(.{ .id = id }, writer);
             },
             .turn_yielded => {},
             .tool_result => |result| {
-                try writer.writeAll(",\"data\":");
-                try std.json.Stringify.value(.{
-                    .id = result.id,
-                    .name = result.name,
-                    .status = if (result.failed) "failure" else "success",
-                    .output = result.output,
-                }, .{}, writer);
+                try writer.writeAll(",\"data\":{\"id\":");
+                try text_utils.writeJsonCompact(result.id, writer);
+                try writer.writeAll(",\"name\":");
+                try text_utils.writeJsonCompact(result.name, writer);
+                try writer.print(",\"status\":\"{s}\",\"output\":", .{if (result.failed) "failure" else "success"});
+                try text_utils.writeJsonCompact(result.output, writer);
+                if (result.images.len > 0) {
+                    try writer.writeAll(",\"images\":");
+                    try session_codec.writeToolImages(writer, result.images, stored != null);
+                }
+                try writer.writeByte('}');
             },
+            .turn_resumed => |crashes| try writer.print(",\"data\":{{\"crashes\":{d}}}", .{crashes}),
         }
         try writer.writeByte('}');
         return .{
@@ -228,35 +196,44 @@ pub const Cursor = struct {
     }
 };
 
-/// A snapshot of a quiet prefix: `FXSN`, a version byte, the last `seq` it
-/// covers and the turn after it (each a little-endian u64), the id of the
-/// last turn (a length byte, zero for none, then its bytes), then a
-/// checkpoint of the history. Version 2, a snapshot taken where a turn
-/// yielded, adds the open turn before the checkpoint: a little-endian u32
-/// length, then the JSON `writeOpenTurn` writes. A quiet snapshot stays
-/// version 1, so an fx that reads only version 1 still loads it. Hosts store
-/// it as opaque bytes.
+fn eventUsesNotesSchema(event: Event) bool {
+    return switch (event) {
+        .turn_committed => |turn| session_codec.turnUsesNotesSchema(turn),
+        .turn_progress => |progress| session_codec.executionUsesNotesSchema(progress.checkpoint.execution),
+        .history_replaced => |history| for (history) |turn| {
+            if (session_codec.turnUsesNotesSchema(turn)) break true;
+        } else false,
+        .tool_result, .tool_intent, .turn_progress_cleared, .input_accepted, .input_withdrawn, .turn_yielded, .turn_resumed => false,
+    };
+}
+
+fn eventNamesImages(event: Event, stored: ?*const session_codec.StoredImages) bool {
+    return switch (event) {
+        .turn_committed => |turn| session_codec.turnNamesImages(turn, stored),
+        .turn_progress => |progress| session_codec.checkpointNamesImages(progress.checkpoint, if (progress.delta) |delta| delta.from else null, stored),
+        .history_replaced => |history| for (history) |turn| {
+            if (session_codec.turnNamesImages(turn, stored)) break true;
+        } else false,
+        .tool_result => |result| session_codec.toolImagesNameImages(result.images, stored),
+        .tool_intent, .turn_progress_cleared, .input_accepted, .input_withdrawn, .turn_yielded, .turn_resumed => false,
+    };
+}
+
 const snapshot_magic = "FXSN";
 const snapshot_version_quiet: u8 = 1;
 const snapshot_version: u8 = 2;
+const snapshot_naming_version: u8 = 3;
+const snapshot_notes_version: u8 = 4;
 const snapshot_header_bytes = snapshot_magic.len + 1 + 8 + 8 + 1;
 
 pub const Snapshot = struct {
-    /// The last event the snapshot covers; the tail starts after it.
     seq: u64,
     turn: u64,
-    /// The last turn's id. Borrowed from the snapshot bytes.
     last_turn_id: ?[]const u8,
-    /// The turn that yielded, as `writeOpenTurn` wrote it, or null for a
-    /// quiet prefix. Borrowed from the snapshot bytes.
     open_turn: ?[]const u8 = null,
-    /// Borrowed from the snapshot bytes.
     checkpoint: []const u8,
 };
 
-/// Returns caller-owned snapshot bytes for a checkpoint taken after `seq`,
-/// with `open_turn` from `writeOpenTurn` when a turn yielded there.
-/// `last_turn_id` is at most `max_turn_id_bytes` long.
 pub fn encodeSnapshot(
     alloc: Allocator,
     seq: u64,
@@ -265,13 +242,47 @@ pub fn encodeSnapshot(
     open_turn: ?[]const u8,
     checkpoint: []const u8,
 ) error{ OutOfMemory, SnapshotTooLarge }![]u8 {
+    return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_version);
+}
+
+pub fn encodeSnapshotNamingImages(
+    alloc: Allocator,
+    seq: u64,
+    turn: u64,
+    last_turn_id: ?[]const u8,
+    open_turn: []const u8,
+    checkpoint: []const u8,
+) error{ OutOfMemory, SnapshotTooLarge }![]u8 {
+    return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_naming_version);
+}
+
+pub fn encodeSnapshotWithNotes(
+    alloc: Allocator,
+    seq: u64,
+    turn: u64,
+    last_turn_id: ?[]const u8,
+    open_turn: []const u8,
+    checkpoint: []const u8,
+) error{ OutOfMemory, SnapshotTooLarge }![]u8 {
+    return encodeSnapshotWith(alloc, seq, turn, last_turn_id, open_turn, checkpoint, snapshot_notes_version);
+}
+
+fn encodeSnapshotWith(
+    alloc: Allocator,
+    seq: u64,
+    turn: u64,
+    last_turn_id: ?[]const u8,
+    open_turn: ?[]const u8,
+    checkpoint: []const u8,
+    open_turn_version: u8,
+) error{ OutOfMemory, SnapshotTooLarge }![]u8 {
     const id = last_turn_id orelse "";
     std.debug.assert(id.len <= max_turn_id_bytes);
     const open_bytes: usize = if (open_turn) |open| 4 + open.len else 0;
     if (open_turn) |open| if (open.len > std.math.maxInt(u32)) return error.SnapshotTooLarge;
     const bytes = try alloc.alloc(u8, snapshot_header_bytes + id.len + open_bytes + checkpoint.len);
     @memcpy(bytes[0..snapshot_magic.len], snapshot_magic);
-    bytes[snapshot_magic.len] = if (open_turn == null) snapshot_version_quiet else snapshot_version;
+    bytes[snapshot_magic.len] = if (open_turn == null) snapshot_version_quiet else open_turn_version;
     std.mem.writeInt(u64, bytes[snapshot_magic.len + 1 ..][0..8], seq, .little);
     std.mem.writeInt(u64, bytes[snapshot_magic.len + 9 ..][0..8], turn, .little);
     bytes[snapshot_header_bytes - 1] = @intCast(id.len);
@@ -291,8 +302,9 @@ pub fn parseSnapshot(bytes: []const u8) LoadError!Snapshot {
         return error.InvalidJournal;
     }
     const found_version = bytes[snapshot_magic.len];
-    if (found_version > snapshot_version) return error.UnsupportedJournalVersion;
-    if (found_version != snapshot_version and found_version != snapshot_version_quiet) return error.InvalidJournal;
+    if (found_version > snapshot_notes_version) return error.UnsupportedJournalVersion;
+    if (found_version == 0) return error.InvalidJournal;
+    const has_open_turn = found_version != snapshot_version_quiet;
     const seq = std.mem.readInt(u64, bytes[snapshot_magic.len + 1 ..][0..8], .little);
     const turn = std.mem.readInt(u64, bytes[snapshot_magic.len + 9 ..][0..8], .little);
     if (seq == 0 or turn == 0 or seq > max_safe_position or turn > max_safe_position) return error.InvalidJournal;
@@ -300,7 +312,7 @@ pub fn parseSnapshot(bytes: []const u8) LoadError!Snapshot {
     if (id_len > max_turn_id_bytes or bytes.len - snapshot_header_bytes < id_len) return error.InvalidJournal;
     var at: usize = snapshot_header_bytes + id_len;
     var open_turn: ?[]const u8 = null;
-    if (found_version == snapshot_version) {
+    if (has_open_turn) {
         if (bytes.len - at < 4) return error.InvalidJournal;
         const open_len = std.mem.readInt(u32, bytes[at..][0..4], .little);
         at += 4;
@@ -317,56 +329,63 @@ pub fn parseSnapshot(bytes: []const u8) LoadError!Snapshot {
     };
 }
 
-/// Writes the turn that yielded, for a version 2 snapshot: its id, when the
-/// host gave one, and its progress as a `turn_progress` carries it.
-pub fn writeOpenTurn(writer: *std.Io.Writer, turn_id: ?[]const u8, progress: session_codec.RecoveryCheckpoint) !void {
+pub fn writeOpenTurn(writer: *std.Io.Writer, turn_id: ?[]const u8, progress: session_codec.RecoveryCheckpoint, crashes: u8) !void {
+    return writeOpenTurnWith(writer, turn_id, progress, crashes, null);
+}
+
+pub fn writeOpenTurnNamingImages(
+    writer: *std.Io.Writer,
+    turn_id: ?[]const u8,
+    progress: session_codec.RecoveryCheckpoint,
+    stored: *const session_codec.StoredImages,
+    crashes: u8,
+) !bool {
+    try writeOpenTurnWith(writer, turn_id, progress, crashes, stored);
+    return session_codec.checkpointNamesImages(progress, null, stored);
+}
+
+fn writeOpenTurnWith(
+    writer: *std.Io.Writer,
+    turn_id: ?[]const u8,
+    progress: session_codec.RecoveryCheckpoint,
+    crashes: u8,
+    stored: ?*const session_codec.StoredImages,
+) !void {
     try writer.writeByte('{');
     if (turn_id) |id| {
         std.debug.assert(id.len > 0 and id.len <= max_turn_id_bytes);
         try writer.writeAll("\"turnId\":");
-        try std.json.Stringify.value(id, .{}, writer);
+        try text_utils.writeJsonCompact(id, writer);
         try writer.writeByte(',');
     }
+    if (crashes > 0) try writer.print("\"crashes\":{d},", .{crashes});
     try writer.writeAll("\"progress\":");
-    try session_codec.writeRecoveryCheckpoint(writer, progress);
+    if (stored) |names|
+        try session_codec.writeRecoveryCheckpointNamingImages(writer, progress, .{ .stored = names })
+    else
+        try session_codec.writeRecoveryCheckpoint(writer, progress);
     try writer.writeByte('}');
 }
 
 pub const LoadError = Allocator.Error || error{
-    /// An event is not the shape this version writes.
     InvalidJournal,
-    /// An event was written by a newer fx.
     UnsupportedJournalVersion,
-    /// A `seq` or `turn` is missing, repeated, or out of order.
     OutOfOrderJournalEvent,
-    /// The events are more than one load holds.
     JournalTooLarge,
-    /// The history is longer than a session restores.
     JournalTooManyTurns,
 };
 
-/// A session rebuilt from its events. Owns every slice.
 pub const Folded = struct {
     history: []types.HistoryTurn,
-    /// The turn a crash left open: progress with no commit or clear after it.
     open_turn: ?session_codec.RecoveryCheckpoint,
-    /// Calls the open turn announced that no progress answers. Some may have
-    /// started; the ones `finished` names ran to the end.
     running_calls: []types.ToolCall = &.{},
-    /// What each finished call of `running_calls` returned, by call id.
     finished: []Finished = &.{},
-    /// Steers the open turn accepted and has not placed or withdrawn, in the
-    /// order they arrived.
     pending_inputs: []PendingInput = &.{},
-    /// Follow-ups no turn has run yet, in the order they arrived.
     pending_follow_ups: []PendingInput = &.{},
-    /// The host's id for the open turn, when it gave one.
     open_turn_id: ?[]u8 = null,
-    /// The host's id for the last turn that ended, when it gave one.
     last_turn_id: ?[]u8 = null,
-    /// The open turn stopped at the time the host gave it, with nothing
-    /// after: it continues without being told it was interrupted.
     yielded: bool = false,
+    open_crashes: u8 = 0,
     cursor: Cursor,
 
     pub fn deinit(self: *Folded, alloc: Allocator) void {
@@ -382,19 +401,24 @@ pub const Folded = struct {
     }
 };
 
-/// A running call's recorded result. Owns its strings.
 pub const Finished = struct {
     id: []u8,
     failed: bool,
     output: []u8,
+    images: []types.ToolImage = &.{},
 };
 
 fn freeFinished(alloc: Allocator, finished: []Finished) void {
+    freeFinishedEntries(alloc, finished);
+    alloc.free(finished);
+}
+
+fn freeFinishedEntries(alloc: Allocator, finished: []const Finished) void {
     for (finished) |entry| {
         alloc.free(entry.id);
         alloc.free(entry.output);
+        types.freeToolImages(alloc, entry.images);
     }
-    alloc.free(finished);
 }
 
 pub fn freePendingInputs(alloc: Allocator, inputs: []PendingInput) void {
@@ -405,7 +429,6 @@ pub fn freePendingInputs(alloc: Allocator, inputs: []PendingInput) void {
     alloc.free(inputs);
 }
 
-/// The current turn's inputs as the fold sees them. Borrows from the parse.
 const InputState = struct {
     id: []const u8,
     text: []const u8,
@@ -418,7 +441,6 @@ const InputState = struct {
     }
 };
 
-/// At a turn's end its steers are gone; follow-ups still waiting stay.
 fn endTurnInputs(inputs: *std.ArrayList(InputState)) void {
     var kept: usize = 0;
     for (inputs.items) |input| {
@@ -443,14 +465,10 @@ fn announcedCall(calls: []const std.json.Value, id: []const u8) bool {
     return false;
 }
 
-/// Owned copies of the newest recorded result of each call in `calls`.
-fn finishedOf(alloc: Allocator, calls: []const types.ToolCall, results: []const std.json.Value) LoadError![]Finished {
+fn finishedOf(alloc: Allocator, calls: []const types.ToolCall, results: []const std.json.Value, sources: session_codec.ImageSources) LoadError![]Finished {
     var finished: std.ArrayList(Finished) = .empty;
     errdefer {
-        for (finished.items) |entry| {
-            alloc.free(entry.id);
-            alloc.free(entry.output);
-        }
+        freeFinishedEntries(alloc, finished.items);
         finished.deinit(alloc);
     }
     for (calls) |call| {
@@ -463,10 +481,19 @@ fn finishedOf(alloc: Allocator, calls: []const types.ToolCall, results: []const 
         errdefer alloc.free(id);
         const output = try alloc.dupe(u8, result.object.get("output").?.string);
         errdefer alloc.free(output);
+        const images: []types.ToolImage = if (result.object.get("images")) |list|
+            session_codec.parseToolImages(alloc, list.array.items, sources) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidJournal,
+            }
+        else
+            &.{};
+        errdefer types.freeToolImages(alloc, images);
         try finished.append(alloc, .{
             .id = id,
             .failed = std.mem.eql(u8, result.object.get("status").?.string, "failure"),
             .output = output,
+            .images = images,
         });
     }
     return finished.toOwnedSlice(alloc);
@@ -479,24 +506,18 @@ fn stringField(value: std.json.Value, name: []const u8) LoadError![]const u8 {
     return field.string;
 }
 
-/// Where a fold starts: an empty session, or a snapshot and the cursor after
-/// it. A snapshot has no follow-up waiting; it is a quiet prefix, or a turn
-/// that yielded with no input waiting for it.
 pub const Base = struct {
     history: []const types.HistoryTurn = &.{},
     cursor: Cursor = .{},
-    /// The id of the prefix's last turn.
     last_turn_id: ?[]const u8 = null,
-    /// The turn that yielded, as `writeOpenTurn` wrote it.
     open_turn: ?[]const u8 = null,
+    images: ?*session_codec.ImageResolver = null,
 };
 
-/// Rebuilds a session from `events_json`, a JSON array of events in order.
 pub fn fold(alloc: Allocator, events_json: []const u8) LoadError!Folded {
     return foldFrom(alloc, events_json, .{});
 }
 
-/// Rebuilds a session from `base` and the events after it.
 pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError!Folded {
     if (events_json.len > max_load_bytes) return error.JournalTooLarge;
     if (base.history.len > max_history_turns) return error.JournalTooManyTurns;
@@ -516,13 +537,9 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     try history.ensureTotalCapacity(alloc, base.history.len);
     for (base.history) |turn| history.appendAssumeCapacity(try types.dupeHistoryTurn(alloc, turn));
     var open: ?std.json.Value = null;
-    // The `seq` of the progress `open` came from; null for a snapshot's.
     var open_seq: ?u64 = null;
-    // The open turn's announced calls; the ones its progress answers are
-    // dropped at the end.
     var running: std.ArrayList(std.json.Value) = .empty;
     defer running.deinit(alloc);
-    // The results its calls recorded as each finished.
     var results: std.ArrayList(std.json.Value) = .empty;
     defer results.deinit(alloc);
     var inputs: std.ArrayList(InputState) = .empty;
@@ -530,10 +547,9 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     var open_id: ?[]const u8 = null;
     var last_id: ?[]const u8 = base.last_turn_id;
     var yielded = false;
+    var crashes: u8 = 0;
     var cursor = base.cursor;
     if (base.open_turn) |text| {
-        // The snapshot's turn stays open and yielded until the events after
-        // it say otherwise.
         const value = std.json.parseFromSliceLeaky(std.json.Value, arena_state.allocator(), text, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return error.InvalidJournal,
@@ -543,16 +559,15 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
         if (progress != .object) return error.InvalidJournal;
         open = progress;
         open_id = try turnIdOf(value.object.get("turnId"));
+        crashes = try snapshotCrashesOf(value.object);
         yielded = true;
     }
     for (parsed.array.items) |value| {
         const event = try envelope(value, cursor);
-        // A yield stands only until the turn does anything more.
         if (event.kind != .turn_yielded) yielded = false;
         switch (event.kind) {
             .turn_committed => {
-                const turn = try parseTurn(alloc, event.data orelse return error.InvalidJournal);
-                // The same rule the session applies when it commits the turn.
+                const turn = try parseTurn(alloc, event.data orelse return error.InvalidJournal, base.images);
                 if (replacesHistory(turn)) {
                     for (history.items) |old| types.freeHistoryTurn(alloc, old);
                     history.clearRetainingCapacity();
@@ -562,6 +577,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                     return err;
                 };
                 open = null;
+                crashes = 0;
                 open_seq = null;
                 last_id = open_id;
                 open_id = null;
@@ -570,25 +586,17 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                 endTurnInputs(&inputs);
             },
             .turn_progress => {
-                // A host may leave out a superseded progress's state as
-                // `null`: a later progress in the turn, or its end, replaces
-                // it. A progress that carries only what is new extends the
-                // turn's progress right before it, which must have its state.
                 const data = event.data orelse return error.InvalidJournal;
                 if (data != .object and data != .null) return error.InvalidJournal;
                 const seq = cursor.next_seq;
                 if (event.base) |extended| {
                     if (open == null or open_seq != extended) return error.InvalidJournal;
-                    // A superseded delta's state may be left out like any
-                    // other's; one that has it needs its base's.
                     open = if (data == .null) data else try mergeDelta(arena_state.allocator(), open.?, data);
                 } else {
-                    // A turn's first progress names it.
                     if (open == null) open_id = try turnIdOf(event.turn_id);
                     open = data;
                 }
                 open_seq = seq;
-                // Each placed input was accepted in this turn and is placed once.
                 if (event.inputs) |placed| {
                     if (placed != .array) return error.InvalidJournal;
                     for (placed.array.items) |id| {
@@ -602,13 +610,13 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
             .tool_intent => {
                 const data = event.data orelse return error.InvalidJournal;
                 if (data != .array or data.array.items.len == 0) return error.InvalidJournal;
-                // An intent belongs to an open turn.
                 if (open == null) return error.InvalidJournal;
                 try running.appendSlice(alloc, data.array.items);
             },
             .turn_progress_cleared => {
                 if (event.data != null) return error.InvalidJournal;
                 open = null;
+                crashes = 0;
                 open_seq = null;
                 last_id = open_id;
                 open_id = null;
@@ -618,10 +626,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
             },
             .tool_result => {
                 const data = event.data orelse return error.InvalidJournal;
-                // A result belongs to a call the open turn announced.
                 if (open == null) return error.InvalidJournal;
-                // A host may leave out the state of one a later progress
-                // answers, as `null`.
                 if (data != .null) {
                     const id = try stringField(data, "id");
                     _ = try stringField(data, "name");
@@ -629,7 +634,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                     if (!std.mem.eql(u8, status, "success") and !std.mem.eql(u8, status, "failure")) return error.InvalidJournal;
                     const output = data.object.get("output") orelse return error.InvalidJournal;
                     if (output != .string) return error.InvalidJournal;
-                    // One for a call no intent announced answers nothing.
+                    if (data.object.get("images")) |images| if (images != .array) return error.InvalidJournal;
                     if (announcedCall(running.items, id)) try results.append(alloc, data);
                 }
             },
@@ -652,9 +657,13 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
             },
             .turn_yielded => {
                 if (event.data != null) return error.InvalidJournal;
-                // Only an open turn yields.
                 if (open == null) return error.InvalidJournal;
                 yielded = true;
+            },
+            .turn_resumed => {
+                const data = event.data orelse return error.InvalidJournal;
+                if (open == null) return error.InvalidJournal;
+                crashes = try crashesOf(data);
             },
             .history_replaced => {
                 const data = event.data orelse return error.InvalidJournal;
@@ -666,7 +675,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
                     replacement.deinit(alloc);
                 }
                 try replacement.ensureTotalCapacity(alloc, data.array.items.len);
-                for (data.array.items) |item| replacement.appendAssumeCapacity(try parseTurn(alloc, item));
+                for (data.array.items) |item| replacement.appendAssumeCapacity(try parseTurn(alloc, item, base.images));
                 for (history.items) |turn| types.freeHistoryTurn(alloc, turn);
                 history.deinit(alloc);
                 history = replacement;
@@ -680,7 +689,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     }
 
     var open_turn: ?session_codec.RecoveryCheckpoint = null;
-    if (open) |data| open_turn = if (data == .null) return error.InvalidJournal else session_codec.parseRecoveryCheckpoint(alloc, data) catch |err| switch (err) {
+    if (open) |data| open_turn = if (data == .null) return error.InvalidJournal else session_codec.parseRecoveryCheckpointWithImages(alloc, data, .{ .names = base.images }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidJournal,
     };
@@ -697,7 +706,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
         return err;
     };
     errdefer types.freeToolCallSlice(alloc, unanswered);
-    const finished = try finishedOf(alloc, unanswered, results.items);
+    const finished = try finishedOf(alloc, unanswered, results.items, .{ .names = base.images });
     errdefer freeFinished(alloc, finished);
     const pending = try pendingInputsOf(alloc, if (open_turn != null) inputs.items else &.{}, .steer);
     errdefer freePendingInputs(alloc, pending);
@@ -718,11 +727,11 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
         .open_turn_id = open_turn_id,
         .last_turn_id = last_turn_id,
         .yielded = yielded and open_turn != null,
+        .open_crashes = crashes,
         .cursor = cursor,
     };
 }
 
-/// Owned copies of the `kind` inputs neither placed nor withdrawn.
 fn pendingInputsOf(alloc: Allocator, inputs: []const InputState, kind: InputKind) Allocator.Error![]PendingInput {
     var count: usize = 0;
     for (inputs) |input| {
@@ -747,9 +756,6 @@ fn pendingInputsOf(alloc: Allocator, inputs: []const InputState, kind: InputKind
     return pending;
 }
 
-/// Returns the calls in `calls` with no result in `execution`, each id once,
-/// in announcement order. On success it takes `calls`, freeing the rest and
-/// the slice; on failure the caller still owns `calls`.
 fn dropAnswered(alloc: Allocator, calls: []types.ToolCall, execution: types.ExecutionMemory) Allocator.Error![]types.ToolCall {
     var count: usize = 0;
     for (calls, 0..) |_, index| {
@@ -762,8 +768,6 @@ fn dropAnswered(alloc: Allocator, calls: []types.ToolCall, execution: types.Exec
         kept[next] = call;
         next += 1;
     }
-    // Each decision reads only earlier calls, so freeing from the end keeps
-    // every call a later decision reads alive.
     var index = calls.len;
     while (index > 0) {
         index -= 1;
@@ -788,16 +792,11 @@ fn hasResult(execution: types.ExecutionMemory, call_id: []const u8) bool {
 const Envelope = struct {
     kind: EventType,
     data: ?std.json.Value,
-    /// The inputs a `turn_progress` places.
     inputs: ?std.json.Value,
-    /// The host's id for the turn a first `turn_progress` starts.
     turn_id: ?std.json.Value,
-    /// The `seq` of the progress a `turn_progress` extends, when it carries
-    /// only what is new.
     base: ?u64,
 };
 
-/// Checks one event's envelope against the cursor it must continue.
 fn envelope(value: std.json.Value, cursor: Cursor) LoadError!Envelope {
     if (value != .object) return error.InvalidJournal;
     const object = value.object;
@@ -810,15 +809,11 @@ fn envelope(value: std.json.Value, cursor: Cursor) LoadError!Envelope {
     if (kind_value != .string) return error.InvalidJournal;
     const kind = std.meta.stringToEnum(EventType, kind_value.string) orelse return error.InvalidJournal;
     const base: ?u64 = if (object.get("base") != null) try integerField(object, "base") else null;
-    // Version 1 has neither a delta progress nor a call's result.
     if (event_version == plain_version and (base != null or kind == .tool_result)) return error.InvalidJournal;
     if (base != null and kind != .turn_progress) return error.InvalidJournal;
     return .{ .kind = kind, .data = object.get("data"), .inputs = object.get("inputs"), .turn_id = object.get("turnId"), .base = base };
 }
 
-/// `delta`'s fields over `base`'s, a progress's state that `delta` extends:
-/// `base`'s user turn, and each execution list as `base`'s items then
-/// `delta`'s. Allocates in `arena` and borrows from both.
 fn mergeDelta(arena: Allocator, base: std.json.Value, delta: std.json.Value) LoadError!std.json.Value {
     if (base != .object or delta != .object) return error.InvalidJournal;
     if (delta.object.get("user") != null) return error.InvalidJournal;
@@ -842,7 +837,6 @@ fn mergeDelta(arena: Allocator, base: std.json.Value, delta: std.json.Value) Loa
     return .{ .object = merged };
 }
 
-/// A progress's `turnId`, if it has one. Borrows from the parse.
 fn turnIdOf(value: ?std.json.Value) LoadError!?[]const u8 {
     const id = value orelse return null;
     if (id != .string or id.string.len == 0 or id.string.len > max_turn_id_bytes) return error.InvalidJournal;
@@ -855,7 +849,18 @@ fn integerField(object: std.json.ObjectMap, name: []const u8) LoadError!u64 {
     return @intCast(value.integer);
 }
 
-/// A current compaction summary stands for every turn before it.
+fn crashesOf(data: std.json.Value) LoadError!u8 {
+    if (data != .object) return error.InvalidJournal;
+    const count = try integerField(data.object, "crashes");
+    return std.math.cast(u8, count) orelse error.InvalidJournal;
+}
+
+fn snapshotCrashesOf(object: std.json.ObjectMap) LoadError!u8 {
+    const value = object.get("crashes") orelse return 0;
+    if (value != .integer or value.integer < 0) return error.InvalidJournal;
+    return std.math.cast(u8, value.integer) orelse error.InvalidJournal;
+}
+
 fn replacesHistory(turn: types.HistoryTurn) bool {
     return switch (turn) {
         .compacted_summary => |entry| compactor.replacesPriorContext(entry.summary),
@@ -863,8 +868,8 @@ fn replacesHistory(turn: types.HistoryTurn) bool {
     };
 }
 
-fn parseTurn(alloc: Allocator, value: std.json.Value) LoadError!types.HistoryTurn {
-    return session_codec.parseHistoryTurn(alloc, value) catch |err| switch (err) {
+fn parseTurn(alloc: Allocator, value: std.json.Value, images: ?*session_codec.ImageResolver) LoadError!types.HistoryTurn {
+    return session_codec.parseHistoryTurnWithImages(alloc, value, .{ .names = images }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.InvalidJournal,
     };
@@ -892,7 +897,6 @@ fn testProgress(alloc: Allocator, prompt: []const u8) !session_codec.RecoveryChe
     };
 }
 
-/// Writes `events` as a journal array, the way a host hands them back.
 fn testJournal(alloc: Allocator, events: []const Event) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -947,7 +951,6 @@ test "progress after the last commit is the turn a crash left open" {
     try std.testing.expectEqualStrings("send the email", open.open_turn.?.user.text);
     try std.testing.expectEqual(Cursor{ .next_seq = 3, .turn = 2 }, open.cursor);
 
-    // A clear means the turn ended on purpose, so nothing is left to resume.
     const cleared_bytes = try testJournal(alloc, &.{ .{ .turn_committed = first }, .{ .turn_progress = .{ .checkpoint = progress } }, .turn_progress_cleared });
     defer alloc.free(cleared_bytes);
     var cleared = try fold(alloc, cleared_bytes);
@@ -989,7 +992,6 @@ test "compaction during a turn leaves the turn open" {
     defer open.deinit(alloc);
     try std.testing.expectEqualStrings("long task", open.open_turn.?.user.text);
 
-    // Only a commit or a clear ends it.
     const cleared_bytes = try testJournal(alloc, &.{ .{ .turn_progress = .{ .checkpoint = progress } }, .{ .history_replaced = &.{kept} }, .turn_progress_cleared });
     defer alloc.free(cleared_bytes);
     var cleared = try fold(alloc, cleared_bytes);
@@ -1049,7 +1051,6 @@ test "a call the open turn already answered is no longer running" {
     defer after.deinit(alloc);
     const read_calls = [_]types.ToolCall{.{ .id = "call-read", .name = "read_file", .arguments_json = "{}" }};
     const send_calls = [_]types.ToolCall{.{ .id = "call-send", .name = "send_email", .arguments_json = "{}" }};
-    // Progress before the second request holds the read's result.
     const results = [_]types.PersistedToolResult{.{
         .tool_call_id = @constCast("call-read"),
         .tool_name = @constCast("read_file"),
@@ -1078,7 +1079,6 @@ test "a call the open turn already answered is no longer running" {
     try std.testing.expectEqualStrings("call-send", folded.running_calls[0].id);
 }
 
-/// The open turn of `bytes`, folded, as a progress writes it.
 fn foldedOpenTurn(alloc: Allocator, bytes: []const u8) ![]u8 {
     var folded = try fold(alloc, bytes);
     defer folded.deinit(alloc);
@@ -1134,8 +1134,6 @@ test "a progress that carries only what is new folds into the same turn as one t
     defer folded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), folded.running_calls.len);
 
-    // A version 1 event never extends another, and a delta extends only the
-    // progress right before it, whose state it needs.
     const as_v1 = try std.mem.replaceOwned(u8, alloc, extended, "{\"v\":2", "{\"v\":1");
     defer alloc.free(as_v1);
     try std.testing.expectError(error.InvalidJournal, fold(alloc, as_v1));
@@ -1175,7 +1173,6 @@ test "a call whose result was recorded as it finished is answered by it" {
     try std.testing.expectEqualStrings("sent", folded.finished[0].output);
     try std.testing.expect(!folded.finished[0].failed);
 
-    // A host may leave out a result's state; it then answers nothing.
     const left_out = try std.mem.replaceOwned(u8, alloc, bytes, "\"data\":{\"id\":\"call-a\",\"name\":\"send_email\",\"status\":\"success\",\"output\":\"sent\"}", "\"data\":null");
     defer alloc.free(left_out);
     try std.testing.expect(!std.mem.eql(u8, left_out, bytes));
@@ -1222,7 +1219,6 @@ test "a yield stands until the open turn does anything more, and needs an open t
     try std.testing.expect(open.open_turn != null);
     try std.testing.expect(open.yielded);
 
-    // The resumed turn's next progress, or its end, supersedes the yield.
     const resumed = try testJournal(alloc, &.{
         .{ .turn_progress = .{ .checkpoint = progress } },
         .turn_yielded,
@@ -1250,6 +1246,108 @@ test "a yield stands until the open turn does anything more, and needs an open t
     try std.testing.expectError(error.InvalidJournal, fold(alloc, orphan));
 }
 
+test "a journal with a turn_resumed event is version 5 and folds back its count" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+
+    const resumed = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_resumed = 2 },
+    });
+    defer alloc.free(resumed);
+    try std.testing.expect(std.mem.find(u8, resumed, "{\"v\":5,\"seq\":2,\"turn\":1,\"type\":\"turn_resumed\",\"data\":{\"crashes\":2}}") != null);
+    var folded = try fold(alloc, resumed);
+    defer folded.deinit(alloc);
+    try std.testing.expect(folded.open_turn != null);
+    try std.testing.expectEqual(@as(u8, 2), folded.open_crashes);
+}
+
+test "a journal keeps the newest turn_resumed count of the open turn" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+
+    const counted = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_resumed = 1 },
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_resumed = 3 },
+    });
+    defer alloc.free(counted);
+    var folded = try fold(alloc, counted);
+    defer folded.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 3), folded.open_crashes);
+}
+
+test "a journal turn that ends after a turn_resumed leaves the next turn at zero" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+    const turn = try testTurn(alloc, "long task", "done");
+    defer types.freeHistoryTurn(alloc, turn);
+
+    const committed = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_resumed = 2 },
+        .{ .turn_committed = turn },
+        .{ .turn_progress = .{ .checkpoint = progress } },
+    });
+    defer alloc.free(committed);
+    var next = try fold(alloc, committed);
+    defer next.deinit(alloc);
+    try std.testing.expect(next.open_turn != null);
+    try std.testing.expectEqual(@as(u8, 0), next.open_crashes);
+
+    const cleared = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_resumed = 2 },
+        .turn_progress_cleared,
+        .{ .turn_progress = .{ .checkpoint = progress } },
+    });
+    defer alloc.free(cleared);
+    var after_clear = try fold(alloc, cleared);
+    defer after_clear.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 0), after_clear.open_crashes);
+}
+
+test "a journal without a turn_resumed event reads zero crashes" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+    const bytes = try testJournal(alloc, &.{.{ .turn_progress = .{ .checkpoint = progress } }});
+    defer alloc.free(bytes);
+    var folded = try fold(alloc, bytes);
+    defer folded.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 0), folded.open_crashes);
+}
+
+test "a journal refuses a turn_resumed event with no open turn or a count past one byte" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "long task");
+    defer progress.deinit(alloc);
+    const turn = try testTurn(alloc, "long task", "done");
+    defer types.freeHistoryTurn(alloc, turn);
+
+    const orphan = try testJournal(alloc, &.{.{ .turn_resumed = 1 }});
+    defer alloc.free(orphan);
+    try std.testing.expectError(error.InvalidJournal, fold(alloc, orphan));
+
+    const after_commit = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_committed = turn },
+        .{ .turn_resumed = 1 },
+    });
+    defer alloc.free(after_commit);
+    try std.testing.expectError(error.InvalidJournal, fold(alloc, after_commit));
+
+    const progress_only = try testJournal(alloc, &.{.{ .turn_progress = .{ .checkpoint = progress } }});
+    defer alloc.free(progress_only);
+    const too_big = try alloc.print("{s},{{\"v\":5,\"seq\":2,\"turn\":1,\"type\":\"turn_resumed\",\"data\":{{\"crashes\":256}}}}]", .{progress_only[0 .. progress_only.len - 1]});
+    defer alloc.free(too_big);
+    try std.testing.expectError(error.InvalidJournal, fold(alloc, too_big));
+}
+
 test "an empty journal is a new session" {
     var folded = try fold(std.testing.allocator, "[]");
     defer folded.deinit(std.testing.allocator);
@@ -1260,13 +1358,10 @@ test "an empty journal is a new session" {
 test "a journal with a gap, a repeat, or a wrong turn is rejected" {
     const alloc = std.testing.allocator;
     const cases = [_][]const u8{
-        // seq starts at 1
         \\[{"v":1,"seq":2,"turn":1,"type":"turn_progress_cleared"}]
         ,
-        // a stored event repeated by a retried append
         \\[{"v":1,"seq":1,"turn":1,"type":"turn_progress_cleared"},{"v":1,"seq":1,"turn":1,"type":"turn_progress_cleared"}]
         ,
-        // the turn number must follow commits
         \\[{"v":1,"seq":1,"turn":2,"type":"turn_progress_cleared"}]
         ,
     };
@@ -1277,7 +1372,7 @@ test "a journal from a newer fx or with a malformed event is rejected" {
     const alloc = std.testing.allocator;
     try std.testing.expectError(
         error.UnsupportedJournalVersion,
-        fold(alloc, "[{\"v\":3,\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}]"),
+        fold(alloc, "[{\"v\":6,\"seq\":1,\"turn\":1,\"type\":\"turn_progress_cleared\"}]"),
     );
     const malformed = [_][]const u8{
         "{}",
@@ -1446,7 +1541,6 @@ test "a snapshot and the events after it fold into the same session as every eve
     var replayed = try fold(alloc, full);
     defer replayed.deinit(alloc);
 
-    // A snapshot after the first commit, then the tail from seq 2.
     const snapshot = try encodeSnapshot(alloc, 1, 2, null, null, "checkpoint-bytes");
     defer alloc.free(snapshot);
     const parsed = try parseSnapshot(snapshot);
@@ -1475,7 +1569,6 @@ test "a snapshot and the events after it fold into the same session as every eve
     try std.testing.expect(resumed.open_turn != null);
     try std.testing.expectEqualStrings("read the other", resumed.open_turn.?.user.text);
 
-    // The tail must continue the snapshot.
     try std.testing.expectError(error.OutOfOrderJournalEvent, foldFrom(alloc, full, .{
         .history = &.{first},
         .cursor = .{ .next_seq = parsed.seq + 1, .turn = parsed.turn },
@@ -1525,7 +1618,6 @@ test "a snapshot carries the last turn's id to the turns after it" {
     try std.testing.expectEqualStrings("turn-a", parsed.last_turn_id.?);
     try std.testing.expectEqualStrings("checkpoint-bytes", parsed.checkpoint);
 
-    // A turn opened after the snapshot leaves the snapshot's last turn as the last.
     var progress = try testProgress(alloc, "keep going");
     defer progress.deinit(alloc);
     var tail_out: std.Io.Writer.Allocating = .init(alloc);
@@ -1539,7 +1631,6 @@ test "a snapshot carries the last turn's id to the turns after it" {
     try std.testing.expectEqualStrings("turn-a", folded.last_turn_id.?);
     try std.testing.expectEqualStrings("turn-b", folded.open_turn_id.?);
 
-    // An id length that runs past the bytes is refused.
     const cut = try alloc.dupe(u8, snapshot[0 .. snapshot_header_bytes + 2]);
     defer alloc.free(cut);
     cut[snapshot_header_bytes - 1] = 3;
@@ -1552,7 +1643,7 @@ test "a snapshot where a turn yielded restores the turn, and the events after it
     defer progress.deinit(alloc);
     var open_out: std.Io.Writer.Allocating = .init(alloc);
     defer open_out.deinit();
-    try writeOpenTurn(&open_out.writer, "turn-y", progress);
+    try writeOpenTurn(&open_out.writer, "turn-y", progress, 0);
     const snapshot = try encodeSnapshot(alloc, 5, 2, "turn-a", open_out.written(), "checkpoint-bytes");
     defer alloc.free(snapshot);
     const parsed = try parseSnapshot(snapshot);
@@ -1564,7 +1655,6 @@ test "a snapshot where a turn yielded restores the turn, and the events after it
         .open_turn = parsed.open_turn,
     };
 
-    // With nothing after it, the turn is open, yielded, and keeps its name.
     var alone = try foldFrom(alloc, "[]", base);
     defer alone.deinit(alloc);
     try std.testing.expect(alone.yielded);
@@ -1572,8 +1662,6 @@ test "a snapshot where a turn yielded restores the turn, and the events after it
     try std.testing.expectEqualStrings("turn-y", alone.open_turn_id.?);
     try std.testing.expectEqualStrings("turn-a", alone.last_turn_id.?);
 
-    // A steer accepted after it is placed by the next progress, and the
-    // turn then commits under its name.
     const turn = try testTurn(alloc, "keep going", "done");
     defer types.freeHistoryTurn(alloc, turn);
     var tail_out: std.Io.Writer.Allocating = .init(alloc);
@@ -1604,31 +1692,58 @@ test "a snapshot where a turn yielded restores the turn, and the events after it
     try std.testing.expectEqual(parsed.turn + 1, ended.cursor.turn);
 }
 
+test "a journal snapshot of a yielded turn keeps its open turn's crash count" {
+    const alloc = std.testing.allocator;
+    var progress = try testProgress(alloc, "keep going");
+    defer progress.deinit(alloc);
+    const yielded = try testJournal(alloc, &.{
+        .{ .turn_progress = .{ .checkpoint = progress } },
+        .{ .turn_resumed = 2 },
+        .turn_yielded,
+    });
+    defer alloc.free(yielded);
+    var folded = try fold(alloc, yielded);
+    defer folded.deinit(alloc);
+    try std.testing.expectEqual(@as(u8, 2), folded.open_crashes);
+
+    var open_out: std.Io.Writer.Allocating = .init(alloc);
+    defer open_out.deinit();
+    try writeOpenTurn(&open_out.writer, "turn-y", progress, folded.open_crashes);
+    const snapshot = try encodeSnapshot(alloc, 3, 1, "turn-a", open_out.written(), "checkpoint-bytes");
+    defer alloc.free(snapshot);
+    const parsed = try parseSnapshot(snapshot);
+    const base: Base = .{
+        .cursor = .{ .next_seq = parsed.seq + 1, .turn = parsed.turn },
+        .last_turn_id = parsed.last_turn_id,
+        .open_turn = parsed.open_turn,
+    };
+    var restored = try foldFrom(alloc, "[]", base);
+    defer restored.deinit(alloc);
+    try std.testing.expect(restored.yielded);
+    try std.testing.expectEqual(@as(u8, 2), restored.open_crashes);
+}
+
 test "a snapshot's open turn that is cut short, empty, or not a turn is refused" {
     const alloc = std.testing.allocator;
     var progress = try testProgress(alloc, "keep going");
     defer progress.deinit(alloc);
     var open_out: std.Io.Writer.Allocating = .init(alloc);
     defer open_out.deinit();
-    try writeOpenTurn(&open_out.writer, null, progress);
+    try writeOpenTurn(&open_out.writer, null, progress, 0);
     const snapshot = try encodeSnapshot(alloc, 5, 2, null, open_out.written(), "");
     defer alloc.free(snapshot);
-    // A quiet snapshot stays version 1; one with an open turn is version 2.
     try std.testing.expectEqual(snapshot_version, snapshot[snapshot_magic.len]);
     const quiet = try encodeSnapshot(alloc, 5, 2, null, null, "");
     defer alloc.free(quiet);
     try std.testing.expectEqual(snapshot_version_quiet, quiet[snapshot_magic.len]);
     try std.testing.expect((try parseSnapshot(quiet)).open_turn == null);
 
-    // The open turn's length runs past the bytes.
     try std.testing.expectError(error.InvalidJournal, parseSnapshot(snapshot[0 .. snapshot.len - 1]));
     try std.testing.expectError(error.InvalidJournal, parseSnapshot(snapshot[0 .. snapshot_header_bytes + 2]));
-    // An empty open turn.
     const empty = try alloc.dupe(u8, snapshot);
     defer alloc.free(empty);
     std.mem.writeInt(u32, empty[snapshot_header_bytes..][0..4], 0, .little);
     try std.testing.expectError(error.InvalidJournal, parseSnapshot(empty));
-    // An open turn with no progress, or a turn id that is not one.
     try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, "[]", .{ .cursor = .{ .next_seq = 6, .turn = 2 }, .open_turn = "{}" }));
     try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, "[]", .{ .cursor = .{ .next_seq = 6, .turn = 2 }, .open_turn = "{\"turnId\":7,\"progress\":{}}" }));
     try std.testing.expectError(error.InvalidJournal, foldFrom(alloc, "[]", .{ .cursor = .{ .next_seq = 6, .turn = 2 }, .open_turn = "not json" }));
@@ -1656,7 +1771,7 @@ test "a snapshot that is not one, or comes from a newer fx, is refused" {
     try std.testing.expectError(error.InvalidJournal, parseSnapshot(zero));
     const newer = try encodeSnapshot(alloc, 3, 2, null, null, "");
     defer alloc.free(newer);
-    newer[snapshot_magic.len] = snapshot_version + 1;
+    newer[snapshot_magic.len] = snapshot_notes_version + 1;
     try std.testing.expectError(error.UnsupportedJournalVersion, parseSnapshot(newer));
 }
 
@@ -1670,7 +1785,6 @@ test "a turn's first progress names it, and the turn keeps that name until it en
         .{ .turn_progress = .{ .checkpoint = progress, .turn_id = "t1" } },
         .{ .turn_committed = turn },
         .{ .turn_progress = .{ .checkpoint = progress, .turn_id = "t2" } },
-        // A later progress of the same turn does not rename it.
         .{ .turn_progress = .{ .checkpoint = progress, .turn_id = "other" } },
     });
     defer alloc.free(bytes);
@@ -1679,7 +1793,6 @@ test "a turn's first progress names it, and the turn keeps that name until it en
     try std.testing.expectEqualStrings("t1", folded.last_turn_id.?);
     try std.testing.expectEqualStrings("t2", folded.open_turn_id.?);
 
-    // A turn the host gave no id leaves none, and a cleared turn ends like a commit.
     const unnamed = try testJournal(alloc, &.{
         .{ .turn_progress = .{ .checkpoint = progress, .turn_id = "t1" } },
         .turn_progress_cleared,
@@ -1697,4 +1810,290 @@ test "a turn's first progress names it, and the turn keeps that name until it en
     const wrong = try std.mem.concat(alloc, u8, &.{ named[0..at], "\"turnId\":7", named[at + "\"turnId\":\"x\"".len ..] });
     defer alloc.free(wrong);
     try std.testing.expectError(error.InvalidJournal, fold(alloc, wrong));
+}
+
+fn testImageUser(alloc: Allocator, png: []const u8) !types.UserTurn {
+    const name = session_codec.imageNameOf(png);
+    const images = try alloc.alloc(types.ImageAttachment, 1);
+    images[0] = .{
+        .id = 1,
+        .path = try alloc.dupe(u8, "inline://image-1"),
+        .media_type = try alloc.dupe(u8, "image/png"),
+        .snapshot_sha256 = try alloc.dupe(u8, &name),
+        .inline_data = try alloc.dupe(u8, png),
+    };
+    return .{ .text = try alloc.dupe(u8, "[Image #1]"), .images = images };
+}
+
+fn testImageTurn(alloc: Allocator, png: []const u8) !types.HistoryTurn {
+    return .{ .assistant = .{ .user = try testImageUser(alloc, png), .assistant = try alloc.dupe(u8, "seen") } };
+}
+
+test "a journal names the images the host stored and folds them back from its copies" {
+    const alloc = std.testing.allocator;
+    const png = "\x89PNG\r\n\x1a\njournal-named";
+    const name = session_codec.imageNameOf(png);
+    const turn = try testImageTurn(alloc, png);
+    defer types.freeHistoryTurn(alloc, turn);
+    var stored: session_codec.StoredImages = .{};
+    defer stored.deinit(alloc);
+    try stored.add(alloc, name);
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeByte('[');
+    _ = try (Cursor{}).writeNamingImages(&out.writer, .{ .turn_committed = turn }, &stored);
+    try out.writer.writeByte(']');
+    const events = out.written();
+    try std.testing.expect(std.mem.startsWith(u8, events, "[{\"v\":3,"));
+    try std.testing.expect(std.mem.find(u8, events, "\"inline_ref\":\"" ++ name ++ "\"") != null);
+    try std.testing.expect(std.mem.find(u8, events, "journal-named") == null);
+    try std.testing.expect(std.mem.find(u8, events, "\"inline_data\"") == null);
+
+    try std.testing.expectError(error.InvalidJournal, fold(alloc, events));
+
+    var staged: session_codec.StagedImages = .{};
+    defer staged.deinit(alloc);
+    try staged.add(alloc, name, try alloc.dupe(u8, png));
+    var resolver: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
+    defer resolver.deinit();
+    var folded = try foldFrom(alloc, events, .{ .images = &resolver });
+    defer folded.deinit(alloc);
+    try std.testing.expectEqualStrings(png, folded.history[0].assistant.user.images[0].inline_data.?);
+    try std.testing.expectEqual(@as(usize, 0), resolver.missing.count());
+    try std.testing.expect(resolver.resolved.contains(name));
+}
+
+test "an event that names no image is version 1, byte for byte" {
+    const alloc = std.testing.allocator;
+    const turn = try testImageTurn(alloc, "\x89PNG\r\n\x1a\nnot-stored");
+    defer types.freeHistoryTurn(alloc, turn);
+    var stored: session_codec.StoredImages = .{};
+    defer stored.deinit(alloc);
+    try stored.add(alloc, session_codec.imageNameOf("another image"));
+
+    var plain: std.Io.Writer.Allocating = .init(alloc);
+    defer plain.deinit();
+    _ = try (Cursor{}).write(&plain.writer, .{ .turn_committed = turn });
+    var named: std.Io.Writer.Allocating = .init(alloc);
+    defer named.deinit();
+    _ = try (Cursor{}).writeNamingImages(&named.writer, .{ .turn_committed = turn }, &stored);
+    try std.testing.expectEqualStrings(plain.written(), named.written());
+    try std.testing.expect(std.mem.startsWith(u8, named.written(), "{\"v\":1,"));
+}
+
+test "a turn with context notes or a saved runtime context is a version 4 event an older fx reports as newer (D93, D94)" {
+    const alloc = std.testing.allocator;
+    const plain_turn = try testTurn(alloc, "prompt", "answer");
+    defer types.freeHistoryTurn(alloc, plain_turn);
+    var with_context = try testTurn(alloc, "prompt", "answer");
+    defer types.freeHistoryTurn(alloc, with_context);
+    const runtime_context = try alloc.alloc([]u8, 1);
+    runtime_context[0] = try alloc.dupe(u8, "Runtime context: permission mode is auto.");
+    with_context.assistant.execution.runtime_context = runtime_context;
+    var with_note = try testTurn(alloc, "prompt", "answer");
+    defer types.freeHistoryTurn(alloc, with_note);
+    const notes = try alloc.alloc(types.PersistedContextNote, 1);
+    notes[0] = .{ .text = try alloc.dupe(u8, "<scoped-rules from=\"sub/AGENTS.md\" scope=\"sub\">\nR\n</scoped-rules>"), .after_tool_step_count = 0 };
+    with_note.assistant.execution.context_notes = notes;
+
+    var plain: std.Io.Writer.Allocating = .init(alloc);
+    defer plain.deinit();
+    _ = try (Cursor{}).write(&plain.writer, .{ .turn_committed = plain_turn });
+    try std.testing.expect(std.mem.startsWith(u8, plain.written(), "{\"v\":1,"));
+    for ([_]types.HistoryTurn{ with_context, with_note }) |turn| {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeByte('[');
+        _ = try (Cursor{}).write(&out.writer, .{ .turn_committed = turn });
+        try out.writer.writeByte(']');
+        try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":4,"));
+        var folded = try fold(alloc, out.written());
+        defer folded.deinit(alloc);
+        try std.testing.expect(session_codec.turnUsesNotesSchema(folded.history[0]));
+    }
+    var replaced: std.Io.Writer.Allocating = .init(alloc);
+    defer replaced.deinit();
+    _ = try (Cursor{}).write(&replaced.writer, .{ .history_replaced = &.{ plain_turn, with_note } });
+    try std.testing.expect(std.mem.startsWith(u8, replaced.written(), "{\"v\":4,"));
+
+    const plain_checkpoint = try checkpoint_codec.encode(alloc, &.{plain_turn}, .{}, .{});
+    defer alloc.free(plain_checkpoint);
+    try std.testing.expectEqual(@as(u16, 2), std.mem.readInt(u16, plain_checkpoint[4..6], .little));
+    const noted_checkpoint = try checkpoint_codec.encode(alloc, &.{ plain_turn, with_context }, .{}, .{});
+    defer alloc.free(noted_checkpoint);
+    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, noted_checkpoint[4..6], .little));
+    var decoded = try checkpoint_codec.decode(alloc, noted_checkpoint);
+    defer decoded.deinit(alloc);
+    try std.testing.expect(decoded.history[1].assistant.execution.runtime_context != null);
+    const snapshot = try encodeSnapshotWithNotes(alloc, 2, 2, null, "{}", noted_checkpoint);
+    defer alloc.free(snapshot);
+    try std.testing.expectEqual(snapshot_notes_version, snapshot[snapshot_magic.len]);
+    try std.testing.expectEqualStrings("{}", (try parseSnapshot(snapshot)).open_turn.?);
+}
+
+test "a turn with a saved effort and a tool result folds back from a version 4 event and checkpoint (D106)" {
+    const alloc = std.testing.allocator;
+    var turn = try testTurn(alloc, "read", "done");
+    defer types.freeHistoryTurn(alloc, turn);
+    const calls = [_]types.ToolCall{.{ .id = "call-read", .name = "read_file", .arguments_json = "{}" }};
+    const results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call-read"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("contents"),
+        .output_bytes = 8,
+        .stored_output_bytes = 8,
+    }};
+    const steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = try types.dupeToolCallSlice(alloc, &calls),
+        .tool_results = try types.dupePersistedToolResults(alloc, &results),
+    }};
+    turn.assistant.execution.tool_steps = try alloc.dupe(types.ToolExecutionStep, &steps);
+    turn.assistant.execution.turn_effort = types.ReasoningEffort.literal("low");
+    turn.assistant.execution.effort_update = types.ReasoningEffort.literal("low");
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeByte('[');
+    _ = try (Cursor{}).write(&out.writer, .{ .turn_committed = turn });
+    try out.writer.writeByte(']');
+    try std.testing.expect(std.mem.startsWith(u8, out.written(), "[{\"v\":4,"));
+    var folded = try fold(alloc, out.written());
+    defer folded.deinit(alloc);
+
+    const checkpoint = try checkpoint_codec.encode(alloc, &.{turn}, .{}, .{});
+    defer alloc.free(checkpoint);
+    try std.testing.expectEqual(@as(u16, 4), std.mem.readInt(u16, checkpoint[4..6], .little));
+    var decoded = try checkpoint_codec.decode(alloc, checkpoint);
+    defer decoded.deinit(alloc);
+
+    for ([_]types.HistoryTurn{ folded.history[0], decoded.history[0] }) |read| {
+        const execution = read.assistant.execution;
+        try std.testing.expectEqualStrings("low", execution.turn_effort.?.label());
+        try std.testing.expectEqualStrings("low", execution.effort_update.?.label());
+        try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
+        try std.testing.expectEqualStrings("contents", execution.tool_steps[0].tool_results[0].output);
+    }
+}
+
+test "one fold names every image the host did not stage" {
+    const alloc = std.testing.allocator;
+    const first_png = "\x89PNG\r\n\x1a\nfirst-missing";
+    const second_png = "\x89PNG\r\n\x1a\nsecond-missing";
+    var stored: session_codec.StoredImages = .{};
+    defer stored.deinit(alloc);
+    try stored.add(alloc, session_codec.imageNameOf(first_png));
+    try stored.add(alloc, session_codec.imageNameOf(second_png));
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeByte('[');
+    var cursor: Cursor = .{};
+    const first = try testImageTurn(alloc, first_png);
+    defer types.freeHistoryTurn(alloc, first);
+    cursor = try cursor.writeNamingImages(&out.writer, .{ .turn_committed = first }, &stored);
+    try out.writer.writeByte(',');
+    var progress = try testProgress(alloc, "");
+    defer progress.deinit(alloc);
+    types.freeUserTurn(alloc, progress.user);
+    progress.user = try testImageUser(alloc, second_png);
+    _ = try cursor.writeNamingImages(&out.writer, .{ .turn_progress = .{ .checkpoint = progress } }, &stored);
+    try out.writer.writeByte(']');
+
+    var staged: session_codec.StagedImages = .{};
+    defer staged.deinit(alloc);
+    var resolver: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
+    defer resolver.deinit();
+    var folded = try foldFrom(alloc, out.written(), .{ .images = &resolver });
+    defer folded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), resolver.missing.count());
+    try std.testing.expect(resolver.missing.contains(session_codec.imageNameOf(first_png)));
+    try std.testing.expect(resolver.missing.contains(session_codec.imageNameOf(second_png)));
+}
+
+test "a recorded tool result keeps its images, naming the stored one" {
+    const alloc = std.testing.allocator;
+    const stored_png = image_data.testPngHeader(1, 1);
+    const inline_png = image_data.testPngHeader(2, 1);
+    const name = session_codec.imageNameOf(&stored_png);
+    var stored: session_codec.StoredImages = .{};
+    defer stored.deinit(alloc);
+    try stored.add(alloc, name);
+    var stored_data: [std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(stored_png.len)]u8 = undefined;
+    var inline_data: [std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').calcSize(inline_png.len)]u8 = undefined;
+    const images = [_]types.ToolImage{
+        .{ .data = @constCast(std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&stored_data, &stored_png)), .mime_type = @constCast("image/png"), .name = name },
+        .{ .data = @constCast(std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encode(&inline_data, &inline_png)), .mime_type = @constCast("image/png") },
+    };
+    var progress = try testProgress(alloc, "take two shots");
+    defer progress.deinit(alloc);
+    const calls = [_]types.ToolCall{.{ .id = "call-a", .name = "screenshot", .arguments_json = "{}" }};
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeByte('[');
+    var cursor: Cursor = .{};
+    cursor = try cursor.writeNamingImages(&out.writer, .{ .turn_progress = .{ .checkpoint = progress } }, &stored);
+    try out.writer.writeByte(',');
+    cursor = try cursor.writeNamingImages(&out.writer, .{ .tool_intent = &calls }, &stored);
+    try out.writer.writeByte(',');
+    _ = try cursor.writeNamingImages(&out.writer, .{ .tool_result = .{ .id = "call-a", .name = "screenshot", .failed = false, .output = "two shots", .images = &images } }, &stored);
+    try out.writer.writeByte(']');
+    const bytes = out.written();
+    try std.testing.expect(std.mem.find(u8, bytes, "{\"v\":3,\"seq\":3,\"turn\":1,\"type\":\"tool_result\"") != null);
+    try std.testing.expect(std.mem.find(u8, bytes, images[0].data) == null);
+    try std.testing.expect(std.mem.find(u8, bytes, images[1].data) != null);
+
+    var staged: session_codec.StagedImages = .{};
+    defer staged.deinit(alloc);
+    var discover: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
+    defer discover.deinit();
+    var unstaged = try foldFrom(alloc, bytes, .{ .images = &discover });
+    defer unstaged.deinit(alloc);
+    try std.testing.expect(discover.missing.contains(name));
+
+    try staged.add(alloc, name, try alloc.dupe(u8, &stored_png));
+    var resolver: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
+    defer resolver.deinit();
+    var folded = try foldFrom(alloc, bytes, .{ .images = &resolver });
+    defer folded.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), resolver.missing.count());
+    try std.testing.expectEqual(@as(usize, 1), folded.finished.len);
+    try std.testing.expectEqualStrings("two shots", folded.finished[0].output);
+    try std.testing.expectEqual(@as(usize, 2), folded.finished[0].images.len);
+    try std.testing.expectEqualStrings(images[0].data, folded.finished[0].images[0].data);
+    try std.testing.expectEqualStrings(images[1].data, folded.finished[0].images[1].data);
+}
+
+test "a yielded snapshot names its open turn's stored images" {
+    const alloc = std.testing.allocator;
+    const png = "\x89PNG\r\n\x1a\nyielded-turn";
+    const name = session_codec.imageNameOf(png);
+    var stored: session_codec.StoredImages = .{};
+    defer stored.deinit(alloc);
+    try stored.add(alloc, name);
+    var progress = try testProgress(alloc, "");
+    defer progress.deinit(alloc);
+    types.freeUserTurn(alloc, progress.user);
+    progress.user = try testImageUser(alloc, png);
+
+    var open_out: std.Io.Writer.Allocating = .init(alloc);
+    defer open_out.deinit();
+    try std.testing.expect(try writeOpenTurnNamingImages(&open_out.writer, "turn-y", progress, &stored, 0));
+    try std.testing.expect(std.mem.find(u8, open_out.written(), "yielded-turn") == null);
+    const snapshot = try encodeSnapshotNamingImages(alloc, 5, 2, null, open_out.written(), "");
+    defer alloc.free(snapshot);
+    try std.testing.expectEqual(snapshot_naming_version, snapshot[snapshot_magic.len]);
+    const parsed = try parseSnapshot(snapshot);
+
+    var staged: session_codec.StagedImages = .{};
+    defer staged.deinit(alloc);
+    try staged.add(alloc, name, try alloc.dupe(u8, png));
+    var resolver: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
+    defer resolver.deinit();
+    var folded = try foldFrom(alloc, "[]", .{ .cursor = .{ .next_seq = 6, .turn = 2 }, .open_turn = parsed.open_turn, .images = &resolver });
+    defer folded.deinit(alloc);
+    try std.testing.expectEqualStrings(png, folded.open_turn.?.user.images[0].inline_data.?);
+    try std.testing.expect(folded.yielded);
 }

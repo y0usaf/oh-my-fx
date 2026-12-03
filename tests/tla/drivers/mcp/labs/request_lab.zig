@@ -1,17 +1,7 @@
-//! U02 lab: drives the real request core with a seeded random event stream and
-//! writes its trace, so the Bun driver can have TLC check the core against
-//! spec/Request.tla before any transport exists. Dev only; never moves into fx.
-//!
-//! Usage: request_lab <trace-path> [--seed N] [--steps N] [--slots N]
-//!                    [--plant-bug late-delivery]
-//!
-//! `--plant-bug late-delivery` is a known-bad control: when a late response
-//! arrives, the lab reports the core as having delivered it a second time.
 
 const std = @import("std");
 const mcp = @import("mcp");
 
-/// Trace code is compiled in.
 pub const mcpv2_trace = true;
 const request = mcp.core.request;
 
@@ -45,8 +35,6 @@ fn parseOptions(args: []const [:0]const u8) !Options {
     return options;
 }
 
-/// Picks the next event. Ids range over every issued id plus one unknown, so
-/// late, duplicate, and unknown-id messages all occur.
 fn nextEvent(random: std.Random, table: *const request.Table, sent_initialize: bool) request.Event {
     const id = random.intRangeAtMost(request.Id, 1, table.next_id);
     return switch (random.uintLessThan(u8, 10)) {
@@ -87,7 +75,6 @@ pub fn main(init: std.process.Init) !void {
         const event = nextEvent(random, &table, sent_initialize);
         var out: request.Output = .{};
         table.step(event, &out) catch |err| switch (err) {
-            // Refused steps change nothing and have no model action.
             error.TooManyInFlight, error.InitializeNotCancellable => continue,
             error.IdsExhausted => return err,
         };

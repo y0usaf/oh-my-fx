@@ -1,4 +1,5 @@
 const std = @import("std");
+const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const command_output_content = @import("../tooling/command_output_content.zig");
 const io_mod = @import("../shared/io.zig");
@@ -61,7 +62,6 @@ fn decodeFrameHeader(header: []const u8) !DecodedFrameHeader {
 const ReplayFile = union(enum) {
     saved: session_child_store.ManagedFile,
     ephemeral: std.Io.File,
-    /// A v2 session's kept replay: its blob's read-only file (D44, D49).
     blob: std.Io.File,
 
     fn deinit(self: *ReplayFile) void {
@@ -138,7 +138,7 @@ fn readFileRangeInto(file: std.Io.File, start: u64, out: []u8) !usize {
 pub const EphemeralStore = struct {
     alloc: Allocator,
     temp_dir: []const u8,
-    files: std.StringHashMapUnmanaged(std.Io.File) = .empty,
+    files: collections.StringArrayMap(std.Io.File) = .empty,
     mutex: std.Io.Mutex = .init,
 
     pub fn init(alloc: Allocator) EphemeralStore {
@@ -211,8 +211,6 @@ pub const EphemeralStore = struct {
     }
 };
 
-/// A private temporary file in `temp_dir`, open for reading and writing and
-/// already unlinked, so it goes when its last handle closes.
 fn createUnlinkedFile(alloc: Allocator, temp_dir: []const u8, stem: []const u8) !std.Io.File {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
         return error.EphemeralReplayUnavailable;
@@ -235,8 +233,6 @@ fn createUnlinkedFile(alloc: Allocator, temp_dir: []const u8, stem: []const u8) 
     return file;
 }
 
-/// Where a v2 session's capture spools while its command runs: outside the
-/// session, as the ephemeral store's spools are (D44).
 const blob_spool_dir = "/tmp";
 
 fn duplicateFile(file: std.Io.File) !std.Io.File {
@@ -254,8 +250,6 @@ fn duplicateFile(file: std.Io.File) !std.Io.File {
 const ReplayBacking = union(enum) {
     saved: *session_child_store.SessionChildCapability,
     ephemeral: *EphemeralStore,
-    /// A v2 session: the capture spools to an unlinked temporary file and
-    /// becomes the session's blob when kept (D44).
     blobs: *session_child_store.SessionChildCapability,
 
     fn of(capability: *session_child_store.SessionChildCapability) ReplayBacking {
@@ -263,10 +257,11 @@ const ReplayBacking = union(enum) {
     }
 };
 
-/// A v2 session's replay handle: `fx-command-replay-`, the name of its
-/// blob, and `.bin` (D44). Caller owns.
 fn blobReplayHandle(alloc: Allocator, hash: session_child_store.Blobs.Hash) ![]u8 {
-    return std.mem.concat(alloc, u8, &.{ "fx-command-replay-", &hash, ".bin" });
+    var run_id: [6]u8 = undefined;
+    try std.Io.randomSecure(io_mod.getIo(), &run_id);
+    const run_hex = std.fmt.bytesToHex(run_id, .lower);
+    return std.mem.concat(alloc, u8, &.{ "fx-command-replay-", &run_hex, "-", &hash, ".bin" });
 }
 
 const OpenSpool = struct {
@@ -296,8 +291,6 @@ const CaptureState = union(enum) {
     consumed,
 };
 
-/// Arena-lived single-owner handoff. The pointer may be copied with a tool
-/// result, but state transitions consume storage at most once.
 pub const Capture = struct {
     inline_limit: usize,
     comparison_limit: usize,
@@ -346,8 +339,6 @@ pub const Capture = struct {
         return self.capture_policy;
     }
 
-    /// Records bytes only after the downstream callback accepted them.
-    /// Storage failures degrade replay without changing command execution.
     pub fn appendAccepted(
         self: *Capture,
         alloc: Allocator,
@@ -363,8 +354,6 @@ pub const Capture = struct {
         self.updateDigest(stream, bytes);
     }
 
-    /// Records required command output. Any storage failure becomes visible so
-    /// the execution owner can stop the command instead of losing later bytes.
     pub fn appendAcceptedRequired(
         self: *Capture,
         alloc: Allocator,
@@ -490,7 +479,6 @@ pub const Capture = struct {
         }
     }
 
-    /// Closes and synchronizes any spool before the capture leaves tool runtime.
     pub fn seal(self: *Capture, alloc: Allocator) void {
         self.sealFallible(alloc) catch |err| self.makeUnavailable(alloc, err);
     }
@@ -515,10 +503,6 @@ pub const Capture = struct {
         return self.comparison_limit;
     }
 
-    /// Returns a canonical comparison view only when accepted payload stays
-    /// within the route's bounded ordinary-result limit. Inline capture still
-    /// never exceeds `inline_limit`; a route may compare a larger private spool
-    /// when its executor can return more bytes in an ordinary exact result.
     pub fn canonicalizeForComparison(
         self: *Capture,
         alloc: Allocator,
@@ -611,8 +595,6 @@ pub const Capture = struct {
         return output;
     }
 
-    /// Stages a durable descriptor in result memory. The capture remains the
-    /// cleanup owner until the caller publishes that memory successfully.
     pub fn retain(
         self: *Capture,
         alloc: Allocator,
@@ -649,8 +631,6 @@ pub const Capture = struct {
         };
     }
 
-    /// Retains required replay as one durable descriptor. The caller receives
-    /// a borrowed view and the capture remains the cleanup owner until handoff.
     pub fn retainRequired(
         self: *Capture,
         alloc: Allocator,
@@ -690,7 +670,6 @@ pub const Capture = struct {
     ) !OwnedDescriptor {
         const backing = self.backing orelse return error.ReplayStoreUnavailable;
         if (backing == .blobs) {
-            // Already whole in memory: the blob needs no spool.
             const hash = try backing.blobs.putBlob(buffered.items);
             const handle = try blobReplayHandle(alloc, hash);
             const framed_bytes = buffered.items.len;
@@ -728,8 +707,6 @@ pub const Capture = struct {
         const backing = self.backing orelse return error.ReplayStoreUnavailable;
         if (backing == .ephemeral) return;
         if (backing == .blobs) {
-            // The spool's bytes become the blob, copied from the file; the
-            // capture hashed the same bytes as it wrote them.
             const hash = try backing.blobs.putBlobFile(spool.file.ephemeral, spool.framed_bytes);
             const expected = std.fmt.bytesToHex(digest, .lower);
             std.debug.assert(std.mem.eql(u8, &expected, &hash));
@@ -764,7 +741,6 @@ pub const Capture = struct {
         spool.handle = target_handle;
     }
 
-    /// Deletes a capture before result memory is staged. Safe to invoke repeatedly.
     pub fn abort(self: *Capture, alloc: Allocator) void {
         switch (self.state) {
             .buffered => |*buffered| buffered.deinit(alloc),
@@ -784,8 +760,6 @@ pub const Capture = struct {
         self.state = .consumed;
     }
 
-    /// Deletes a capture even when `retain` already staged its descriptor.
-    /// Callers use this to roll back a failed result-memory publication.
     pub fn discard(self: *Capture, alloc: Allocator) void {
         switch (self.state) {
             .retained => |descriptor| {
@@ -799,8 +773,6 @@ pub const Capture = struct {
         }
     }
 
-    /// Releases retained descriptor storage after publication or external
-    /// rollback without deleting the session-owned sidecar.
     pub fn releaseRetained(self: *Capture, alloc: Allocator) void {
         switch (self.state) {
             .retained => |descriptor| {
@@ -845,8 +817,6 @@ pub const Capture = struct {
                 );
             },
             .ephemeral => |store| store.delete(handle),
-            // A spool is unlinked already and goes when it closes; a kept
-            // blob stays with the session, which a fork may share.
             .blobs => if (artifact_digest.blobHash(handle) != null) {
                 @import("../shared/debug_trace.zig").logf(
                     "session",
@@ -976,8 +946,6 @@ pub const Reader = struct {
     byte_stream: Stream = .stdout,
     frame_remaining: usize = 0,
 
-    // Fallible constructors use noinline out-parameter boundaries so errors do
-    // not materialize Reader's unused 8 KiB payload.
     pub fn open(
         alloc: Allocator,
         capability: *session_child_store.SessionChildCapability,
@@ -1048,8 +1016,6 @@ pub const Reader = struct {
         handle: []const u8,
     ) !void {
         if (!hasContentDigest(handle)) return error.ResultHandleNotFound;
-        // Every store's blobs share the session, found by hash alone, so a
-        // v2 replay is only a replay handle; a web-fetch `.bin` is not (D44).
         if (capability.holdsBlobs() and !isReplayHandle(handle)) return error.ResultHandleNotFound;
         var file = if (capability.holdsBlobs()) ReplayFile{ .blob = capability.openBlobFile(
             alloc,
@@ -1121,7 +1087,6 @@ pub const Reader = struct {
         self.* = undefined;
     }
 
-    /// Returns one owned callback frame; caller frees `payload`.
     pub fn next(self: *Reader, alloc: Allocator) !?Frame {
         if (self.byte_buffer_index != self.byte_buffer_len or self.frame_remaining != 0) {
             return error.ReplayReaderModeConflict;
@@ -1155,9 +1120,6 @@ pub const Reader = struct {
         return .{ .stream = decoded.stream, .payload = payload };
     }
 
-    /// Returns one validated callback byte without allocating frame payloads.
-    /// The fixed internal page keeps full-transcript replay memory independent
-    /// of callback count and frame size.
     pub fn nextByte(self: *Reader) !?Byte {
         while (true) {
             if (self.byte_buffer_index < self.byte_buffer_len) {
@@ -1231,8 +1193,6 @@ const AgentProjectionReader = struct {
         self.* = undefined;
     }
 
-    /// Projects logical lines while keeping memory bounded. Oversized lines
-    /// stream in independent chunks without changing their content.
     fn next(self: *AgentProjectionReader, alloc: Allocator) !?[]u8 {
         while (true) {
             const next_byte = if (self.pending_byte) |byte| blk: {
@@ -1541,7 +1501,6 @@ test "a v2 session keeps a replay as one blob named by its hash, spooled or inli
     var capability = try session_child_store.SessionChildCapability.initBlobs(alloc, memory.blobs(), "", .writable);
     defer capability.deinit();
 
-    // Past the inline limit the capture spools outside the session.
     const spilled = try Capture.create(capture_alloc, 20, &capability);
     spilled.appendAccepted(capture_alloc, .stdout, "A");
     spilled.appendAccepted(capture_alloc, .stderr, "B\n");
@@ -1570,14 +1529,12 @@ test "a v2 session keeps a replay as one blob named by its hash, spooled or inli
     const page = try readAgentPageManaged(alloc, &capability, replay.handle, 1, 4096);
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "long enough") != null);
-    // Undoing a publication keeps the blob, which the session owns.
     const handle = try alloc.dupe(u8, replay.handle);
     defer alloc.free(handle);
     spilled.discard(capture_alloc);
     var again = try Reader.openHandle(alloc, &capability, handle);
     again.deinit();
 
-    // Within the limit the capture is stored straight from memory.
     const small = try Capture.create(capture_alloc, 4096, &capability);
     small.appendAccepted(capture_alloc, .stdout, "short\n");
     const kept = (try small.retainRequired(capture_alloc)).?;
@@ -1589,10 +1546,7 @@ test "a v2 session keeps a replay as one blob named by its hash, spooled or inli
     try std.testing.expectEqualStrings("short\n", only.payload);
     small.releaseRetained(capture_alloc);
 
-    // A name this session never stored is not found.
     try std.testing.expectError(error.ResultHandleNotFound, Reader.openHandle(alloc, &capability, "fx-command-replay-" ++ text_utils.repeat("0", 64) ++ ".bin"));
-    // Every store's blobs share the session: the same blob under a
-    // web-fetch download's `.bin` handle is not a replay.
     const foreign = try std.mem.concat(alloc, u8, &.{ "artifact-", handle["fx-command-replay-".len..] });
     defer alloc.free(foreign);
     try std.testing.expectError(error.ResultHandleNotFound, Reader.openHandle(alloc, &capability, foreign));

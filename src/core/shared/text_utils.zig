@@ -1,20 +1,39 @@
 const std = @import("std");
 const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
+const ascii_case = @import("ascii_case.zig");
+const testing_allocator = @import("testing_allocator.zig");
 
-pub fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
+pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
+pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
 
-    const last_start = haystack.len - needle.len;
-    var i: usize = 0;
-    while (i <= last_start) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
+pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
+    return std.json.Stringify.encodeJsonString(value, .{}, writer);
 }
 
-/// Returns `text` repeated `count` times as a comptime string literal.
+pub noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
+    if (value) |s| return writeJsonString(writer, s);
+    return writer.writeAll("null");
+}
+
+fn isStringLiteralPtr(comptime T: type) bool {
+    const info = @typeInfo(T);
+    if (info != .pointer or info.pointer.size != .one) return false;
+    const child = @typeInfo(info.pointer.child);
+    return child == .array and child.array.child == u8;
+}
+
+pub fn writeJsonCompact(value: anytype, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+    const T = @TypeOf(value);
+    if (comptime T == []const u8 or T == []u8 or T == [:0]const u8 or T == [:0]u8 or isStringLiteralPtr(T)) {
+        return writeJsonString(writer, value);
+    }
+    if (comptime T == ?[]const u8 or T == ?[]u8 or T == ?[:0]const u8 or T == ?[:0]u8) {
+        return writeJsonOptionalString(writer, value);
+    }
+    return std.json.Stringify.value(value, .{}, writer);
+}
+
 pub inline fn repeat(comptime text: []const u8, comptime count: usize) *const [text.len * count:0]u8 {
     return comptime blk: {
         const units: [count][text.len]u8 = @splat(text[0..text.len].*);
@@ -48,9 +67,6 @@ pub fn utf8ForwardBoundary(text: []const u8, index: usize) usize {
 
 pub const HeadRounding = enum { down, up };
 
-/// Writes text truncated to max_content_bytes as head + marker + tail with
-/// rune-safe cut points. The caller chooses how the retained budget splits
-/// between head and tail when it is odd.
 pub fn writeHeadTailBounded(
     writer: *std.Io.Writer,
     text: []const u8,
@@ -106,9 +122,6 @@ pub const EncodedText = struct {
     }
 };
 
-/// Incrementally applies the same terminal-safe token policy as
-/// `encodeTerminalSafe`. It retains at most one unfinished UTF-8 token so a
-/// caller can process bounded file pages without exposing raw bytes.
 pub const IncrementalTerminalSafeEncoder = struct {
     pending: [4]u8 = undefined,
     pending_len: usize = 0,
@@ -170,7 +183,6 @@ pub const IncrementalTerminalSafeEncoder = struct {
     }
 };
 
-/// Validates UTF-8 across arbitrary chunks and rejects an incomplete final sequence.
 pub const IncrementalUtf8Validator = struct {
     pending: [4]u8 = undefined,
     pending_len: usize = 0,
@@ -389,11 +401,6 @@ pub fn encodeTerminalSafe(
     };
 }
 
-/// Like `encodeTerminalSafe`, but first flattens every run of ASCII
-/// whitespace (including line breaks and tabs) into a single space and trims
-/// the ends, so multi-line human-readable text stays readable inside a
-/// one-line summary. Non-whitespace control bytes and invalid UTF-8 still get
-/// visible `\xNN` escapes.
 pub fn encodeTerminalSafeInline(
     alloc: std.mem.Allocator,
     raw: []const u8,
@@ -416,8 +423,122 @@ pub fn encodeTerminalSafeInline(
     return encodeTerminalSafe(alloc, flattened.items, max_encoded_bytes);
 }
 
-/// Returns true when `raw` is valid printable terminal text and
-/// `encodeTerminalSafe` would preserve it byte-for-byte.
+pub fn terminalSafe(raw: []const u8) TerminalSafe {
+    return .{ .raw = raw };
+}
+
+const TerminalSafe = struct {
+    raw: []const u8,
+
+    pub fn format(self: TerminalSafe, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        var index: usize = 0;
+        while (index < self.raw.len) {
+            var token_buf: [12]u8 = undefined;
+            const token = terminalSafeToken(self.raw, index, &token_buf);
+            try writer.writeAll(token.bytes);
+            index += token.source_len;
+        }
+    }
+};
+
+pub fn writeTerminalSafePrefix(out: []u8, raw: []const u8) []const u8 {
+    var written: usize = 0;
+    var index: usize = 0;
+    while (index < raw.len) {
+        var token_buf: [12]u8 = undefined;
+        const token = terminalSafeToken(raw, index, &token_buf);
+        if (token.bytes.len > out.len - written) break;
+        @memcpy(out[written..][0..token.bytes.len], token.bytes);
+        written += token.bytes.len;
+        index += token.source_len;
+    }
+    return out[0..written];
+}
+
+test "a terminal-safe prefix keeps whole escapes and characters and stops at the first that does not fit" {
+    var roomy: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("ab\\x1b\\x1bc", writeTerminalSafePrefix(&roomy, "ab\x1b\x1bc"));
+    var short: [9]u8 = undefined;
+    try std.testing.expectEqualStrings("ab\\x1b", writeTerminalSafePrefix(&short, "ab\x1b\x1bc"));
+    var exact: [3]u8 = undefined;
+    try std.testing.expectEqualStrings("a\xc3\xa9", writeTerminalSafePrefix(&exact, "a\xc3\xa9"));
+    var tight: [2]u8 = undefined;
+    try std.testing.expectEqualStrings("a", writeTerminalSafePrefix(&tight, "a\xc3\xa9"));
+    var none: [0]u8 = undefined;
+    try std.testing.expectEqualStrings("", writeTerminalSafePrefix(&none, "a"));
+}
+
+test "terminalSafe writes what encodeTerminalSafe returns" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "plain --model", "dark\x1b]0;owned\x07\x1b[2J", "tab\there\r\n", "caf\xc3\xa9 \xff\xfe", "\x7f\xc2\x9b" }) |raw| {
+        var encoded = try encodeTerminalSafe(alloc, raw, std.math.maxInt(usize));
+        defer encoded.deinit(alloc);
+        const formatted = try alloc.print("{f}", .{terminalSafe(raw)});
+        defer alloc.free(formatted);
+        try std.testing.expectEqualStrings(encoded.bytes, formatted);
+        try std.testing.expect(isTerminalSafe(formatted));
+    }
+}
+
+pub fn appendTerminalSafeLine(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    raw: []const u8,
+) error{OutOfMemory}!void {
+    const line = if (raw.len > 0 and raw[raw.len - 1] == '\r') raw[0 .. raw.len - 1] else raw;
+    var index: usize = 0;
+    while (index < line.len) {
+        if (line[index] == '\t') {
+            try out.append(alloc, '\t');
+            index += 1;
+            continue;
+        }
+        var token_buf: [12]u8 = undefined;
+        const token = terminalSafeToken(line, index, &token_buf);
+        try out.appendSlice(alloc, token.bytes);
+        index += token.source_len;
+    }
+}
+
+pub fn dupeValidUtf8(alloc: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
+    if (std.unicode.utf8ValidateSlice(raw)) return alloc.dupe(u8, raw);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var index: usize = 0;
+    while (index < raw.len) {
+        const sequence_len = validUtf8SequenceLength(raw, index) orelse {
+            var buf: [12]u8 = undefined;
+            try out.appendSlice(alloc, writeByteEscape(&buf, raw[index]));
+            index += 1;
+            continue;
+        };
+        try out.appendSlice(alloc, raw[index .. index + sequence_len]);
+        index += sequence_len;
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+fn validUtf8SequenceLength(raw: []const u8, index: usize) ?usize {
+    if (raw[index] < 0x80) return 1;
+    const sequence_len = std.unicode.utf8ByteSequenceLength(raw[index]) catch return null;
+    if (index + sequence_len > raw.len) return null;
+    _ = display_width.decodeUtf8Sequence(raw[index .. index + sequence_len]) catch return null;
+    return sequence_len;
+}
+
+pub const max_incomplete_utf8_tail = 3;
+
+pub fn incompleteUtf8Tail(bytes: []const u8) usize {
+    var back: usize = 1;
+    while (back <= @min(max_incomplete_utf8_tail, bytes.len)) : (back += 1) {
+        const byte = bytes[bytes.len - back];
+        if (byte & 0b1100_0000 == 0b1000_0000) continue;
+        const needed = std.unicode.utf8ByteSequenceLength(byte) catch return 0;
+        return if (needed > back) back else 0;
+    }
+    return 0;
+}
+
 pub fn isTerminalSafe(raw: []const u8) bool {
     var index: usize = 0;
     while (index < raw.len) {
@@ -428,6 +549,123 @@ pub fn isTerminalSafe(raw: []const u8) bool {
         index += token.source_len;
     }
     return true;
+}
+
+pub fn isTerminalSafeText(raw: []const u8) bool {
+    var index: usize = 0;
+    while (index < raw.len) {
+        if (raw[index] == '\n' or raw[index] == '\t') {
+            index += 1;
+            continue;
+        }
+        var token_buf: [12]u8 = undefined;
+        const token = escapedToken(raw, index, &token_buf, .controls);
+        if (token.source_len != token.bytes.len) return false;
+        if (!std.mem.eql(u8, raw[index .. index + token.source_len], token.bytes)) return false;
+        index += token.source_len;
+    }
+    return true;
+}
+
+pub fn appendTerminalSafeText(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    raw: []const u8,
+) error{OutOfMemory}!void {
+    out.print(alloc, "{f}", .{terminalSafeText(raw)}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+    };
+}
+
+pub fn dupeTerminalSafeText(alloc: std.mem.Allocator, raw: []const u8) error{OutOfMemory}![]u8 {
+    return alloc.print("{f}", .{terminalSafeText(raw)});
+}
+
+pub fn terminalSafeText(raw: []const u8) TerminalSafeText {
+    return .{ .raw = raw, .one_line = false };
+}
+
+pub fn terminalSafeTextLine(raw: []const u8) TerminalSafeText {
+    return .{ .raw = raw, .one_line = true };
+}
+
+const TerminalSafeText = struct {
+    raw: []const u8,
+    one_line: bool,
+
+    pub fn format(self: TerminalSafeText, writer: *std.Io.Writer) std.Io.Writer.Error!void {
+        const raw = self.raw;
+        var index: usize = 0;
+        while (index < raw.len) {
+            const byte = raw[index];
+            if (!self.one_line and (byte == '\n' or byte == '\t')) {
+                try writer.writeByte(byte);
+                index += 1;
+                continue;
+            }
+            if (!self.one_line and byte == '\r' and index + 1 < raw.len and raw[index + 1] == '\n') {
+                index += 1;
+                continue;
+            }
+            var token_buf: [12]u8 = undefined;
+            const token = escapedToken(raw, index, &token_buf, .controls);
+            try writer.writeAll(token.bytes);
+            index += token.source_len;
+        }
+    }
+};
+
+test "a terminal-safe copy shows controls as escapes and keeps emoji joiners" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { raw: []const u8, text: []const u8, line: []const u8 }{
+        .{ .raw = "", .text = "", .line = "" },
+        .{ .raw = "a\x1b[31mb\x07", .text = "a\\x1b[31mb\\x07", .line = "a\\x1b[31mb\\x07" },
+        .{ .raw = "c1 \xc2\x9b2J", .text = "c1 \\u{009b}2J", .line = "c1 \\u{009b}2J" },
+        .{ .raw = "one\r\ntwo\tthree", .text = "one\ntwo\tthree", .line = "one\\x0d\\x0atwo\\x09three" },
+        .{ .raw = "bad \xff end", .text = "bad \\xff end", .line = "bad \\xff end" },
+        .{ .raw = "team \u{1f469}\u{200d}\u{1f4bb}", .text = "team \u{1f469}\u{200d}\u{1f4bb}", .line = "team \u{1f469}\u{200d}\u{1f4bb}" },
+    };
+    for (cases) |case| {
+        const text = try dupeTerminalSafeText(alloc, case.raw);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(case.text, text);
+        const line = try alloc.print("{f}", .{terminalSafeTextLine(case.raw)});
+        defer alloc.free(line);
+        try std.testing.expectEqualStrings(case.line, line);
+    }
+}
+
+test "terminal-safe text keeps its lines and tabs and shows every other control as an escape" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try appendTerminalSafeText(alloc, &out, "one\ttab\r\ntwo \x1b]2;pwned\x07 \xc2\x9b2J caf\xc3\xa9 \xff");
+    try std.testing.expectEqualStrings("one\ttab\ntwo \\x1b]2;pwned\\x07 \\u{009b}2J caf\xc3\xa9 \\xff", out.items);
+    try std.testing.expect(isTerminalSafeText(out.items));
+
+    try std.testing.expect(isTerminalSafeText("one\ttwo\nthree caf\xc3\xa9"));
+
+    const joined = "team \u{1f469}\u{200d}\u{1f4bb} \u{200c}\u{200f}";
+    try std.testing.expect(isTerminalSafeText(joined));
+    out.clearRetainingCapacity();
+    try appendTerminalSafeText(alloc, &out, joined);
+    try std.testing.expectEqualStrings(joined, out.items);
+    for ([_][]const u8{ "a\x1bb", "a\xc2\x9bb", "a\r\nb", "a\x7fb", "a\xffb" }) |raw| {
+        try std.testing.expect(!isTerminalSafeText(raw));
+    }
+}
+
+pub fn isLinkTarget(url: []const u8) bool {
+    if (url.len == 0) return false;
+    for (url) |c| if (c <= ' ' or c >= 0x7f) return false;
+    return true;
+}
+
+test "a link target is printable ASCII with no space" {
+    try std.testing.expect(isLinkTarget("https://mcp.example.com/authorize?state=a%20b&x=1#y"));
+    for ([_][]const u8{ "", "https://h/a b", "https://h/a\x1b\\\x1b]8;;evil", "https://h/a\x07", "https://h/\xc3\xa9", "https://h/\x7f" }) |odd| {
+        try std.testing.expect(!isLinkTarget(odd));
+    }
 }
 
 pub fn terminalSafeVisibleWidth(raw: []const u8) usize {
@@ -464,56 +702,1331 @@ pub fn sanitizeModelText(arena: std.mem.Allocator, text: []const u8) ![]const u8
     return arena.print("binary or non-utf8 tool output omitted ({d} bytes)", .{text.len});
 }
 
-pub fn maskSecrets(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+pub fn maskLiteral(text: []u8, secret: []const u8) void {
+    if (secret.len == 0) return;
+    var rest = text;
+    while (std.mem.find(u8, rest, secret)) |at| {
+        @memset(rest[at..][0..secret.len], '*');
+        rest = rest[at + secret.len ..];
+    }
+}
+
+test "maskLiteral masks every occurrence in place" {
+    var text = "key abc, abcabc, and abc".*;
+    maskLiteral(&text, "abc");
+    try std.testing.expectEqualStrings("key ***, ******, and ***", &text);
+    var unchanged = "abc".*;
+    maskLiteral(&unchanged, "");
+    try std.testing.expectEqualStrings("abc", &unchanged);
+    var shorter = "ab".*;
+    maskLiteral(&shorter, "abc");
+    try std.testing.expectEqualStrings("ab", &shorter);
+}
+
+pub fn maskSecrets(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    return maskSecretsWith(arena, text, null);
+}
+
+fn maskSecretsWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues) std.mem.Allocator.Error![]const u8 {
     var out: std.Io.Writer.Allocating = .init(arena);
     defer out.deinit();
+    const modified = writeMaskedSecrets(&out.writer, arena, text, values) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    if (!modified) return text;
+    return out.toOwnedSlice();
+}
+
+fn writeMaskedSecrets(
+    writer: *std.Io.Writer,
+    arena: std.mem.Allocator,
+    text: []const u8,
+    values: ?*SecretValues,
+) (std.mem.Allocator.Error || std.Io.Writer.Error)!bool {
+    var spans: SecretSpans = .{ .text = text };
+    var written: usize = 0;
     var modified = false;
-    var i: usize = 0;
-    while (i < text.len) {
-        if (findSecretSpan(text, i)) |span| {
-            modified = true;
-            try out.writer.writeAll(text[i..span.prefix_end]);
-            try out.writer.writeAll("[redacted]");
-            debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
-            i = span.prefix_end + span.value_len;
-        } else {
-            try out.writer.writeByte(text[i]);
-            i += 1;
+    while (spans.next()) |span| {
+        modified = true;
+        if (values) |collected| try collected.put(arena, text[span.prefix_end..][0..span.value_len]);
+        try writer.writeAll(text[written..span.prefix_end]);
+        try writer.writeAll(redaction_marker);
+        debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
+        written = span.prefix_end + span.value_len;
+    }
+    if (!modified) return false;
+    try writer.writeAll(text[written..]);
+    return true;
+}
+
+const redaction_marker = "[redacted]";
+
+pub fn maskSecretsInto(out: []u8, text: []const u8) []const u8 {
+    return maskSecretsIntoScan(out, text).masked;
+}
+
+const IntoScan = struct { masked: []const u8, searched_to: usize };
+
+fn maskSecretsIntoScan(out: []u8, text: []const u8) IntoScan {
+    var spans: SecretSpans = .{ .text = text };
+    var used: usize = 0;
+    var written: usize = 0;
+    while (out.len > used) {
+        const limit = written + (out.len - used);
+        const span = spans.nextBefore(limit) orelse {
+            _ = copyPrefixInto(out, &used, text[written..]);
+            break;
+        };
+        if (!copyPrefixInto(out, &used, text[written..span.prefix_end])) break;
+        if (out.len - used < redaction_marker.len) break;
+        @memcpy(out[used..][0..redaction_marker.len], redaction_marker);
+        used += redaction_marker.len;
+        written = span.prefix_end + span.value_len;
+    }
+    return .{ .masked = out[0..used], .searched_to = spans.at };
+}
+
+fn copyPrefixInto(out: []u8, used: *usize, bytes: []const u8) bool {
+    const n = @min(bytes.len, out.len - used.*);
+    @memcpy(out[used.*..][0..n], bytes[0..n]);
+    used.* += n;
+    return n == bytes.len;
+}
+
+fn expectNoSecretBody(written: []const u8, body: []const u8) !void {
+    var start: usize = 0;
+    while (start + 6 <= body.len) : (start += 1) {
+        if (std.mem.find(u8, written, body[start..][0..6]) != null) return error.SecretLeaked;
+    }
+}
+
+const FakeSecret = struct { token: []const u8, body: []const u8 };
+const fake_secrets = [_]FakeSecret{
+    .{ .token = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", .body = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" },
+    .{ .token = "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", .body = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" },
+    .{ .token = "AKIA0123456789ABCDEF", .body = "0123456789ABCDEF" },
+    .{ .token = "Bearer ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789", .body = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" },
+};
+
+test "maskSecretsInto matches maskSecrets for every secret kind when the buffer is large enough" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const inputs = [_][]const u8{
+        "run AI_GATEWAY_API_KEY=abcdefghijklmnop now",
+        "key sk-abcdefghijklmnopqrstuvwxyz123456 end",
+        "token ghp_" ++ repeat("A", 36) ++ " end",
+        "token gho_" ++ repeat("a", 36) ++ " end",
+        "pat github_pat_abcdefghijklmnopqrstuvwxyz1234 end",
+        "bot xoxb-1234567890abcdefghij end",
+        "aws AKIA0123456789ABCDEF done",
+        "curl -H \"Authorization: Bearer " ++ repeat("t", 40) ++ "\" end",
+        "clone https://fxuser:fakepass123@example.com/repo.git now",
+        "API_KEY=abcdefghijklmnop and TOKEN=zyxwvutsrqponmlk",
+        "plain words with no secret at all",
+    };
+    var buf: [1024]u8 = undefined;
+    var masked_count: usize = 0;
+    for (inputs) |input| {
+        const want = try maskSecrets(arena_state.allocator(), input);
+        const got = maskSecretsInto(&buf, input);
+        try std.testing.expectEqualStrings(want, got);
+        if (!std.mem.eql(u8, want, input)) masked_count += 1;
+    }
+    try std.testing.expectEqual(inputs.len - 1, masked_count);
+}
+
+test "maskSecretsInto writes no secret byte for a secret at any offset near the buffer end" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var input: [640]u8 = undefined;
+    var buf: [512]u8 = undefined;
+    for (fake_secrets) |secret| {
+        for (470..531) |offset| {
+            @memset(&input, 'a');
+            input[offset - 1] = ' ';
+            @memcpy(input[offset..][0..secret.token.len], secret.token);
+            input[offset + secret.token.len] = ' ';
+            const got = maskSecretsInto(&buf, &input);
+            const want = try maskSecrets(arena_state.allocator(), &input);
+            try std.testing.expect(std.mem.find(u8, want, redaction_marker) != null);
+            try std.testing.expect(std.mem.startsWith(u8, want, got));
+            try expectNoSecretBody(got, secret.body);
         }
     }
-    if (!modified) return text;
-    return try out.toOwnedSlice();
+}
+
+test "maskSecretsInto stops its secret search at the buffer end, even on a huge text" {
+    var text: [64 * 1024 + 4096]u8 = undefined;
+    for (&text, 0..) |*byte, index| byte.* = if (index % 6 == 5) ' ' else 'w';
+    const secret = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    @memcpy(text[60_000..][0..secret.len], secret);
+    var buf: [512]u8 = undefined;
+    const scan = maskSecretsIntoScan(&buf, &text);
+    try std.testing.expectEqualSlices(u8, text[0..512], scan.masked);
+    try std.testing.expectEqual(buf.len, scan.searched_to);
+}
+
+test "maskSecretsInto writes the marker whole or not at all at the buffer end" {
+    const token = "sk-ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    const input = "xxxxx " ++ token;
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("xxxxx [redacted]", maskSecretsInto(buf[0..16], input));
+    try std.testing.expectEqualStrings("xxxxx ", maskSecretsInto(buf[0..15], input));
+    try std.testing.expectEqualStrings("xxxxx ", maskSecretsInto(buf[0..6], input));
+    try std.testing.expectEqualStrings("xxxxx", maskSecretsInto(buf[0..5], input));
+    try std.testing.expectEqualStrings("xxxx", maskSecretsInto(buf[0..4], input));
+    try std.testing.expectEqualStrings("", maskSecretsInto(buf[0..0], input));
+    try std.testing.expectEqualStrings("[redacted]", maskSecretsInto(buf[0..10], token));
+    try std.testing.expectEqualStrings("", maskSecretsInto(buf[0..9], token));
+}
+
+test "maskSecretsInto output is a prefix of maskSecrets with no secret body at every buffer size" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var input: [128]u8 = undefined;
+    var buf: [128]u8 = undefined;
+    for (fake_secrets) |secret| {
+        for (0..42) |lead| {
+            @memset(&input, 'a');
+            input[lead] = ' ';
+            const token_end = lead + 1 + secret.token.len;
+            @memcpy(input[lead + 1 ..][0..secret.token.len], secret.token);
+            const tail = " tail words";
+            @memcpy(input[token_end..][0..tail.len], tail);
+            const text = input[0 .. token_end + tail.len];
+            const want = try maskSecrets(arena_state.allocator(), text);
+            for (0..text.len + 1) |size| {
+                const got = maskSecretsInto(buf[0..size], text);
+                try std.testing.expect(got.len <= size);
+                try std.testing.expect(std.mem.startsWith(u8, want, got));
+                try expectNoSecretBody(got, secret.body);
+                if (std.mem.find(u8, got, "[") != null) {
+                    try std.testing.expect(std.mem.find(u8, got, redaction_marker) != null);
+                }
+            }
+        }
+    }
+}
+
+fn inSecretRun(c: u8) bool {
+    return secret_run_bytes[c];
+}
+
+const secret_run_bytes: [256]bool = blk: {
+    var table: [256]bool = undefined;
+    for (&table, 0..) |*entry, byte| {
+        const c: u8 = @intCast(byte);
+        entry.* = c < 0x80 and !std.ascii.isWhitespace(c) and switch (c) {
+            '"', '\'', '`', '\\', ',', ';', '(', ')', '[', ']', '{', '}', '<', '>', '|' => false,
+            else => true,
+        };
+    }
+    break :blk table;
+};
+
+const SecretSpans = struct {
+    text: []const u8,
+    at: usize = 0,
+
+    fn next(self: *SecretSpans) ?SecretSpan {
+        return self.nextBefore(self.text.len);
+    }
+
+    fn nextBefore(self: *SecretSpans, limit: usize) ?SecretSpan {
+        const end = @min(limit, self.text.len);
+        while (self.at < end) {
+            if (findSecretSpan(self.text, self.at)) |span| {
+                self.at = span.prefix_end + span.value_len;
+                return span;
+            }
+            self.at += 1;
+        }
+        return null;
+    }
+};
+
+const bearer_prefix = "Bearer ";
+
+pub const SecretValues = struct {
+    pub const max_values = 1024;
+
+    values: std.ArrayList([]const u8) = .empty,
+    seen: std.array_hash_map.String(void) = .empty,
+    overflow: bool = false,
+
+    fn put(self: *SecretValues, arena: std.mem.Allocator, value: []const u8) !void {
+        try self.keep(arena, value);
+        if (value.len > bearer_prefix.len and std.mem.startsWith(u8, value, bearer_prefix)) {
+            try self.keep(arena, value[bearer_prefix.len..]);
+        }
+    }
+
+    fn keep(self: *SecretValues, arena: std.mem.Allocator, value: []const u8) !void {
+        if (std.mem.eql(u8, value, "[redacted]") or std.mem.eql(u8, value, "Bearer")) return;
+        if (self.overflow or self.seen.contains(value)) return;
+        if (self.values.items.len == max_values) {
+            self.overflow = true;
+            return;
+        }
+        try self.seen.put(arena, value, {});
+        try self.values.append(arena, value);
+    }
+
+    pub fn collect(self: *SecretValues, arena: std.mem.Allocator, text: []const u8) !void {
+        var spans: SecretSpans = .{ .text = text };
+        while (spans.next()) |span| try self.put(arena, text[span.prefix_end..][0..span.value_len]);
+    }
+};
+
+const min_secret_piece_bytes = 4;
+
+pub const min_secret_cell_piece_bytes = 3;
+
+pub const max_piece_compare_bytes = 4 * 1024 * 1024;
+
+pub fn maskSecretPieces(arena: std.mem.Allocator, row: []const u8, values: []const []const u8, budget: *usize) ![]const u8 {
+    if (values.len == 0) return row;
+    var marks: ?[]bool = null;
+    var segments: RowSegments = .{ .row = row };
+    while (segments.next()) |segment| {
+        try markSegmentPieces(arena, row, segment.start, segment.end, values, &marks, budget);
+    }
+
+    const masked = marks orelse return row;
+    var out: std.ArrayList(u8) = .empty;
+    var index: usize = 0;
+    while (index < row.len) {
+        const is_masked = masked[index];
+        var end = index + 1;
+        while (end < row.len and masked[end] == is_masked) end += 1;
+        if (is_masked) {
+            try out.appendSlice(arena, "[redacted]");
+        } else {
+            try out.appendSlice(arena, row[index..end]);
+        }
+        index = end;
+    }
+    return out.items;
+}
+
+fn isSegmentBreak(byte: u8) bool {
+    return byte >= 0x80 or byte == '|';
+}
+
+pub const column_gap_spaces = 2;
+
+const ByteRange = struct {
+    start: usize,
+    end: usize,
+};
+
+const RowSegments = struct {
+    row: []const u8,
+    at: usize = 0,
+
+    fn next(self: *RowSegments) ?ByteRange {
+        if (self.at > self.row.len) return null;
+        const start = self.at;
+        var index = start;
+        while (index < self.row.len) {
+            if (isSegmentBreak(self.row[index])) {
+                self.at = index + 1;
+                return .{ .start = start, .end = index };
+            }
+            if (self.row[index] != ' ') {
+                index += 1;
+                continue;
+            }
+            var spaces_end = index + 1;
+            while (spaces_end < self.row.len and self.row[spaces_end] == ' ') spaces_end += 1;
+            if (spaces_end - index >= column_gap_spaces) {
+                self.at = spaces_end;
+                return .{ .start = start, .end = index };
+            }
+            index = spaces_end;
+        }
+        self.at = self.row.len + 1;
+        return .{ .start = start, .end = self.row.len };
+    }
+};
+
+const SegmentRunEdges = struct {
+    first: ByteRange,
+    last: ByteRange,
+};
+
+fn secretRunEdges(row: []const u8, start: usize, end: usize) ?SegmentRunEdges {
+    var edges: ?SegmentRunEdges = null;
+    var index = start;
+    while (index < end) {
+        if (!inSecretRun(row[index])) {
+            index += 1;
+            continue;
+        }
+        const run_start = index;
+        while (index < end and inSecretRun(row[index])) index += 1;
+        const run: ByteRange = .{ .start = run_start, .end = index };
+        if (edges) |*found| {
+            found.last = run;
+        } else {
+            edges = .{ .first = run, .last = run };
+        }
+    }
+    return edges;
+}
+
+fn publicPrefixLen(value: []const u8) usize {
+    var longest: usize = 0;
+    for (token_prefixes ++ [_][]const u8{bearer_prefix}) |prefix| {
+        if (prefix.len > longest and std.mem.startsWith(u8, value, prefix)) longest = prefix.len;
+    }
+    return longest;
+}
+
+fn commonPrefixLen(a: []const u8, b: []const u8) usize {
+    const limit = @min(a.len, b.len);
+    var index: usize = 0;
+    while (index < limit and a[index] == b[index]) index += 1;
+    return index;
+}
+
+fn chargeComparison(budget: *usize, a: []const u8, b: []const u8) !void {
+    const cost = commonPrefixLen(a, b) + 1;
+    if (cost > budget.*) {
+        budget.* = 0;
+        return error.SecretPieceBudgetSpent;
+    }
+    budget.* -= cost;
+}
+
+fn containsPastPrefix(value: []const u8, piece: []const u8, public_len: usize, budget: *usize) !bool {
+    var at: usize = (public_len + 1) -| piece.len;
+    while (at + piece.len <= value.len) : (at += 1) {
+        try chargeComparison(budget, piece, value[at..]);
+        if (std.mem.startsWith(u8, value[at..], piece)) return true;
+    }
+    return false;
+}
+
+fn lastRunPieceStart(run: []const u8, value: []const u8, budget: *usize) !?usize {
+    const shortest = @max(min_secret_piece_bytes, publicPrefixLen(value) + 1);
+    var offset: usize = run.len -| value.len;
+    while (run.len - offset >= shortest) : (offset += 1) {
+        const piece = run[offset..];
+        try chargeComparison(budget, piece, value);
+        if (std.mem.startsWith(u8, value, piece)) return offset;
+    }
+    return null;
+}
+
+fn firstRunPieceLen(run: []const u8, value: []const u8, budget: *usize) !?usize {
+    var len = @min(run.len, value.len);
+    while (len >= min_secret_piece_bytes) : (len -= 1) {
+        const piece = run[0..len];
+        const tail = value[value.len - len ..];
+        try chargeComparison(budget, piece, tail);
+        if (std.mem.eql(u8, piece, tail)) return len;
+    }
+    return null;
+}
+
+fn markSegmentPieces(
+    arena: std.mem.Allocator,
+    row: []const u8,
+    start: usize,
+    end: usize,
+    values: []const []const u8,
+    marks: *?[]bool,
+    budget: *usize,
+) !void {
+    const edges = secretRunEdges(row, start, end) orelse return;
+    const first = edges.first;
+    const last = edges.last;
+    const only_run = first.start == last.start;
+    const first_len = first.end - first.start;
+    for (values) |value| {
+        const only_run_in_value = only_run and
+            first_len >= min_secret_cell_piece_bytes and
+            (try containsPastPrefix(value, row[first.start..first.end], publicPrefixLen(value), budget));
+        if (only_run_in_value) {
+            try markRange(arena, row.len, marks, first.start, first.end);
+            continue;
+        }
+        if (try lastRunPieceStart(row[last.start..last.end], value, budget)) |offset| {
+            try markRange(arena, row.len, marks, last.start + offset, last.end);
+        }
+        if (try firstRunPieceLen(row[first.start..first.end], value, budget)) |len| {
+            try markRange(arena, row.len, marks, first.start, first.start + len);
+        }
+    }
+}
+
+fn markRange(arena: std.mem.Allocator, row_len: usize, marks: *?[]bool, from: usize, to: usize) !void {
+    if (marks.* == null) {
+        const fresh = try arena.alloc(bool, row_len);
+        @memset(fresh, false);
+        marks.* = fresh;
+    }
+    @memset(marks.*.?[from..to], true);
+}
+
+pub fn secretSafePrefixLen(value: []const u8, limit: usize) usize {
+    if (value.len <= limit) return value.len;
+    var end = withoutSplitSecretRun(value, utf8PrefixByBytes(value, limit).len);
+    var word_start = end;
+    while (word_start > 0 and !std.ascii.isWhitespace(value[word_start - 1])) word_start -= 1;
+    if (std.mem.findLast(u8, value[word_start..end], "://")) |relative| {
+        const scheme_end = word_start + relative;
+        if (std.mem.findAny(u8, value[scheme_end + 3 .. end], "/?#@") == null) {
+            var scheme_start = scheme_end;
+            while (scheme_start > word_start and std.ascii.isAlphabetic(value[scheme_start - 1])) scheme_start -= 1;
+            end = withoutSplitSecretRun(value, scheme_start);
+        }
+    }
+    return end;
+}
+
+const max_split_secret_run = 512;
+const secret_prefix_window = 64;
+const token_prefixes = inline_key_prefixes ++ github_token_prefixes ++ aws_key_prefixes;
+
+fn withoutSplitSecretRun(value: []const u8, end: usize) usize {
+    if (end == 0 or end >= value.len or !inSecretRun(value[end]) or !inSecretRun(value[end - 1])) return end;
+    var start = end;
+    while (start > 0 and inSecretRun(value[start - 1])) : (start -= 1) {
+        if (end - start == max_split_secret_run) break;
+    }
+    if (start == 0 or !inSecretRun(value[start - 1])) return start;
+    const window_start = end - secret_prefix_window;
+    var cut = end;
+    for (token_prefixes) |prefix| {
+        if (std.mem.findLast(u8, value[window_start..end], prefix)) |relative| cut = @min(cut, window_start + relative);
+    }
+    return cut;
+}
+
+const max_secret_lookback = 16 * 1024;
+
+pub fn secretSafeSuffixStart(value: []const u8, start: usize) usize {
+    var at = start;
+    while (true) {
+        const next = suffixStartStep(value, at);
+        if (next <= at) return at;
+        at = next;
+    }
+}
+
+fn suffixStartStep(value: []const u8, start: usize) usize {
+    if (start == 0 or start >= value.len) return start;
+    const window = start -| max_secret_lookback;
+    var at = if (std.mem.findScalarLast(u8, value[window..start], '\n')) |line_break| window + line_break + 1 else window;
+    while (at < start) {
+        if (at > 0 and isAssignmentKeyChar(value[at - 1]) and !std.mem.startsWith(u8, value[at..], "https://")) {
+            at += 1;
+            continue;
+        }
+        const span = findSecretSpan(value, at) orelse {
+            at += 1;
+            continue;
+        };
+        const span_end = span.prefix_end + span.value_len;
+        if (span_end > start) return @min(span_end, value.len);
+        at = @max(span_end, at + 1);
+    }
+    var begin = start;
+    if (!std.ascii.isWhitespace(value[start - 1])) {
+        if (inSecretRun(value[start - 1]) and inSecretRun(value[start])) {
+            while (begin < value.len and inSecretRun(value[begin])) begin += 1;
+        }
+        var i = begin;
+        while (i < value.len and !std.ascii.isWhitespace(value[i]) and value[i] != '/' and value[i] != '?' and value[i] != '#') : (i += 1) {
+            if (value[i] == '@') {
+                begin = i + 1;
+                break;
+            }
+        }
+    }
+    var token = begin;
+    while (token < value.len and std.ascii.isWhitespace(value[token])) token += 1;
+    const bearer = "Bearer ";
+    if (token >= bearer.len and begin > token - bearer.len and std.mem.eql(u8, value[token - bearer.len .. token], bearer)) {
+        begin = token;
+        while (begin < value.len and inSecretRun(value[begin])) begin += 1;
+    }
+    return begin;
+}
+
+pub fn joinLinesInsideSecrets(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var joined = false;
+    var line_start: usize = 0;
+    var first_join: ?usize = null;
+    var copied: usize = 0;
+    for (text, 0..) |byte, at| {
+        if (byte != '\n') continue;
+        const line_end = if (at > 0 and text[at - 1] == '\r') at - 1 else at;
+        const next = indentEnd(text, at + 1);
+        if (joined) {
+            try out.appendSlice(arena, text[copied..line_end]);
+            copied = line_end;
+        }
+        const line = if (joined) out.items[line_start..] else text[line_start..line_end];
+        const chain_bytes = if (first_join) |start| out.items.len - start else 0;
+        if (next < text.len and inSecretRun(text[next]) and chain_bytes <= max_cut_short_secret_len and
+            secretEndsLine(line) and !startsOwnSecret(text, next))
+        {
+            if (!joined) {
+                try out.appendSlice(arena, text[0..line_end]);
+                joined = true;
+            }
+            if (first_join == null) first_join = out.items.len;
+            copied = next;
+            continue;
+        }
+        line_start = if (joined) out.items.len + (at + 1 - line_end) else at + 1;
+        first_join = null;
+    }
+    if (!joined) return text;
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+const secret_line_end_window_bytes = 2 * max_cut_short_secret_len;
+
+const secret_prefix_room_bytes = 64;
+
+fn secretEndsLine(line: []const u8) bool {
+    const window_start = line.len -| secret_line_end_window_bytes;
+    const tail = line[window_start..];
+    var spans: SecretSpans = .{ .text = tail };
+    var last_end: ?usize = null;
+    while (spans.next()) |span| last_end = span.prefix_end + span.value_len;
+    if (last_end == tail.len) return true;
+    if (window_start == 0) return false;
+    var run_start = line.len;
+    const lowest = line.len -| max_secret_lookback;
+    var key_break_in_run = false;
+    while (run_start > lowest and inSecretRun(line[run_start - 1])) {
+        run_start -= 1;
+        if (!isAssignmentKeyChar(line[run_start])) key_break_in_run = true;
+    }
+    if (run_start >= window_start + secret_prefix_room_bytes) return false;
+    const walk_end = @min(line.len, if (key_break_in_run) window_start + secret_prefix_room_bytes else run_start + 1);
+    var at = run_start -| secret_prefix_room_bytes;
+    while (at < walk_end) : (at += 1) {
+        if (at > run_start and isAssignmentKeyChar(line[at - 1])) continue;
+        const span = findSecretSpan(line, at) orelse continue;
+        if (span.prefix_end + span.value_len == line.len) return true;
+    }
+    return false;
+}
+
+test "joinLinesInsideSecrets rebuilds a secret that a line break splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    try std.testing.expectEqualStrings(
+        "Here is my key " ++ head ++ "BBBB thanks",
+        try joinLinesInsideSecrets(arena, "Here is my key " ++ head ++ "\nBBBB thanks"),
+    );
+    try std.testing.expectEqualStrings(
+        "Here is my key\n" ++ head ++ "BBBB thanks",
+        try joinLinesInsideSecrets(arena, "Here is my key\n" ++ head ++ "\r\nBBBB thanks"),
+    );
+    try std.testing.expectEqualStrings(
+        "  1) Paste it?\n     " ++ head ++ "BBBB done",
+        try joinLinesInsideSecrets(arena, "  1) Paste it?\n     " ++ head ++ "\n     BBBB done"),
+    );
+    try std.testing.expectEqualStrings(
+        head ++ "BBBBCCCC done",
+        try joinLinesInsideSecrets(arena, head ++ "\nBBBB\nCCCC done"),
+    );
+    try std.testing.expectEqualStrings(
+        "Use this header\nBearer HEADPART1234567890TAIL done",
+        try joinLinesInsideSecrets(arena, "Use this header\nBearer HEADPART1234567890\nTAIL done"),
+    );
+    const kept = "one line\nnext line\nthe key is\nhere";
+    try std.testing.expectEqual(kept.ptr, (try joinLinesInsideSecrets(arena, kept)).ptr);
+}
+
+test "joinLinesInsideSecrets stops joining past the longest secret it needs whole" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var text: std.ArrayList(u8) = .empty;
+    try text.appendSlice(arena, "sk-ant-api03-" ++ repeat("A", 40));
+    for (0..2000) |_| try text.appendSlice(arena, "\n" ++ repeat("A", 15));
+    const joined = try joinLinesInsideSecrets(arena, text.items);
+    const first_break = std.mem.findScalar(u8, joined, '\n').?;
+    try std.testing.expect(first_break > max_cut_short_secret_len);
+    try std.testing.expect(first_break < 2 * max_cut_short_secret_len);
+}
+
+pub fn maskSecretTailsAfterBreaks(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var line_start: usize = 0;
+    var value_end_break: ?usize = null;
+    var line_ends: RealLineEnds = .{ .text = text };
+    var i: usize = 0;
+    while (i < text.len) {
+        const break_len = lineBreakLen(text, i);
+        if (break_len == 0) {
+            i += 1;
+            continue;
+        }
+        const next = indentEnd(text, i + break_len);
+        if (next >= text.len or !inSecretRun(text[next])) {
+            i += break_len;
+            line_start = i;
+            continue;
+        }
+        const ends_secret = value_end_break == i or secretEndsLine(text[line_start..i]);
+        if (try maskSecretsFrom(arena, &out, &copied, &line_ends, next)) {
+            value_end_break = if (lineBreakLen(text, copied) > 0) copied else null;
+            i = copied;
+            line_start = next;
+            continue;
+        }
+        if (!ends_secret) {
+            i += break_len;
+            line_start = i;
+            continue;
+        }
+        var run_start = next;
+        var masked_bytes: usize = 0;
+        while (true) {
+            const run_end = secretRunEnd(text, run_start);
+            const extent = maskedExtent(&line_ends, run_start, run_end, null);
+            try out.appendSlice(arena, text[copied..run_start]);
+            try out.appendSlice(arena, "[redacted]");
+            masked_bytes += extent.end - run_start;
+            copied = extent.end;
+            if (extent.end > run_end) {
+                try maskWordAfterQuote(arena, &out, &copied, &line_ends, extent.closing_quote);
+                value_end_break = if (lineBreakLen(text, copied) > 0) copied else null;
+                break;
+            }
+            const chain_break = lineBreakLen(text, run_end);
+            if (chain_break == 0 or masked_bytes > max_cut_short_secret_len) break;
+            const chain_next = indentEnd(text, run_end + chain_break);
+            if (chain_next >= text.len or !inSecretRun(text[chain_next]) or
+                secretValueAt(text, chain_next, line_ends.of(chain_next)) != null) break;
+            run_start = chain_next;
+        }
+        i = copied;
+        line_start = copied;
+    }
+    if (copied == 0) return text;
+    try out.appendSlice(arena, text[copied..]);
+    return out.items;
+}
+
+fn maskSecretsFrom(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    copied: *usize,
+    line_ends: *RealLineEnds,
+    at: usize,
+) !bool {
+    const text = line_ends.text;
+    const value = lineStartSecretValue(line_ends, at) orelse return false;
+    try out.appendSlice(arena, text[copied.*..value.start]);
+    try out.appendSlice(arena, "[redacted]");
+    copied.* = value.end;
+    try maskWordAfterQuote(arena, out, copied, line_ends, value.closing_quote);
+    return true;
+}
+
+fn maskWordAfterQuote(
+    arena: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    copied: *usize,
+    line_ends: *RealLineEnds,
+    closing: ?u8,
+) !void {
+    const text = line_ends.text;
+    var quote = closing orelse return;
+    if (copied.* >= text.len or text[copied.*] != quote) return;
+    var at = copied.* + 1;
+    while (at < text.len) {
+        const in_quotes = text[at] == quote;
+        if (!in_quotes and !inSecretRun(text[at])) return;
+        const part_start = if (in_quotes) at + 1 else at;
+        const part_end = if (in_quotes) quotedPartEnd(text, part_start, quote) else secretRunEnd(text, at);
+        const extent = maskedExtent(line_ends, part_start, part_end, if (in_quotes) quote else null);
+        if (extent.end > part_start) {
+            try out.appendSlice(arena, text[copied.*..part_start]);
+            try out.appendSlice(arena, "[redacted]");
+            copied.* = extent.end;
+        }
+        if (extent.end > part_end) {
+            quote = extent.closing_quote orelse return;
+            if (copied.* >= text.len or text[copied.*] != quote) return;
+            at = copied.* + 1;
+        } else if (in_quotes) {
+            if (part_end >= text.len or text[part_end] != quote) return;
+            at = part_end + 1;
+        } else at = part_end;
+    }
+}
+
+fn quotedPartEnd(text: []const u8, at: usize, quote: u8) usize {
+    var end = at;
+    while (end < text.len and text[end] != quote and text[end] != '\n' and text[end] != '\r') end += 1;
+    return end;
+}
+
+fn secretRunEnd(text: []const u8, at: usize) usize {
+    var end = at;
+    while (end < text.len and inSecretRun(text[end])) end += 1;
+    return end;
+}
+
+const MaskedExtent = struct {
+    end: usize,
+    closing_quote: ?u8,
+};
+
+fn maskedExtent(line_ends: *RealLineEnds, from: usize, to: usize, closing: ?u8) MaskedExtent {
+    const text = line_ends.text;
+    var extent: MaskedExtent = .{ .end = to, .closing_quote = closing };
+    var cover: ?SecretValue = null;
+    var at = from;
+    while (at < extent.end) : (at += 1) {
+        if (cover) |value| {
+            if (at >= value.start and at < value.end and !mayLeaveValue(text, at)) continue;
+        }
+        const value = secretValueAt(text, at, line_ends.of(at)) orelse continue;
+        if (value.end > extent.end) extent = .{ .end = value.end, .closing_quote = value.quote };
+        if (value.assignment and (cover == null or value.end > cover.?.end)) cover = value;
+    }
+    return extent;
+}
+
+fn mayLeaveValue(text: []const u8, at: usize) bool {
+    if (std.mem.startsWith(u8, text[at..], "https://") or std.mem.startsWith(u8, text[at..], "Bearer ")) return true;
+    if (at > 0 and isAssignmentKeyChar(text[at - 1]) and !afterEscape(text, at)) return false;
+    var eq = at;
+    while (eq < text.len and isAssignmentKeyChar(text[eq])) eq += 1;
+    if (eq == at or eq + 1 >= text.len or text[eq] != '=') return false;
+    return text[eq + 1] == '\'' or text[eq + 1] == '"' or (at > 0 and text[at - 1] == '"');
+}
+
+fn afterEscape(text: []const u8, at: usize) bool {
+    return at >= 2 and text[at - 2] == '\\' and
+        (text[at - 1] == 'n' or text[at - 1] == 'r' or text[at - 1] == 't');
+}
+
+const SecretValue = struct {
+    start: usize,
+    end: usize,
+    quote: ?u8,
+    assignment: bool,
+};
+
+fn secretValueAt(text: []const u8, at: usize, line_end: usize) ?SecretValue {
+    if (at >= line_end) return null;
+    const view_start = if (afterEscape(text, at)) at else 0;
+    const in_line = findSecretSpan(text[view_start..line_end], at - view_start);
+    var span = in_line;
+    const read_on = if (in_line) |found|
+        view_start + found.prefix_end + found.value_len == line_end and isQuotedValue(text, view_start, found)
+    else
+        (line_end > at and (text[line_end - 1] == '\'' or text[line_end - 1] == '"')) or
+            std.mem.startsWith(u8, text[at..], "https://");
+    if (read_on) {
+        if (findSecretSpan(text[view_start..], at - view_start)) |whole| {
+            if (isQuotedValue(text, view_start, whole) or std.mem.eql(u8, whole.kind, "url_credentials")) span = whole;
+        }
+    }
+    const found = span orelse return null;
+    const start = view_start + found.prefix_end;
+    return .{
+        .start = start,
+        .end = start + found.value_len,
+        .quote = if (isQuotedValue(text, view_start, found)) text[start - 1] else null,
+        .assignment = std.mem.eql(u8, found.kind, "assignment"),
+    };
+}
+
+const RealLineEnds = struct {
+    text: []const u8,
+    from: usize = 1,
+    end: usize = 0,
+
+    fn of(self: *RealLineEnds, at: usize) usize {
+        if (at < self.from or at > self.end) {
+            self.from = at;
+            self.end = realLineEnd(self.text, at);
+        }
+        return self.end;
+    }
+};
+
+fn realLineEnd(text: []const u8, at: usize) usize {
+    var end = at;
+    while (end < text.len) {
+        if (text[end] == '\n' or (text[end] == '\r' and end + 1 < text.len and text[end + 1] == '\n')) return end;
+        if (text[end] == '\\' and end + 1 < text.len) {
+            if (text[end + 1] == 'n' or (text[end + 1] == 'r' and std.mem.startsWith(u8, text[end + 2 ..], "\\n"))) return end;
+            end += 2;
+        } else end += 1;
+    }
+    return text.len;
+}
+
+fn lineBreakLen(text: []const u8, at: usize) usize {
+    const rest = text[at..];
+    if (std.mem.startsWith(u8, rest, "\n")) return 1;
+    if (std.mem.startsWith(u8, rest, "\r\n")) return 2;
+    if (std.mem.startsWith(u8, rest, "\\n")) return 2;
+    if (std.mem.startsWith(u8, rest, "\\r\\n")) return 4;
+    return 0;
+}
+
+fn indentEnd(text: []const u8, at: usize) usize {
+    const rule = "\xe2\x94\x82";
+    var end = at;
+    while (end < text.len) {
+        if (text[end] == ' ' or text[end] == '\t') {
+            end += 1;
+        } else if (std.mem.startsWith(u8, text[end..], "\\t")) {
+            end += 2;
+        } else if (std.mem.startsWith(u8, text[end..], rule)) {
+            end += rule.len;
+        } else break;
+    }
+    return end;
+}
+
+fn startsOwnSecret(text: []const u8, at: usize) bool {
+    return lineSecretSpan(text, at, text.len, max_cut_short_secret_len) != null;
+}
+
+fn lineSecretSpan(text: []const u8, at: usize, end: usize, starts: usize) ?SecretSpan {
+    const line = text[at..end];
+    const last_start = @min(line.len, starts);
+    var start: usize = 0;
+    while (start < last_start and inSecretRun(line[start])) : (start += 1) {
+        if (start > 0 and isAssignmentKeyChar(line[start - 1])) continue;
+        if (findSecretSpan(line, start)) |span| return span;
+    }
+    return null;
+}
+
+const MaskedValue = struct {
+    start: usize,
+    end: usize,
+    closing_quote: ?u8,
+};
+
+fn lineStartSecretValue(line_ends: *RealLineEnds, at: usize) ?MaskedValue {
+    const value = secretValueAt(line_ends.text, at, line_ends.of(at)) orelse return null;
+    const extent = maskedExtent(line_ends, value.start, value.end, value.quote);
+    return .{ .start = value.start, .end = extent.end, .closing_quote = extent.closing_quote };
+}
+
+fn isQuotedValue(text: []const u8, at: usize, span: SecretSpan) bool {
+    const value_start = at + span.prefix_end;
+    if (!std.mem.eql(u8, span.kind, "assignment") or value_start == 0) return false;
+    return text[value_start - 1] == '\'' or text[value_start - 1] == '"';
+}
+
+fn lineEnd(text: []const u8, at: usize) usize {
+    var end = at;
+    while (end < text.len and lineBreakLen(text, end) == 0) end += 1;
+    return end;
+}
+
+test "maskSecretTailsAfterBreaks masks the part of a secret after a line break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    try std.testing.expectEqualStrings(
+        "{\"answer\":\"" ++ head ++ "\\n[redacted] ok\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"answer\":\"" ++ head ++ "\\nTAIL6677 ok\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        head ++ "\r\n   [redacted] ok",
+        try maskSecretTailsAfterBreaks(arena, head ++ "\r\n   TAIL6677 ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "Bearer HEADPART1234567890\\r\\n[redacted]\\n[redacted] end",
+        try maskSecretTailsAfterBreaks(arena, "Bearer HEADPART1234567890\\r\\nTAIL1\\nTAIL2 end"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"answer\":\"" ++ head ++ "\\n\\t[redacted] ok\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"answer\":\"" ++ head ++ "\\n\\tTAILESCTAB1 ok\"}"),
+    );
+    const kept = "one line\nnext line\\nmore\\\\nTAIL";
+    try std.testing.expectEqual(kept.ptr, (try maskSecretTailsAfterBreaks(arena, kept)).ptr);
+}
+
+test "a secret whose key starts inside the first run of the next line stays masked" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok # " ++ head ++ "\\n[redacted]'\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nCFG.API_KEY='LEAKB1CFGKEY11111'\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok # " ++ head ++ "\\n[redacted]\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nAuthorization:Bearer LEAKB2AUTHBEARER22222\"}"),
+    );
+    const chain = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, head ++ "\nTAIL1\nCFG.API_KEY='CHAIN3LEAK999'"));
+    try std.testing.expect(std.mem.find(u8, chain, "CHAIN3LEAK999") == null);
+    try std.testing.expect(std.mem.find(u8, chain, "TAIL1") == null);
+    const cfg_line = head ++ "\nCFG.API_KEY='LEAKB3TCFGKEY33333'";
+    try std.testing.expectEqual(cfg_line.ptr, (try joinLinesInsideSecrets(arena, cfg_line)).ptr);
+    const bearer_line = "API_KEY=FIRSTSECRET12345\nAuthorization:Bearer LEAKB4TAUTHBEARER44444";
+    try std.testing.expectEqual(bearer_line.ptr, (try joinLinesInsideSecrets(arena, bearer_line)).ptr);
+}
+
+test "a quoted value or a URL's credentials stay whole across an escaped break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    const masked = "{\"command\":\"echo ok\\nDATABASE_URL='[redacted]'\"}";
+    for ([_][]const u8{
+        "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\npart2 LEAKDBMULTI111'\"}",
+        "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\\\npart2 LEAKDBESC222'\"}",
+        "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\npart2;LEAKDBSEMI333'\"}",
+        "{\"command\":\"echo ok\\nDATABASE_URL='postgres://u:p@h\\r\\npart2 LEAKDBCRLF'\"}",
+    }) |input| {
+        try std.testing.expectEqualStrings(masked, try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input)));
+    }
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FIRSTOPEN1\\nTOKEN='LEAKSECONDQ22'\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY='[redacted]'[redacted] KP\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY='FAKEJ1Q'FAKEJ2Q KP\"}"),
+    );
+    for ([_][]const u8{
+        "{\"command\":\"echo ok\\nAPI_KEY='FAKEA1Q\\\\nTOKEN='FAKEA2Q' KP\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='FAKEF1Q\\\\\\\\\\\\nTOKEN='FAKEF2Q' KP\"}",
+        "{\"command\":\"API_KEY='FAKES1Q\\\\nTOKEN='FAKES2Q' KP\"}",
+        "{\"command\":\"export API_KEY='FAKET1Q\\\\nTOKEN='FAKET2Q' KP\"}",
+        "{\"command\":\"echo ok; API_KEY='FAKEK1Q\\\\nTOKEN='FAKEK2Q' KP\"}",
+        "{\"command\":\"echo ok && API_KEY='FAKEU1Q\\\\nTOKEN='FAKEU2Q' ./run\"}",
+    }) |input| {
+        const out = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, input));
+        for ([_][]const u8{ "1Q", "2Q" }) |marker| try std.testing.expect(std.mem.find(u8, out, marker) == null);
+        try std.testing.expect(std.mem.find(u8, out, "KP") != null or std.mem.find(u8, out, "./run") != null);
+    }
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok # [redacted]\\nhttps://[redacted]@example.com\"}",
+        try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nhttps://user:pass\\\\nLEAKURL555@example.com\"}")),
+    );
+    const url_line = head ++ "\nhttps://user:pass\\nLEAKURL444T@example.com";
+    try std.testing.expectEqual(url_line.ptr, (try joinLinesInsideSecrets(arena, url_line)).ptr);
+}
+
+test "maskSecretTailsAfterBreaks reads a payload of short assignment lines in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const max_elapsed_ms = 2000;
+    for ([_][]const u8{ "\\nAPI_KEY=a", "\\nCFG.API_KEY=a", "\\nDATABASE_URL='a", " API_KEY='a\\\\nTOKEN='b'" }) |line| {
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(arena, "sk-ant-api03-" ++ repeat("A", 40));
+        while (text.items.len < 512 * 1024) try text.appendSlice(arena, line);
+        const started = std.Io.Timestamp.now(std.testing.io, .awake);
+        const masked = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, text.items));
+        try std.testing.expect(started.untilNow(std.testing.io, .awake).toMilliseconds() < max_elapsed_ms);
+        try std.testing.expect(std.mem.find(u8, masked, "a\\n") == null and std.mem.find(u8, masked, "'b'") == null);
+    }
+}
+
+test "an unquoted value after an escaped break stops at the next escaped break" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nDATABASE_URL=[redacted]\\n[redacted]\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nDATABASE_URL=postgres://u:LEAKB5DBPASS555@h\\nBearer LEAKB5DBBEARER555555\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY=[redacted]\\nAPI_KEY='[redacted]'\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY=FIRST1234\\nAPI_KEY='LEAKB6SECONDKEY66666'\"}"),
+    );
+    try std.testing.expectEqualStrings(
+        "{\"command\":\"echo ok\\nAPI_KEY=[redacted]\\n  [redacted] done\"}",
+        try maskSecretTailsAfterBreaks(arena, "{\"command\":\"echo ok\\nAPI_KEY=SECRET123\\n  echo done\"}"),
+    );
+}
+
+fn maskPayloadForTest(arena: std.mem.Allocator, text: []const u8) ![]const u8 {
+    return maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, text));
+}
+
+fn expectMaskedForTest(masked: []const u8, leaks: []const []const u8, kept: []const u8) !void {
+    for (leaks) |leak| try std.testing.expectEqual(@as(?usize, null), std.mem.find(u8, masked, leak));
+    try std.testing.expect(std.mem.find(u8, masked, kept) != null);
+}
+
+test "a secret after an escaped backslash in a masked value is masked with it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='a\\\\TOKEN=' LEAK_BSLASH_123456'\"}", "LEAK_BSLASH_123456" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='a\\\\\\\\TOKEN=' LEAK_BSLASH_TWO'\"}", "LEAK_BSLASH_TWO" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='a\\\\https://user:pass',LEAK_BSLASH_URL@example.com\"}", "LEAK_BSLASH_URL" },
+        .{ "{\"output_delta\":\"echo ok\\nAPI_KEY='a\\\\TOKEN=' LEAK_RES_BS'\\n\"}", "LEAK_RES_BS" },
+        .{ "echo ok\nAPI_KEY='a\\TOKEN=' LEAK_RAW_BS'", "LEAK_RAW_BS" },
+    }) |case| try expectMaskedForTest(try maskPayloadForTest(arena, case[0]), &.{case[1]}, "echo ok");
+}
+
+test "a secret that starts deep in a masked value is masked with it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const long = repeat("A", 80);
+    for ([_][2][]const u8{
+        .{ "{\"command\":\"echo ok\\nTOKEN='API_KEY=https://user:" ++ long ++ "',LEAK_INNER_URL_789@example.com\"}", "LEAK_INNER_URL_789" },
+        .{ "{\"command\":\"echo ok\\nTOKEN='API_KEY=x," ++ long ++ "_TOKEN=' LEAK_LONG_KEY'\"}", "LEAK_LONG_KEY" },
+        .{ "echo ok\nTOKEN=\"API_KEY=https://user:" ++ long ++ "\",LEAK_DQ_URL@example.com", "LEAK_DQ_URL" },
+        .{ "echo ok\nTOKEN='API_KEY=x," ++ long ++ "_API_KEY=\"x' LEAK_DQ_INNER\"", "LEAK_DQ_INNER" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY=x:yAPI_KEY=Bearer LEAK_BEARER_IN_VALUE1\"}", "LEAK_BEARER_IN_VALUE1" },
+    }) |case| try expectMaskedForTest(try maskPayloadForTest(arena, case[0]), &.{case[1]}, "echo ok");
+}
+
+test "a URL's credentials never take in the next line's secret" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nPASSWORD=p@sswordLEAKED999\"}"), &.{"LEAKED999"}, "https://");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nAPI_KEY='user@LEAKED_API999'\"}"), &.{"LEAKED_API999"}, "https://");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://user:LEAKE2\\nPASSWORD=p@host.example\"}"), &.{ "LEAKE2", "host.example" }, "https://");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com\\nPASSWORD=p:1@LEAK_COLON_AT\"}"), &.{"LEAK_COLON_AT"}, "echo ok");
+}
+
+test "the bytes after a closing quote never take in a secret that starts there" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='a'TOKEN='LEAK_AFTER_QUOTE1'\"}", "LEAK_AFTER_QUOTE1" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='a'Bearer LEAK_BEARER_TOKEN_123456\"}", "LEAK_BEARER_TOKEN_123456" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='a'https://user:pass,LEAK_URL_PASS@example.com\"}", "LEAK_URL_PASS" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='a'CFG.TOKEN='LEAK_CFG_TOKEN'\"}", "LEAK_CFG_TOKEN" },
+        .{ "echo ok\nAPI_KEY=\"a\"TOKEN=\"LEAK_DQ_TOKEN\"", "LEAK_DQ_TOKEN" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='a'b'LEAK_SECOND_QUOTE'\"}", "LEAK_SECOND_QUOTE" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='a'LEAKPART2'LEAKPART3'LEAKPART4 && echo done\"}", "LEAKPART" },
+        .{ "echo ok\nAPI_KEY=\"a\"LEAKPART5\"LEAKPART6\" && echo done", "LEAKPART" },
+        .{ "{\"command\":\"echo ok\\nTOKEN='A API_KEY=B'LEAKA1\"}", "LEAKA1" },
+        .{ "{\"command\":\"echo ok\\nTOKEN='API_KEY= TOKEN=API_KEY='LEAKA3LEAKA3b\"}", "LEAKA3" },
+        .{ "{\"command\":\"echo ok\\nDATABASE_URL='bTOKEN=LEAKB1TOKEN='\"}", "LEAKB1" },
+    }) |case| try expectMaskedForTest(try maskPayloadForTest(arena, case[0]), &.{case[1]}, "echo ok");
+}
+
+test "a quote left open never takes in a later line's secret" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][]const u8{
+        "{\"command\":\"echo ok\\nDATABASE_URL='UNCLOSED1\\nexport TOKEN='part1 LEAKED_SECRET2'\"}",
+        "{\"command\":\"echo ok\\nDATABASE_URL='UNCLOSED1\\nexport TOKEN=' LEAKED_SECRET2'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='UNCLOSED1\\nexport DATABASE_URL='postgres://u:p@h;LEAKED_SECRET2'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='UNCLOSED1\\nexport TOKEN='part1 LEAKED_SECRET2'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='UNCLOSED1\\necho ok && TOKEN='part1 LEAKED_SECRET2'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='UNCLOSED1\\r\\nTOKEN='LEAKED_SECRET2'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='UNCLOSED1\\n\\t  TOKEN='LEAKED_SECRET2'\"}",
+        "{\"command\":\"echo ok\\nAPI_KEY='UNCLOSED1\\nhttps://user:p'\\\\nLEAKED_SECRET2@example.com\"}",
+    }) |input| try expectMaskedForTest(try maskPayloadForTest(arena, input), &.{ "UNCLOSED1", "LEAKED_SECRET2" }, "echo ok");
+}
+
+test "a quoted value that opens with an escaped break is masked whole" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for ([_][2][]const u8{
+        .{ "{\"command\":\"echo ok\\nDATABASE_URL='\\npostgres://u:LEAK_DBPASS@h/db'\"}", "LEAK_DBPASS" },
+        .{ "{\"command\":\"echo ok\\nDATABASE_URL='\\nLEAKED_DB_LINE2'\"}", "LEAKED_DB_LINE2" },
+        .{ "{\"command\":\"echo ok\\nAPI_KEY='\\nLEAKED_SECRET_LINE2'\"}", "LEAKED_SECRET_LINE2" },
+        .{ "{\"command\":\"echo ok\\nPRIVATE_KEY='\\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSj'\"}", "MIIEvQIBADANBgkq" },
+    }) |case| try expectMaskedForTest(try maskPayloadForTest(arena, case[0]), &.{case[1]}, "echo ok");
+}
+
+test "a split tail never takes in a URL that starts a later line or a run" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    for ([_][2][]const u8{
+        .{ "{\"command\":\"echo ok # " ++ head ++ "\\nTAIL1\\nhttps://user:pass\\\\nLEAK_CHAIN_URL@example.com\"}", "LEAK_CHAIN_URL" },
+        .{ "{\"command\":\"echo ok # " ++ head ++ "\\nTAIL1\\nhttps://user:pass\\nLEAK_CHAIN_URL2@example.com\"}", "LEAK_CHAIN_URL2" },
+        .{ "{\"command\":\"echo ok # " ++ head ++ "\\nurl:https://user:pass\\\\nLEAK_INNER_URL@example.com\"}", "LEAK_INNER_URL" },
+        .{ "{\"command\":\"echo ok # " ++ head ++ "\\nfoohttps://user:pass,LEAK_FOO_URL@example.com\"}", "LEAK_FOO_URL" },
+    }) |case| try expectMaskedForTest(try maskPayloadForTest(arena, case[0]), &.{ case[1], "TAIL1", "AAAAAA" }, "echo ok");
+}
+
+test "split secret joins keep a secret that starts the next line and reach past a rule and a long token" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const head = "sk-ant-api03-" ++ repeat("A", 40);
+    for ([_][]const u8{
+        "key " ++ head ++ "\n  Bearer SECONDTOKEN1234567890 ok",
+        "key " ++ head ++ "\n  API_KEY='SECONDPASSWORD12345' ok",
+        "{\"command\":\"true '" ++ head ++ "\\n  Bearer SECONDTOKEN1234567890'\"}",
+        "{\"command\":\"echo ok # " ++ head ++ "\\nBearer SECONDTOKEN1234567890\\nAPI_KEY='SECONDPASSWORD12345'\"}",
+    }) |text| {
+        try std.testing.expectEqual(text.ptr, (try joinLinesInsideSecrets(arena, text)).ptr);
+        const masked = try maskSecretsCutShort(arena, try maskSecretTailsAfterBreaks(arena, text));
+        try std.testing.expect(std.mem.find(u8, masked, "SECOND") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "key ") != null or std.mem.find(u8, masked, "command") != null);
+    }
+    const chain = head ++ "\nBearer HEADPART1234567890\nTAIL1 end";
+    try std.testing.expectEqualStrings(head ++ "\nBearer HEADPART1234567890TAIL1 end", try joinLinesInsideSecrets(arena, chain));
+    try std.testing.expectEqualStrings(head ++ "\n[redacted]\n[redacted] end", try maskSecretTailsAfterBreaks(arena, chain));
+    try std.testing.expectEqualStrings(
+        "\xe2\x94\x82 key " ++ head ++ "TAIL2",
+        try joinLinesInsideSecrets(arena, "\xe2\x94\x82 key " ++ head ++ "\n\xe2\x94\x82 TAIL2"),
+    );
+    const long = "Bearer " ++ repeat("J", 1100);
+    try std.testing.expectEqualStrings(long ++ "TAIL3 ok", try joinLinesInsideSecrets(arena, long ++ "\nTAIL3 ok"));
+    try std.testing.expectEqualStrings(long ++ "\n[redacted] ok", try maskSecretTailsAfterBreaks(arena, long ++ "\nTAIL3 ok"));
+    for ([_][]const u8{
+        "https://example.com/cb?access_token=" ++ repeat("V", 1500),
+        "https://example.com/cb?a=1&access_token=" ++ repeat("V", 1500),
+        "export CFG.API_KEY=" ++ repeat("V", 1500),
+    }) |head_line| {
+        const text = try std.mem.concat(arena, u8, &.{ head_line, "\nTAIL4 ok" });
+        const joined = try std.mem.concat(arena, u8, &.{ head_line, "TAIL4 ok" });
+        const masked = try std.mem.concat(arena, u8, &.{ head_line, "\n[redacted] ok" });
+        try std.testing.expectEqualStrings(joined, try joinLinesInsideSecrets(arena, text));
+        try std.testing.expectEqualStrings(masked, try maskSecretTailsAfterBreaks(arena, text));
+    }
+}
+
+const max_cut_short_secret_len = 512;
+
+pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    return maskCutShortMarkers(arena, try maskSecrets(arena, text));
+}
+
+pub fn maskSecretsCutShortCollect(arena: std.mem.Allocator, text: []const u8, values: *SecretValues) std.mem.Allocator.Error![]const u8 {
+    return maskCutShortMarkers(arena, try maskSecretsWith(arena, text, values));
+}
+
+fn maskCutShortMarkers(arena: std.mem.Allocator, masked: []const u8) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var copied: usize = 0;
+    var changed = false;
+    var last_marker_end: usize = 0;
+    var i: usize = 0;
+    while (i < masked.len) {
+        const marker_len: usize = if (std.mem.startsWith(u8, masked[i..], "...") or std.mem.startsWith(u8, masked[i..], "\u{2026}")) 3 else 0;
+        if (marker_len == 0) {
+            i += 1;
+            continue;
+        }
+        if (cutShortSecretStart(masked, @max(@max(copied, last_marker_end), i -| max_cut_short_secret_len), i)) |start| {
+            try out.appendSlice(arena, masked[copied..start]);
+            try out.appendSlice(arena, "[redacted]");
+            copied = i;
+            changed = true;
+        }
+        i += marker_len;
+        while (i < masked.len and masked[i] == '.') i += 1;
+        last_marker_end = i;
+    }
+    if (!changed) return masked;
+    try out.appendSlice(arena, masked[copied..]);
+    return out.items;
+}
+
+fn cutShortSecretStart(text: []const u8, floor: usize, end: usize) ?usize {
+    var word_start = end;
+    while (word_start > floor and !std.ascii.isWhitespace(text[word_start - 1])) word_start -= 1;
+    if (std.mem.findLast(u8, text[word_start..end], "://")) |relative| {
+        const credential_start = word_start + relative + 3;
+        const authority = text[credential_start..end];
+        if (std.mem.findAny(u8, authority, "/?#@") == null and std.mem.findScalar(u8, authority, ':') != null) return credential_start;
+    }
+    var run_start = end;
+    while (run_start > floor and inSecretRun(text[run_start - 1])) run_start -= 1;
+    if (run_start == end) return null;
+    const bearer = "Bearer ";
+    if (run_start >= floor + bearer.len and std.mem.eql(u8, text[run_start - bearer.len .. run_start], bearer)) return run_start;
+    var earliest: ?usize = null;
+    for (token_prefixes) |prefix| {
+        var search = run_start;
+        while (std.mem.find(u8, text[search..end], prefix)) |relative| {
+            const at = search + relative;
+            if (at == run_start or !isTokenChar(text[at - 1])) {
+                if (earliest == null or at < earliest.?) earliest = at;
+                break;
+            }
+            search = at + 1;
+        }
+    }
+    return earliest;
+}
+
+const redacted_marker = "[redacted]";
+
+pub const UrlAuthority = struct {
+    start: usize,
+    host_start: usize,
+    end: usize,
+};
+
+pub fn urlAuthority(url: []const u8) ?UrlAuthority {
+    const scheme_end = std.mem.find(u8, url, "://") orelse return null;
+    const start = scheme_end + "://".len;
+    const end = firstDelimiter(url, start, "/?#");
+    return .{ .start = start, .host_start = urlUserInfoEnd(url, start, end), .end = end };
+}
+
+fn urlUserInfoEnd(url: []const u8, start: usize, end: usize) usize {
+    return if (std.mem.findScalarLast(u8, url[start..end], '@')) |at| start + at + 1 else start;
+}
+
+pub fn redactUrlWithNoHost(alloc: std.mem.Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
+    const redacted = try redactUrlForDisplay(alloc, raw_url);
+    const start = if (urlAuthority(redacted)) |authority| authority.start else 0;
+    const user_info_end = urlUserInfoEnd(redacted, start, redacted.len);
+    if (user_info_end == start) return redacted;
+    defer alloc.free(redacted);
+    return std.mem.concat(alloc, u8, &.{ redacted[0..start], redacted_marker ++ "@", redacted[user_info_end..] });
 }
 
 pub fn redactUrlForDisplay(alloc: std.mem.Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
 
-    const scheme_end = std.mem.find(u8, raw_url, "://");
+    const authority = urlAuthority(raw_url);
     var query_search_start: usize = 0;
-    if (scheme_end) |end| {
-        const authority_start = end + "://".len;
-        const authority_end = firstDelimiter(raw_url, authority_start, "/?#");
-        if (std.mem.findScalar(u8, raw_url[authority_start..authority_end], '@')) |at| {
-            out.writer.writeAll(raw_url[0..authority_start]) catch return error.OutOfMemory;
-            out.writer.writeAll("[redacted]@") catch return error.OutOfMemory;
-            out.writer.writeAll(raw_url[authority_start + at + 1 .. authority_end]) catch return error.OutOfMemory;
+    if (authority) |parts| {
+        if (parts.host_start > parts.start) {
+            out.writer.writeAll(raw_url[0..parts.start]) catch return error.OutOfMemory;
+            out.writer.writeAll(redacted_marker ++ "@") catch return error.OutOfMemory;
+            out.writer.writeAll(raw_url[parts.host_start..parts.end]) catch return error.OutOfMemory;
         } else {
-            out.writer.writeAll(raw_url[0..authority_end]) catch return error.OutOfMemory;
+            out.writer.writeAll(raw_url[0..parts.end]) catch return error.OutOfMemory;
         }
-        query_search_start = authority_end;
+        query_search_start = parts.end;
     }
 
-    if (scheme_end == null) query_search_start = 0;
     const query_marker = std.mem.findScalarPos(u8, raw_url, query_search_start, '?') orelse {
-        if (scheme_end == null) {
+        if (authority == null) {
             out.writer.writeAll(raw_url) catch return error.OutOfMemory;
         } else {
             out.writer.writeAll(raw_url[query_search_start..]) catch return error.OutOfMemory;
         }
         return out.toOwnedSlice() catch return error.OutOfMemory;
     };
-    if (scheme_end == null) {
+    if (authority == null) {
         out.writer.writeAll(raw_url[0 .. query_marker + 1]) catch return error.OutOfMemory;
     } else {
         out.writer.writeAll(raw_url[query_search_start .. query_marker + 1]) catch return error.OutOfMemory;
@@ -528,7 +2041,7 @@ pub fn redactUrlForDisplay(alloc: std.mem.Allocator, raw_url: []const u8) error{
         if (equals < segment_end) {
             out.writer.writeByte('=') catch return error.OutOfMemory;
             if (sensitiveUrlQueryKey(raw_url[segment_start..equals])) {
-                out.writer.writeAll("[redacted]") catch return error.OutOfMemory;
+                out.writer.writeAll(redacted_marker) catch return error.OutOfMemory;
             } else {
                 out.writer.writeAll(raw_url[equals + 1 .. segment_end]) catch return error.OutOfMemory;
             }
@@ -567,7 +2080,18 @@ const TerminalSafeToken = struct {
     bytes: []const u8,
 };
 
+const EscapedCodepoints = enum { non_printing, controls };
+
 fn terminalSafeToken(raw: []const u8, index: usize, buf: *[12]u8) TerminalSafeToken {
+    return escapedToken(raw, index, buf, .non_printing);
+}
+
+fn escapedToken(
+    raw: []const u8,
+    index: usize,
+    buf: *[12]u8,
+    comptime codepoints: EscapedCodepoints,
+) TerminalSafeToken {
     const byte = raw[index];
     if (byte < 0x20 or byte == 0x7f) {
         return .{ .source_len = 1, .bytes = writeByteEscape(buf, byte) };
@@ -587,7 +2111,11 @@ fn terminalSafeToken(raw: []const u8, index: usize, buf: *[12]u8) TerminalSafeTo
     const codepoint = display_width.decodeUtf8Sequence(sequence) catch {
         return .{ .source_len = 1, .bytes = writeByteEscape(buf, byte) };
     };
-    if (isNonPrintingCodepoint(codepoint)) {
+    const escape = switch (codepoints) {
+        .non_printing => isNonPrintingCodepoint(codepoint),
+        .controls => codepoint >= 0x80 and codepoint <= 0x9f,
+    };
+    if (escape) {
         return .{ .source_len = sequence_len, .bytes = writeCodepointEscape(buf, codepoint) };
     }
     return .{ .source_len = sequence_len, .bytes = sequence };
@@ -671,9 +2199,13 @@ fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     return null;
 }
 
+const inline_key_prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-" };
+const github_token_prefixes = [_][]const u8{ "ghp_", "gho_", "ghu_", "ghs_", "ghr_" };
+const aws_key_prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
+
 fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
     if (start > 0 and isTokenChar(text[start - 1])) return null;
-    const prefixes = [_][]const u8{ "sk-", "sk_live_", "pk_live_", "github_pat_", "xoxb-", "xoxp-", "Bearer " };
+    const prefixes = inline_key_prefixes ++ [_][]const u8{"Bearer "};
     for (prefixes) |prefix| {
         if (start + prefix.len < text.len and std.mem.startsWith(u8, text[start..], prefix)) {
             var end = start + prefix.len;
@@ -688,11 +2220,14 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
 
 fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
     if (start + 40 > text.len) return null;
-    if (!(std.mem.startsWith(u8, text[start..], "ghp_") or
-        std.mem.startsWith(u8, text[start..], "gho_") or
-        std.mem.startsWith(u8, text[start..], "ghu_") or
-        std.mem.startsWith(u8, text[start..], "ghs_") or
-        std.mem.startsWith(u8, text[start..], "ghr_"))) return null;
+    var found = false;
+    for (github_token_prefixes) |prefix| {
+        if (std.mem.startsWith(u8, text[start..], prefix)) {
+            found = true;
+            break;
+        }
+    }
+    if (!found) return null;
     var end = start + 4;
     while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
     if (end - (start + 4) < 36) return null;
@@ -700,8 +2235,7 @@ fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
 }
 
 fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
-    const prefixes = [_][]const u8{ "AKIA", "ASIA", "AIDA", "AGPA", "AROA", "ANPA" };
-    for (prefixes) |prefix| {
+    for (aws_key_prefixes) |prefix| {
         if (start + 20 > text.len or !std.mem.startsWith(u8, text[start..], prefix)) continue;
         const candidate = text[start .. start + 20];
         for (candidate) |c| {
@@ -965,6 +2499,42 @@ test "isModelSafeText rejects nul bytes and invalid utf-8" {
     try std.testing.expect(!isModelSafeText("\xff"));
 }
 
+test "incompleteUtf8Tail counts the bytes of a sequence the buffer cut short" {
+    const cases = [_]struct { bytes: []const u8, tail: usize }{
+        .{ .bytes = "", .tail = 0 },
+        .{ .bytes = "plain", .tail = 0 },
+        .{ .bytes = "a\xd0", .tail = 1 },
+        .{ .bytes = "a\xd0\xaf", .tail = 0 },
+        .{ .bytes = "a\xe2", .tail = 1 },
+        .{ .bytes = "a\xe2\x82", .tail = 2 },
+        .{ .bytes = "a\xe2\x82\xac", .tail = 0 },
+        .{ .bytes = "a\xf0", .tail = 1 },
+        .{ .bytes = "a\xf0\x9f", .tail = 2 },
+        .{ .bytes = "a\xf0\x9f\x98", .tail = 3 },
+        .{ .bytes = "a\xf0\x9f\x98\x80", .tail = 0 },
+        .{ .bytes = "a\xff", .tail = 0 },
+        .{ .bytes = "a\xf8\x80", .tail = 0 },
+        .{ .bytes = "\x9f", .tail = 0 },
+        .{ .bytes = "\x9f\x9f\x9f", .tail = 0 },
+        .{ .bytes = "a\xf0\x9f\x9f\x9f", .tail = 0 },
+        .{ .bytes = "\xf0\x9f\x98\x80\xd0", .tail = 1 },
+    };
+    for (cases) |case| try std.testing.expectEqual(case.tail, incompleteUtf8Tail(case.bytes));
+}
+
+test "incompleteUtf8Tail agrees with every cut of every character width" {
+    const characters = [_][]const u8{ "\xd0\xaf", "\xe2\x82\xac", "\xf0\x9f\x98\x80" };
+    for (characters) |character| {
+        for (1..character.len + 1) |cut| {
+            var buffer: [1 + 4]u8 = undefined;
+            buffer[0] = 'a';
+            @memcpy(buffer[1..][0..cut], character[0..cut]);
+            const expected = if (cut == character.len) 0 else cut;
+            try std.testing.expectEqual(expected, incompleteUtf8Tail(buffer[0 .. 1 + cut]));
+        }
+    }
+}
+
 test "sanitizeModelText returns replacement text for unsafe input" {
     const alloc = std.testing.allocator;
 
@@ -1130,6 +2700,902 @@ test "maskSecrets masks expanded model-facing secret patterns" {
     try std.testing.expect(std.mem.find(u8, masked, "AKIA0123456789ABCDEF") == null);
 }
 
+test "secretSafePrefixLen keeps text that fits or a cut between words" {
+    const text = "alpha beta gamma";
+    try std.testing.expectEqual(text.len, secretSafePrefixLen(text, text.len));
+    try std.testing.expectEqual(text.len, secretSafePrefixLen(text, text.len + 8));
+
+    try std.testing.expectEqual(@as(usize, 11), secretSafePrefixLen(text, 11));
+
+    try std.testing.expectEqual(@as(usize, 6), secretSafePrefixLen("alpha beta", 7));
+}
+
+test "secretSafePrefixLen never keeps part of a key or token the cut splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct {
+        value: []const u8,
+        secret_start: usize,
+        probe: []const u8,
+    }{
+        .{
+            .value = "export KEY_ID " ++ "ghp_" ++ repeat("A", 36),
+            .secret_start = "export KEY_ID ".len,
+            .probe = "AAAAAA",
+        },
+        .{
+            .value = "export KEY_ID " ++ "sk-proj-" ++ repeat("b", 40),
+            .secret_start = "export KEY_ID ".len,
+            .probe = "bbbbbb",
+        },
+        .{
+            .value = "export KEY_ID " ++ "AKIA" ++ repeat("Q", 16),
+            .secret_start = "export KEY_ID ".len,
+            .probe = "QQQQQQ",
+        },
+        .{
+            .value = "export KEY_ID " ++ "xoxb-" ++ repeat("1", 30),
+            .secret_start = "export KEY_ID ".len,
+            .probe = "111111",
+        },
+        .{
+            .value = "run curl -H \"Authorization: " ++ "Bearer " ++ repeat("t", 40),
+            .secret_start = "run curl -H \"Authorization: ".len,
+            .probe = "tttttt",
+        },
+    };
+
+    for (cases) |case| {
+        for (case.secret_start..case.value.len) |cut| {
+            const kept = case.value[0..secretSafePrefixLen(case.value, cut)];
+            try std.testing.expect(std.mem.startsWith(u8, case.value, kept));
+            const masked = try maskSecrets(arena, kept);
+            try std.testing.expect(std.mem.find(u8, masked, case.probe) == null);
+        }
+        _ = arena_state.reset(.retain_capacity);
+    }
+}
+
+test "secretSafePrefixLen leaves out a URL whose credential the cut splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const value = "clone https://admin:P\u{e4}ss1234@example.com/repo now";
+    const credential_start = "clone https://".len;
+    const at = std.mem.findScalar(u8, value, '@').?;
+
+    for (credential_start..at) |cut| {
+        if ((value[cut] & 0xc0) == 0x80) continue;
+        try std.testing.expectEqualStrings("clone ", value[0..secretSafePrefixLen(value, cut)]);
+    }
+
+    const kept = value[0..secretSafePrefixLen(value, at + 4)];
+    const masked = try maskSecrets(arena, kept);
+    try std.testing.expect(std.mem.find(u8, masked, "admin:P") == null);
+}
+
+test "secretSafePrefixLen keeps CJK text before a cut and minified JSON up to a delimiter" {
+    try std.testing.expectEqual(
+        @as(usize, 6),
+        secretSafePrefixLen("\u{4e2d}\u{6587}\u{4e2d}\u{6587}", 7),
+    );
+
+    const value = "{\"a\":\"xyz\",\"b\":\"" ++ "ghp_" ++ repeat("A", 36) ++ "\"}";
+    const token_start = "{\"a\":\"xyz\",\"b\":\"".len;
+    const kept = value[0..secretSafePrefixLen(value, token_start + 10)];
+    try std.testing.expect(std.mem.endsWith(u8, kept, "\"b\":\""));
+}
+
+test "secretSafePrefixLen keeps a long run but not a token that starts near its cut" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try std.testing.expectEqual(@as(usize, 1200), secretSafePrefixLen(repeat("a", 2200), 1200));
+
+    const near = repeat("x", 600) ++ "ghp_" ++ repeat("A", 36) ++ " end";
+    var cut: usize = 601;
+    while (cut <= 639) : (cut += 1) {
+        const kept = secretSafePrefixLen(near, cut);
+        if (cut >= 600 + "ghp_".len) {
+            try std.testing.expectEqual(@as(usize, 600), kept);
+        } else {
+            try std.testing.expectEqual(cut, kept);
+        }
+    }
+
+    const long = repeat("x", 600) ++ " ghp_" ++ repeat("A", 36) ++ repeat("y", 600);
+    const long_cut = 600 + " ghp_".len + 36 + 520;
+    try std.testing.expectEqual(long_cut, secretSafePrefixLen(long, long_cut));
+    const masked = try maskSecrets(arena, long[0..long_cut]);
+    try std.testing.expect(std.mem.find(u8, masked, "[redacted]") != null);
+    try std.testing.expect(std.mem.find(u8, masked, "AAAAAA") == null);
+}
+
+test "secretSafeSuffixStart skips the rest of a split token or a URL credential" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const token_value = "start " ++ "ghp_" ++ repeat("A", 36) ++ " end";
+    const token_start = "start ".len;
+    const token_end_space = std.mem.findScalarLast(u8, token_value, ' ').?;
+    const token_end_start = token_end_space + 1;
+
+    try std.testing.expectEqual(@as(usize, 0), secretSafeSuffixStart(token_value, 0));
+    try std.testing.expectEqual(token_start, secretSafeSuffixStart(token_value, token_start));
+    try std.testing.expectEqual(token_end_start, secretSafeSuffixStart(token_value, token_end_start));
+    for (token_start + "ghp_".len..token_start + "ghp_".len + 36) |start| {
+        try std.testing.expectEqual(token_end_space, secretSafeSuffixStart(token_value, start));
+    }
+
+    const url_value = "go https://admin:P\u{e4}ss1234@example.com/x end";
+    const credential_start = "go https://".len;
+    const at = std.mem.findScalar(u8, url_value, '@').?;
+    for (credential_start..at) |start| {
+        if ((url_value[start] & 0xc0) == 0x80) continue;
+        const result = secretSafeSuffixStart(url_value, start);
+        try std.testing.expect(result >= at + 1);
+        const masked = try maskSecrets(arena, url_value[result..]);
+        try std.testing.expect(std.mem.find(u8, masked, "admin") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "ss1234") == null);
+    }
+
+    const bearer_value = "curl -H \"Authorization: Bearer " ++ repeat("t", 40) ++ "\" end";
+    const bearer_start = std.mem.find(u8, bearer_value, "Bearer ").?;
+    for (bearer_start + "B".len..bearer_start + "Bearer t".len) |start| {
+        const masked = try maskSecrets(arena, bearer_value[secretSafeSuffixStart(bearer_value, start)..]);
+        try std.testing.expect(std.mem.find(u8, masked, "tttttt") == null);
+    }
+
+    const assignment = "set AWS_SECRET_ACCESS_KEY=wJalr/XUtnF+EMIK7=MDENG end";
+    const value_start = std.mem.findScalar(u8, assignment, '=').? + 1;
+    const end_space = std.mem.findScalarLast(u8, assignment, ' ').?;
+    for (value_start..end_space) |start| {
+        try std.testing.expectEqual(end_space, secretSafeSuffixStart(assignment, start));
+    }
+
+    const quoted = "run PASSWORD=\"hunter2 topsecretvalue\" next";
+    const key_start = std.mem.find(u8, quoted, "PASSWORD").?;
+    const closing_quote = std.mem.findScalarLast(u8, quoted, '"').?;
+    var start = key_start;
+    while (start <= closing_quote) : (start += 1) {
+        const masked = try maskSecrets(arena, quoted[secretSafeSuffixStart(quoted, start)..]);
+        try std.testing.expect(std.mem.find(u8, masked, "hunter2") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "topsecret") == null);
+        try std.testing.expect(std.mem.find(u8, masked, "secretvalue") == null);
+    }
+
+    const long_quoted = "run export GCP_SECRET='" ++ repeat("MIIEvQ key part ", 150) ++ "' && gcloud auth; exit 1";
+    var long_start: usize = 1100;
+    while (long_start < long_quoted.len) : (long_start += 97) {
+        const masked = try maskSecrets(arena, long_quoted[secretSafeSuffixStart(long_quoted, long_start)..]);
+        try std.testing.expect(std.mem.find(u8, masked, "MIIEvQ") == null);
+    }
+
+    var capped: std.Io.Writer.Allocating = .init(arena);
+    try capped.writer.writeAll("export APP_SECRET=\"");
+    for (0..20) |index| try capped.writer.print("x{d}_token=v ", .{index});
+    try capped.writer.writeAll(repeat("hidden part of the value ", 70));
+    try capped.writer.writeAll("\" && run");
+    const capped_value = capped.written();
+    long_start = 1100;
+    while (long_start < capped_value.len) : (long_start += 61) {
+        const masked = try maskSecrets(arena, capped_value[secretSafeSuffixStart(capped_value, long_start)..]);
+        try std.testing.expect(std.mem.find(u8, masked, "hidden") == null);
+    }
+
+    var database: std.Io.Writer.Allocating = .init(arena);
+    try database.writer.writeAll("export DATABASE_URL=\"postgres://u:p@h/db?options=dbsecret ");
+    try database.writer.writeAll(repeat("part of the value ", 70));
+    try database.writer.writeAll("\" && run");
+    const database_value = database.written();
+    long_start = 1100;
+    while (long_start < database_value.len) : (long_start += 61) {
+        const masked = try maskSecrets(arena, database_value[secretSafeSuffixStart(database_value, long_start)..]);
+        try std.testing.expect(std.mem.find(u8, masked, "dbsecret") == null);
+    }
+}
+
+test "secretSafeSuffixStart skips many adjacent secrets without a deep stack" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plain = "K=\"a b\" ";
+    const plain_value = try arena.alloc(u8, plain.len * 20000 + "end".len);
+    var index: usize = 0;
+    while (index < 20000) : (index += 1) @memcpy(plain_value[index * plain.len ..][0..plain.len], plain);
+    @memcpy(plain_value[plain.len * 20000 ..], "end");
+    try std.testing.expectEqual(@as(usize, "K=\"".len), secretSafeSuffixStart(plain_value, "K=\"".len));
+
+    const repeat_text = "PASSWORD=\"a b\" ";
+    const value = try arena.alloc(u8, repeat_text.len * 20000 + "end".len);
+    index = 0;
+    while (index < 20000) : (index += 1) @memcpy(value[index * repeat_text.len ..][0..repeat_text.len], repeat_text);
+    @memcpy(value[repeat_text.len * 20000 ..], "end");
+
+    const tail_start = secretSafeSuffixStart(value, "PASSWORD=\"".len);
+    try std.testing.expectEqual("PASSWORD=\"a b\"".len - 1, tail_start);
+    const masked = try maskSecrets(arena, value[tail_start..]);
+    try std.testing.expect(std.mem.find(u8, masked, "a b") == null);
+}
+
+test "secretSafeSuffixStart stays cheap on a line of many equals signs" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const equals = try arena.alloc(u8, 16000 + " end".len);
+    @memset(equals[0..16000], '=');
+    @memcpy(equals[16000..], " end");
+    var back: usize = 1;
+    while (back <= 4) : (back += 1) {
+        try std.testing.expect(secretSafeSuffixStart(equals, 16000 - back) <= 16000);
+    }
+
+    const assignment = "TOKEN=a ";
+    const repeated = try arena.alloc(u8, assignment.len * 3000 + "end".len);
+    var index: usize = 0;
+    while (index < 3000) : (index += 1) @memcpy(repeated[index * assignment.len ..][0..assignment.len], assignment);
+    @memcpy(repeated[assignment.len * 3000 ..], "end");
+    back = 1;
+    while (back <= 4) : (back += 1) {
+        _ = secretSafeSuffixStart(repeated, repeated.len - back);
+    }
+}
+
+test "secretSafePrefixLen and secretSafeSuffixStart leave no part of a planted secret" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const planted = [_]struct {
+        secret: []const u8,
+        probes: []const []const u8,
+    }{
+        .{ .secret = "ghp_" ++ repeat("A", 36), .probes = &[_][]const u8{"AAAAAA"} },
+        .{ .secret = "sk-proj-" ++ repeat("b", 40), .probes = &[_][]const u8{"bbbbbb"} },
+        .{ .secret = "AKIA" ++ repeat("Q", 16), .probes = &[_][]const u8{"QQQQQQ"} },
+        .{ .secret = "xoxb-" ++ repeat("1", 30), .probes = &[_][]const u8{"111111"} },
+        .{ .secret = "Bearer " ++ repeat("t", 40), .probes = &[_][]const u8{"tttttt"} },
+        .{
+            .secret = "https://admin:P\u{e4}ss1234@example.com/repo",
+            .probes = &[_][]const u8{ "admin:", "ss1234" },
+        },
+        .{
+            .secret = "PASSWORD=\"hunter2 topsecretvalue\"",
+            .probes = &[_][]const u8{ "hunter2", "topsecret" },
+        },
+        .{
+            .secret = "GCP_SECRET='" ++ repeat("MIIEvQ key part ", 150) ++ "'",
+            .probes = &[_][]const u8{"MIIEvQ"},
+        },
+        .{
+            .secret = "APP_SECRET=\"x0_token=v x1_token=v x2_token=v x3_token=v x4_token=v x5_token=v x6_token=v x7_token=v x8_token=v x9_token=v x10_token=v x11_token=v x12_token=v x13_token=v x14_token=v x15_token=v x16_token=v x17_token=v x18_token=v x19_token=v " ++ repeat("hidden part of the value ", 70) ++ "\"",
+            .probes = &[_][]const u8{"hidden"},
+        },
+        .{
+            .secret = "DATABASE_URL=\"postgres://u:p@h/db?options=dbsecret " ++ repeat("part of the value ", 70) ++ "\"",
+            .probes = &[_][]const u8{"dbsecret"},
+        },
+    };
+
+    const filler = [_][]const u8{ "alpha", "run", "42", "{", "\"", ":", ",", " ", "\u{4e2d}", "x" };
+
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+
+    var value_buf: [4 * 1024]u8 = undefined;
+    var round: usize = 0;
+    while (round < 2000) : (round += 1) {
+        var len: usize = 0;
+        for (0..random.intRangeAtMost(usize, 1, 6)) |_| {
+            const word = filler[random.uintLessThan(usize, filler.len)];
+            @memcpy(value_buf[len..][0..word.len], word);
+            len += word.len;
+        }
+        const choice = planted[random.uintLessThan(usize, planted.len)];
+        @memcpy(value_buf[len..][0..choice.secret.len], choice.secret);
+        len += choice.secret.len;
+        for (0..random.intRangeAtMost(usize, 1, 6)) |_| {
+            const word = filler[random.uintLessThan(usize, filler.len)];
+            @memcpy(value_buf[len..][0..word.len], word);
+            len += word.len;
+        }
+        const value = value_buf[0..len];
+
+        const masked_value = try maskSecrets(arena, value);
+        var maskable = true;
+        for (choice.probes) |probe| {
+            if (std.mem.find(u8, masked_value, probe) != null) maskable = false;
+        }
+        if (!maskable) {
+            _ = arena_state.reset(.retain_capacity);
+            continue;
+        }
+
+        const cut = random.intRangeAtMost(usize, 1, value.len - 1);
+        const kept = value[0..secretSafePrefixLen(value, cut)];
+
+        var tail = random.intRangeAtMost(usize, 0, value.len);
+        while (tail > 0 and tail < value.len and (value[tail] & 0xc0) == 0x80) tail -= 1;
+        const rest = value[secretSafeSuffixStart(value, tail)..];
+
+        const masked_kept = try maskSecrets(arena, kept);
+        const masked_rest = try maskSecrets(arena, rest);
+        for (choice.probes) |probe| {
+            try std.testing.expect(std.mem.find(u8, masked_kept, probe) == null);
+            try std.testing.expect(std.mem.find(u8, masked_rest, probe) == null);
+        }
+        _ = arena_state.reset(.retain_capacity);
+    }
+}
+
+const cut_short_cases = [_]struct { text: []const u8, masked: []const u8 }{
+    .{
+        .text = "sent to keeper · deploy with ghp_AAAAAAAAAAAA...",
+        .masked = "sent to keeper · deploy with [redacted]...",
+    },
+    .{
+        .text = "curl -H \"Authorization: Bearer abc...",
+        .masked = "curl -H \"Authorization: Bearer [redacted]...",
+    },
+    .{
+        .text = "curl -H \"Authorization: Bearer abcdefgh...",
+        .masked = "curl -H \"Authorization: [redacted]",
+    },
+    .{
+        .text = "clone https://admin:P\u{e4}ss...",
+        .masked = "clone https://[redacted]...",
+    },
+    .{ .text = "aws AKIA1234\u{2026} done", .masked = "aws [redacted]\u{2026} done" },
+    .{
+        .text = "key sk-proj-abc... and xoxb-12... end",
+        .masked = "key [redacted]... and [redacted]... end",
+    },
+    .{ .text = "x ghp_AAAA........ y", .masked = "x [redacted]........ y" },
+    .{ .text = "and so on...", .masked = "and so on..." },
+    .{ .text = "see https://example.com/docs...", .masked = "see https://example.com/docs..." },
+    .{ .text = "it costs 3.50...", .masked = "it costs 3.50..." },
+    .{ .text = "ghp_ is a prefix", .masked = "ghp_ is a prefix" },
+    .{ .text = "wait...", .masked = "wait..." },
+    .{ .text = "", .masked = "" },
+};
+
+test "maskSecretsCutShort masks a secret a cut marker ends and leaves other text alone" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (cut_short_cases) |case| {
+        try std.testing.expectEqualStrings(case.masked, try maskSecretsCutShort(arena, case.text));
+    }
+
+    const whole = try maskSecretsCutShort(arena, "t ghp_" ++ repeat("A", 36) ++ "...");
+    try std.testing.expect(std.mem.find(u8, whole, "AAAAAA") == null);
+
+    const dots = "a " ++ repeat(".", 20000);
+    try std.testing.expectEqualStrings(dots, try maskSecretsCutShort(arena, dots));
+
+    const long_a = try arena.alloc(u8, "a...".len * 50000);
+    for (long_a, 0..) |*byte, index| byte.* = "a..."[index % "a...".len];
+    const masked_a = try maskSecretsCutShort(arena, long_a);
+    try std.testing.expect(std.mem.find(u8, masked_a, "[redacted]") == null);
+
+    const long_partial = try arena.alloc(u8, "xsk-...".len * 30000);
+    for (long_partial, 0..) |*byte, index| byte.* = "xsk-..."[index % "xsk-...".len];
+    _ = try maskSecretsCutShort(arena, long_partial);
+}
+
+test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each whole value in order" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    for (cut_short_cases) |case| {
+        var values: SecretValues = .{};
+        try std.testing.expectEqualStrings(
+            try maskSecretsCutShort(arena, case.text),
+            try maskSecretsCutShortCollect(arena, case.text, &values),
+        );
+    }
+
+    const token = "ghp_" ++ repeat("A", 36);
+    const assignment = "hunter2hunter2";
+    const bearer = "Bearer " ++ repeat("B", 20);
+    const text = "push " ++ token ++ " then API_KEY=" ++ assignment ++ " and Authorization: " ++ bearer ++ " done";
+    var values: SecretValues = .{};
+    const masked = try maskSecretsCutShortCollect(arena, text, &values);
+    try std.testing.expectEqualStrings(
+        "push [redacted] then API_KEY=[redacted] and Authorization: [redacted] done",
+        masked,
+    );
+    try std.testing.expectEqual(@as(usize, 4), values.values.items.len);
+    try std.testing.expectEqualStrings(token, values.values.items[0]);
+    try std.testing.expectEqualStrings(assignment, values.values.items[1]);
+    try std.testing.expectEqualStrings(bearer, values.values.items[2]);
+    try std.testing.expectEqualStrings(repeat("B", 20), values.values.items[3]);
+}
+
+test "SecretValues keeps a repeated value once" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var values: SecretValues = .{};
+    try values.put(arena, "ghp_" ++ repeat("A", 36));
+    try values.put(arena, "ghp_" ++ repeat("A", 36));
+    try std.testing.expectEqual(@as(usize, 1), values.values.items.len);
+    try std.testing.expectEqual(@as(usize, 1), values.seen.count());
+    try std.testing.expect(!values.overflow);
+}
+
+test "SecretValues sets overflow past max_values and keeps no more" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var values: SecretValues = .{};
+    for (0..SecretValues.max_values + 1) |index| {
+        try values.put(arena, try arena.print("token-{d}", .{index}));
+    }
+    try std.testing.expect(values.overflow);
+    try std.testing.expectEqual(@as(usize, SecretValues.max_values), values.values.items.len);
+    try std.testing.expectEqual(@as(usize, SecretValues.max_values), values.seen.count());
+
+    try values.put(arena, "token-0");
+    try values.put(arena, "token-late");
+    try std.testing.expectEqual(@as(usize, SecretValues.max_values), values.values.items.len);
+}
+
+test "SecretValues collect puts each secret value of a text in order and none for plain text" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token = "ghp_" ++ repeat("A", 36);
+    const assignment = "hunter2hunter2";
+    const bearer = "Bearer " ++ repeat("B", 20);
+    const text = "push " ++ token ++ " then API_KEY=" ++ assignment ++ " and Authorization: " ++ bearer ++ " done";
+    var values: SecretValues = .{};
+    try values.collect(arena, text);
+    try std.testing.expectEqual(@as(usize, 4), values.values.items.len);
+    try std.testing.expectEqualStrings(token, values.values.items[0]);
+    try std.testing.expectEqualStrings(assignment, values.values.items[1]);
+    try std.testing.expectEqualStrings(bearer, values.values.items[2]);
+    try std.testing.expectEqualStrings(repeat("B", 20), values.values.items[3]);
+
+    var none: SecretValues = .{};
+    try none.collect(arena, "ordinary words, and a token mention without a value");
+    try std.testing.expectEqual(@as(usize, 0), none.values.items.len);
+}
+
+fn maskPieces(arena: std.mem.Allocator, row: []const u8, values: []const []const u8) ![]const u8 {
+    var budget: usize = max_piece_compare_bytes;
+    return maskSecretPieces(arena, row, values, &budget);
+}
+
+fn expectSecretPieces(expected: []const u8, row: []const u8, values: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectEqualStrings(expected, try maskPieces(arena_state.allocator(), row, values));
+}
+
+test "maskSecretPieces returns the row itself when no value is known" {
+    const token = "ghp_" ++ repeat("A", 40);
+    const row: []const u8 = "  ghp_AAAAAAAAAAAA";
+    const unchanged = try maskPieces(std.testing.allocator, row, &[_][]const u8{});
+    try std.testing.expect(unchanged.ptr == row.ptr);
+
+    const empty: []const u8 = "";
+    const empty_out = try maskPieces(std.testing.allocator, empty, &[_][]const u8{token});
+    try std.testing.expect(empty_out.ptr == empty.ptr);
+}
+
+test "maskSecretPieces masks a row end that starts a value and keeps the text before it" {
+    const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
+    try expectSecretPieces("token: [redacted]", "token: " ++ "ghp_" ++ repeat("A", 8), &values);
+    try expectSecretPieces("token: x[redacted]", "token: xghp_" ++ repeat("A", 8), &values);
+}
+
+test "maskSecretPieces masks a value's tail after a gutter and keeps the words after it" {
+    const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
+    try expectSecretPieces("  [redacted] here.", "  " ++ repeat("A", 10) ++ " here.", &values);
+}
+
+test "maskSecretPieces masks a row that is a whole middle piece of a value" {
+    const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
+    try expectSecretPieces("[redacted]", repeat("A", 20), &values);
+}
+
+test "maskSecretPieces masks pieces across table rows with box-drawing and ASCII borders" {
+    const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
+    try expectSecretPieces("│ [redacted]   │", "│ ghp_" ++ repeat("A", 8) ++ "   │", &values);
+    try expectSecretPieces("│ [redacted]  │", "│ " ++ repeat("A", 20) ++ "  │", &values);
+    try expectSecretPieces("| [redacted]   |", "| ghp_" ++ repeat("A", 8) ++ "   |", &values);
+    try expectSecretPieces("| [redacted]  |", "| " ++ repeat("A", 20) ++ "  |", &values);
+}
+
+test "maskSecretPieces masks pieces in the columns of a borderless table" {
+    const middle = [_][]const u8{"ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"};
+    try expectSecretPieces("  staging-   ghp_              us-east-", "  staging-   ghp_              us-east-", &middle);
+    try expectSecretPieces("  api-v1-    [redacted]  1-prod-", "  api-v1-    AbCdEfGhIjKlMnOp  1-prod-", &middle);
+    try expectSecretPieces("  alpha-     [redacted]  az1-blue", "  alpha-     QrStUvWxYz012345  az1-blue", &middle);
+    try expectSecretPieces("  beta       [redacted]", "  beta       6789", &middle);
+
+    const two = [_][]const u8{"ghp_TwoColSecret2222222XyZ9876543210abcdEF"};
+    try expectSecretPieces("  ghp_                 us-east-1-", "  ghp_                 us-east-1-", &two);
+    try expectSecretPieces("  [redacted]  prod-alpha-", "  TwoColSecret2222222  prod-alpha-", &two);
+    try expectSecretPieces("  [redacted]  beta", "  XyZ9876543210abcdEF  beta", &two);
+    try expectSecretPieces("  us-east-1-   ghp_", "  us-east-1-   ghp_", &two);
+    try expectSecretPieces("  prod-alpha-  [redacted]", "  prod-alpha-  TwoColSecret2222222", &two);
+    try expectSecretPieces("  beta         [redacted]", "  beta         XyZ9876543210abcdEF", &two);
+}
+
+test "maskSecretPieces leaves the words of a borderless table alone while a value is present" {
+    const values = [_][]const u8{"ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789"};
+    const row: []const u8 = "  Rank  Sev  Failure mode     Exact gap  Prior art";
+    const out = try maskPieces(std.testing.allocator, row, &values);
+    try std.testing.expect(out.ptr == row.ptr);
+}
+
+test "maskSecretPieces leaves ordinary words alone while a value is present" {
+    const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
+    const row: []const u8 = "the quick brown fox jumps over the lazy dog";
+    const out = try maskPieces(std.testing.allocator, row, &values);
+    try std.testing.expect(out.ptr == row.ptr);
+}
+
+test "maskSecretPieces leaves one- and two-byte pieces alone and masks three-byte and four-byte ones" {
+    const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
+    try expectSecretPieces("token g", "token g", &values);
+    try expectSecretPieces("  AA", "  AA", &values);
+    try expectSecretPieces("   [redacted]", "   AAA", &values);
+    try expectSecretPieces("  [redacted]", "  AAAA", &values);
+}
+
+test "maskSecretPieces masks a piece glued to a period" {
+    const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
+    try expectSecretPieces("  [redacted].", "  " ++ repeat("A", 10) ++ ".", &values);
+}
+
+test "maskSecretPieces keeps the Bearer prefix and masks the token after it" {
+    const values = [_][]const u8{ "Bearer " ++ repeat("A", 20), repeat("A", 20) };
+    try expectSecretPieces("Authorization: Bearer", "Authorization: Bearer", &values);
+    try expectSecretPieces("[redacted]", repeat("A", 20), &values);
+}
+
+test "maskSecretPieces keeps non-ASCII bytes and stays valid UTF-8" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
+    const out = try maskPieces(arena_state.allocator(), "日本語 ghp_AAAAAAAA字", &values);
+    try std.testing.expectEqualStrings("日本語 [redacted]字", out);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+}
+
+test "maskSecretPieces leaves a whole value in the middle of a segment to maskSecrets" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token = "ghp_" ++ repeat("A", 40);
+    const values = [_][]const u8{token};
+    const row: []const u8 = "x " ++ token ++ " y";
+    const pieces = try maskPieces(arena, row, &values);
+    try std.testing.expect(pieces.ptr == row.ptr);
+    try std.testing.expectEqualStrings("x [redacted] y", try maskSecretsCutShort(arena, row));
+}
+
+const realistic_sk_key = "sk-" ++ "Q7xk2Pz9LmR4vT1nB8cD" ++ "wE3fG6hJ0kS5";
+const realistic_github_pat = "github_pat_" ++ "11ABCDEFG0hIjKlMnOpQrS_tUvWxYz0123456789abcdef";
+const realistic_ghp = "ghp_" ++ "x9Q2mN7pL4kR8sT1vW3yZ6aB5cD0eF2gH4jK";
+const realistic_cell_token = "gho_42ok9Qw2Er7Ty3Ui5Op8As";
+
+test "maskSecretPieces leaves ordinary words, short cells, and short rows alone beside realistic tokens" {
+    const values = [_][]const u8{ realistic_sk_key, realistic_github_pat, realistic_ghp, realistic_cell_token };
+    try expectSecretPieces("  run the task", "  run the task", &values);
+    try expectSecretPieces("  see git", "  see git", &values);
+    try expectSecretPieces("  open github", "  open github", &values);
+    try expectSecretPieces("  through", "  through", &values);
+    try expectSecretPieces("│ github │", "│ github │", &values);
+    try expectSecretPieces("│ 42 │", "│ 42 │", &values);
+    try expectSecretPieces("  ok", "  ok", &values);
+}
+
+test "maskSecretPieces masks a realistic token's four-byte end piece and keeps its three-byte one" {
+    const values = [_][]const u8{realistic_ghp};
+    try expectSecretPieces("  [redacted] here.", "  H4jK here.", &values);
+    try expectSecretPieces("  4jK here.", "  4jK here.", &values);
+}
+
+test "maskSecretPieces masks a start piece only past the value's public prefix" {
+    const values = [_][]const u8{realistic_ghp};
+    try expectSecretPieces("  ghp_", "  ghp_", &values);
+    try expectSecretPieces("  [redacted]", "  ghp_x9Q2", &values);
+}
+
+test "maskSecretPieces masks an eight-byte middle piece of a token's random part in a narrow cell" {
+    const values = [_][]const u8{realistic_github_pat};
+    try expectSecretPieces(
+        "  │      │ [redacted] │",
+        "  │      │ " ++ realistic_github_pat["github_pat_".len + 20 ..][0..8] ++ " │",
+        &values,
+    );
+}
+
+test "maskSecretPieces masks a four-byte middle piece of a token's random part in a narrow cell" {
+    const values = [_][]const u8{realistic_github_pat};
+    try expectSecretPieces(
+        "  │      │ [redacted] │",
+        "  │      │ " ++ realistic_github_pat["github_pat_".len + 20 ..][0..4] ++ " │",
+        &values,
+    );
+}
+
+test "maskSecretPieces keeps a lone run that lies wholly inside the public prefix" {
+    const values = [_][]const u8{realistic_github_pat};
+    try expectSecretPieces("│ github │", "│ github │", &values);
+    try expectSecretPieces("│ github_p │", "│ github_p │", &values);
+}
+
+test "maskSecretPieces masks a lone run that starts inside the public prefix and runs past it" {
+    const values = [_][]const u8{realistic_github_pat};
+    try expectSecretPieces("│ [redacted] │", "│ pat_11AB │", &values);
+}
+
+test "maskSecretPieces masks every three-byte slice of a token past its prefix in a narrow table cell" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token = "ghp_" ++ "x9Q2mN7pL4kR8sT1vW3yZ6aB5cD0eF2gH4jKLm";
+    comptime std.debug.assert(token.len == 42);
+    const values = [_][]const u8{token};
+    for (0..token.len - 2) |start| {
+        const row = try arena.print("  │ {s} │ some │", .{token[start..][0..3]});
+        const expected: []const u8 = if (start < 2) row else "  │ [redacted] │ some │";
+        try expectSecretPieces(expected, row, &values);
+    }
+}
+
+test "SecretValues keeps no bare Bearer word as a value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var values: SecretValues = .{};
+    try values.collect(arena, "TOKEN=Bearer xoxb-77Hh");
+    for (values.values.items) |value| try std.testing.expect(!std.mem.eql(u8, value, "Bearer"));
+    const before = values.values.items.len;
+    try values.put(arena, "Bearer");
+    try std.testing.expectEqual(before, values.values.items.len);
+}
+
+test "maskSecretPieces masks a bearer token that a wrap splits, once collected" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var values: SecretValues = .{};
+    try values.collect(arena, "Authorization: Bearer Q7xk2Pz9LmR4vT1nB8cDwE3f");
+    try std.testing.expectEqualStrings(
+        "  Authorization: Bearer [redacted]",
+        try maskPieces(arena, "  Authorization: Bearer Q7xk2Pz9", values.values.items),
+    );
+}
+
+test "SecretValues never keeps the redaction marker as a secret value" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var values: SecretValues = .{};
+    try values.collect(arena, "API_KEY=[redacted]");
+    try values.put(arena, "[redacted]");
+    try std.testing.expectEqual(@as(usize, 0), values.values.items.len);
+}
+
+test "SecretValues keeps the part of a Bearer value after its prefix as a value of its own" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token = repeat("B", 20);
+    var values: SecretValues = .{};
+    try values.put(arena, "Bearer " ++ token);
+    try std.testing.expectEqual(@as(usize, 2), values.values.items.len);
+    try std.testing.expectEqualStrings("Bearer " ++ token, values.values.items[0]);
+    try std.testing.expectEqualStrings(token, values.values.items[1]);
+}
+
+test "SecretValues counts the Bearer token toward max_values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var values: SecretValues = .{};
+    for (0..SecretValues.max_values - 1) |index| {
+        try values.put(arena, try arena.print("token-{d}", .{index}));
+    }
+    try values.put(arena, "Bearer " ++ repeat("B", 20));
+    try std.testing.expect(values.overflow);
+    try std.testing.expectEqual(@as(usize, SecretValues.max_values), values.values.items.len);
+}
+
+test "maskSecretPieces stops with an error once its compare budget is spent" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const values = [_][]const u8{"ghp_" ++ repeat("A", 40)};
+    var budget: usize = 8;
+    try std.testing.expectError(
+        error.SecretPieceBudgetSpent,
+        maskSecretPieces(arena_state.allocator(), "  " ++ repeat("A", 20) ++ "  Q9", &values, &budget),
+    );
+}
+
+test "maskSecretPieces charges the compare budget for the bytes it compares" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const values = [_][]const u8{realistic_ghp};
+    var budget: usize = max_piece_compare_bytes;
+    _ = try maskSecretPieces(arena_state.allocator(), "word", &values, &budget);
+    try std.testing.expectEqual(max_piece_compare_bytes - 37, budget);
+}
+
+const PieceFuzzInput = struct {
+    bytes: []const u8,
+    at: usize = 0,
+
+    fn next(self: *PieceFuzzInput) u8 {
+        if (self.at == self.bytes.len) return 0;
+        self.at += 1;
+        return self.bytes[self.at - 1];
+    }
+
+    fn pick(self: *PieceFuzzInput, len: usize) usize {
+        return @as(usize, self.next()) % len;
+    }
+
+    fn fill(self: *PieceFuzzInput, out: []u8) void {
+        for (out) |*byte| byte.* = self.next();
+    }
+};
+
+const piece_input_capacity = 1024;
+const piece_arena_bytes = 64 * 1024;
+const piece_gutters = [_][]const u8{ "", "  ", "  │ ", "│ ", "| " };
+const piece_words = [_][]const u8{ "", "see " };
+const piece_tails = [_][]const u8{ " here.", " │", "" };
+const piece_columns = [_]struct { left: []const u8, right: []const u8 }{
+    .{ .left = "", .right = "" },
+    .{ .left = "x.y.z  ", .right = "  x.y.z" },
+    .{ .left = "x.y.z     ", .right = "     x.y.z" },
+};
+const piece_alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+
+fn fuzzMaskSecretPieces(_: void, smith: *std.testing.Smith) !void {
+    var input_buf: [piece_input_capacity]u8 = undefined;
+    var input: PieceFuzzInput = .{ .bytes = input_buf[0..smith.slice(&input_buf)] };
+    var storage: [piece_arena_bytes]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&storage);
+    const arena = fba.allocator();
+
+    var value_bufs: [4][64]u8 = undefined;
+    var values: [4][]const u8 = undefined;
+    const value_count = input.pick(5);
+    for (0..value_count) |index| {
+        const len = input.pick(65);
+        input.fill(value_bufs[index][0..len]);
+        values[index] = value_bufs[index][0..len];
+    }
+    var row_buf: [256]u8 = undefined;
+    const row_len = input.pick(257);
+    input.fill(row_buf[0..row_len]);
+    const row = row_buf[0..row_len];
+    const row_out = try maskPieces(arena, row, values[0..value_count]);
+    if (std.unicode.utf8ValidateSlice(row)) try std.testing.expect(std.unicode.utf8ValidateSlice(row_out));
+    try expectSameHighBytes(row, row_out);
+
+    const gutter = piece_gutters[input.pick(piece_gutters.len)];
+    const word = piece_words[input.pick(piece_words.len)];
+    const value_len = 2 * min_secret_piece_bytes + input.pick(81 - 2 * min_secret_piece_bytes);
+    var value_buf: [80]u8 = undefined;
+    for (value_buf[0..value_len]) |*byte| byte.* = piece_alphabet[input.pick(piece_alphabet.len)];
+    const value = value_buf[0..value_len];
+    const split = min_secret_piece_bytes + input.pick(value_len - 2 * min_secret_piece_bytes + 1);
+    const three = input.pick(2) == 1 and split + 2 * min_secret_piece_bytes <= value_len;
+    const split_end = if (three)
+        split + min_secret_piece_bytes + input.pick(value_len - split - 2 * min_secret_piece_bytes + 1)
+    else
+        split;
+    const tail = piece_tails[input.pick(piece_tails.len)];
+    const gutter_after = piece_gutters[input.pick(piece_gutters.len)];
+    const gutter_middle = piece_gutters[input.pick(piece_gutters.len)];
+    const one: []const []const u8 = &.{value};
+
+    const start_row = try std.mem.concat(arena, u8, &.{ gutter, word, value[0..split] });
+    const start_out = try maskPieces(arena, start_row, one);
+    if (split > publicPrefixLen(value)) try std.testing.expect(std.mem.endsWith(u8, start_out, "[redacted]"));
+
+    const end_row = try std.mem.concat(arena, u8, &.{ gutter_after, value[split_end..], tail });
+    const end_out = try maskPieces(arena, end_row, one);
+    try std.testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ gutter_after, "[redacted]", tail }),
+        end_out,
+    );
+
+    if (three and split_end > publicPrefixLen(value)) {
+        const middle_row = try std.mem.concat(arena, u8, &.{ gutter_middle, value[split..split_end] });
+        const middle_out = try maskPieces(arena, middle_row, one);
+        try std.testing.expectEqualStrings(
+            try std.mem.concat(arena, u8, &.{ gutter_middle, "[redacted]" }),
+            middle_out,
+        );
+    }
+
+    const columns = piece_columns[input.pick(piece_columns.len)];
+    if (columns.right.len == 0) return;
+    const start_beside = try std.mem.concat(arena, u8, &.{ gutter, word, value[0..split], columns.right });
+    const start_beside_out = try maskPieces(arena, start_beside, one);
+    if (split > publicPrefixLen(value)) {
+        try std.testing.expect(std.mem.endsWith(u8, start_beside_out, try std.mem.concat(arena, u8, &.{ "[redacted]", columns.right })));
+    }
+    const end_beside = try std.mem.concat(arena, u8, &.{ gutter_after, columns.left, value[split_end..], tail });
+    try std.testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ gutter_after, columns.left, "[redacted]", tail }),
+        try maskPieces(arena, end_beside, one),
+    );
+    if (three and split_end > publicPrefixLen(value)) {
+        const middle_beside = try std.mem.concat(arena, u8, &.{ gutter_middle, columns.left, value[split..split_end], columns.right });
+        try std.testing.expectEqualStrings(
+            try std.mem.concat(arena, u8, &.{ gutter_middle, columns.left, "[redacted]", columns.right }),
+            try maskPieces(arena, middle_beside, one),
+        );
+    }
+}
+
+fn expectSameHighBytes(row: []const u8, out: []const u8) !void {
+    var row_at: usize = 0;
+    var out_at: usize = 0;
+    while (true) {
+        const want = nextHighByte(row, &row_at);
+        try std.testing.expectEqual(want, nextHighByte(out, &out_at));
+        if (want == null) return;
+    }
+}
+
+fn nextHighByte(bytes: []const u8, at: *usize) ?u8 {
+    while (at.* < bytes.len) : (at.* += 1) {
+        if (bytes[at.*] >= 0x80) {
+            at.* += 1;
+            return bytes[at.* - 1];
+        }
+    }
+    return null;
+}
+
+fn pieceSeed(comptime gutter: u8, comptime word: u8, comptime tail: u8) []const u8 {
+    return "\x01\x04ghp_" ++ "\x0ax ghp_AAAA" ++
+        &[_]u8{ gutter, word, 26 } ++
+        repeat("\x2a", 34) ++
+        &[_]u8{ 5, 1, 3, tail, (gutter + 1) % 5, (gutter + 2) % 5 };
+}
+
+test "maskSecretPieces masks every piece of a wrapped value and keeps other bytes on fuzzed rows" {
+    try std.testing.fuzz({}, fuzzMaskSecretPieces, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            pieceSeed(0, 0, 0),
+            pieceSeed(1, 1, 1),
+            pieceSeed(2, 0, 2),
+            pieceSeed(3, 1, 0),
+            pieceSeed(4, 0, 1),
+            pieceSeed(0, 0, 0) ++ "\x01",
+            pieceSeed(3, 1, 2) ++ "\x02",
+        }) ++ @import("fuzz_corpus").secret_pieces.*),
+    });
+}
+
+test "every saved input of the secret_pieces fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").secret_pieces);
+}
+
 test "redactUrlForDisplay masks credential-like query values" {
     const alloc = std.testing.allocator;
     const redacted = try redactUrlForDisplay(
@@ -1142,6 +3608,35 @@ test "redactUrlForDisplay masks credential-like query values" {
         "https://[redacted]@example.com/docs?safe=ok&token=[redacted]&X-Amz-%43redential=[redacted]&X-Amz-Signature=[redacted]",
         redacted,
     );
+}
+
+test "redactUrlForDisplay hides a password that holds an unescaped @" {
+    const alloc = std.testing.allocator;
+    const redacted = try redactUrlForDisplay(alloc, "https://user:p@ss@example.com/docs?token=abc");
+    defer alloc.free(redacted);
+    try std.testing.expectEqualStrings("https://[redacted]@example.com/docs?token=[redacted]", redacted);
+
+    const path = try redactUrlForDisplay(alloc, "https://example.com/@user/post");
+    defer alloc.free(path);
+    try std.testing.expectEqualStrings("https://example.com/@user/post", path);
+}
+
+test "redactUrlWithNoHost hides a user name and password that hold a '/', '?', or '#'" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { url: []const u8, shown: []const u8 }{
+        .{ .url = "https://user:pass?x@host/", .shown = "https://[redacted]@host/" },
+        .{ .url = "https://user:pa/ss@127.0.0.1/x", .shown = "https://[redacted]@127.0.0.1/x" },
+        .{ .url = "https://user:pa#ss@host/", .shown = "https://[redacted]@host/" },
+        .{ .url = "https://user:p@ss@127.0.0.1/x?token=abc", .shown = "https://[redacted]@127.0.0.1/x?token=[redacted]" },
+        .{ .url = "https://user:secret@/docs", .shown = "https://[redacted]@/docs" },
+        .{ .url = "user:secret@agentclientprotocol.com/docs", .shown = "[redacted]@agentclientprotocol.com/docs" },
+        .{ .url = "file://srv/share/x", .shown = "file://srv/share/x" },
+    };
+    for (cases) |case| {
+        const shown = try redactUrlWithNoHost(alloc, case.url);
+        defer alloc.free(shown);
+        try std.testing.expectEqualStrings(case.shown, shown);
+    }
 }
 
 test "redactUrlForDisplay preserves benign keys containing sig" {
@@ -1505,4 +4000,102 @@ test "utf8ForwardBoundary snaps past the codepoint tail" {
     try std.testing.expectEqual(@as(usize, 4), utf8ForwardBoundary(text, 3));
     try std.testing.expectEqual(@as(usize, 4), utf8ForwardBoundary(text, 4));
     try std.testing.expectEqual(@as(usize, text.len), utf8ForwardBoundary(text, text.len + 3));
+}
+
+test "appendTerminalSafeLine keeps tabs and shows a file's control sequences as text" {
+    const alloc = std.testing.allocator;
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+
+    try appendTerminalSafeLine(alloc, &out, "a\tb\x1b[2J\x1b[Hc\u{9b}31md\xffe\r");
+    try std.testing.expectEqualStrings("a\tb\\x1b[2J\\x1b[Hc\\u{009b}31md\\xffe", out.items);
+
+    out.clearRetainingCapacity();
+    try appendTerminalSafeLine(alloc, &out, "good\rbad\r");
+    try std.testing.expectEqualStrings("good\\x0dbad", out.items);
+}
+
+test "dupeValidUtf8 escapes only bytes outside valid sequences" {
+    const alloc = std.testing.allocator;
+    const kept = try dupeValidUtf8(alloc, "tab\tesc\x1b ok ⋯");
+    defer alloc.free(kept);
+    try std.testing.expectEqualStrings("tab\tesc\x1b ok ⋯", kept);
+
+    const fixed = try dupeValidUtf8(alloc, "a\xff\xfe\x00\xc3(b\xed\xa0\x80");
+    defer alloc.free(fixed);
+    try std.testing.expectEqualStrings("a\\xff\\xfe\x00\\xc3(b\\xed\\xa0\\x80", fixed);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(fixed));
+}
+
+test "FXC-2296: maskSecrets and maskSecretsWith return OutOfMemory and never WriteFailed" {
+    const Sweep = struct {
+        fn run(alloc: std.mem.Allocator) !void {
+            var values: SecretValues = .{};
+            defer {
+                values.values.deinit(alloc);
+                values.seen.deinit(alloc);
+            }
+            const masked = maskSecretsWith(alloc, "https://user:secret@example.com/path?token=abc&next=1", &values) catch |err| {
+                try std.testing.expectEqual(error.OutOfMemory, err);
+                return err;
+            };
+            defer alloc.free(masked);
+            try std.testing.expect(std.mem.find(u8, masked, "secret") == null);
+            try std.testing.expect(std.mem.find(u8, masked, "[redacted]") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{});
+
+    const plain = try maskSecrets(std.testing.allocator, "plain safe text");
+    try std.testing.expectEqualStrings("plain safe text", plain);
+}
+
+test "writeJsonCompact matches std.json.Stringify.value across string and value shapes" {
+    const alloc = std.testing.allocator;
+    const expectSame = struct {
+        fn check(a: std.mem.Allocator, value: anytype) !void {
+            var actual: std.Io.Writer.Allocating = .init(a);
+            defer actual.deinit();
+            var expected: std.Io.Writer.Allocating = .init(a);
+            defer expected.deinit();
+            try writeJsonCompact(value, &actual.writer);
+            try std.json.Stringify.value(value, .{}, &expected.writer);
+            try std.testing.expectEqualStrings(expected.written(), actual.written());
+        }
+    }.check;
+
+    try expectSame(alloc, "");
+    try expectSame(alloc, "hello \"world\" \\ \x00\x08\x0c\n\r\t\x1f Ω界");
+
+    const const_slice: []const u8 = "alpha\n\"beta\"\\\x1b[31m";
+    try expectSame(alloc, const_slice);
+
+    var mutable_buf = "mutable\t\"slice\"".*;
+    const mut_slice: []u8 = mutable_buf[0..];
+    try expectSame(alloc, mut_slice);
+
+    const sentinel_const: [:0]const u8 = "sentinel\r\nconst";
+    try expectSame(alloc, sentinel_const);
+
+    var sentinel_mut_buf: [14:0]u8 = "sentinel\x00mut!!".*;
+    const sentinel_mut: [:0]u8 = sentinel_mut_buf[0..14 :0];
+    try expectSame(alloc, sentinel_mut);
+
+    try expectSame(alloc, @as(?[]const u8, const_slice));
+    try expectSame(alloc, @as(?[]const u8, null));
+    try expectSame(alloc, @as(?[]u8, mut_slice));
+    try expectSame(alloc, @as(?[]u8, null));
+    try expectSame(alloc, @as(?[:0]const u8, sentinel_const));
+    try expectSame(alloc, @as(?[:0]const u8, null));
+    try expectSame(alloc, @as(?[:0]u8, sentinel_mut));
+    try expectSame(alloc, @as(?[:0]u8, null));
+
+    const parsed = try std.json.parseFromSlice(
+        std.json.Value,
+        alloc,
+        "{\"empty\":\"\",\"nested\":[null,true,false,42,\"a\\nb\\u0000Ω\"]}",
+        .{},
+    );
+    defer parsed.deinit();
+    try expectSame(alloc, parsed.value);
 }

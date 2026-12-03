@@ -1,6 +1,6 @@
 const std = @import("std");
+const compaction_progress = @import("compaction_progress.zig");
 
-/// Process-local identity, distinct from a turn: one turn can compact repeatedly.
 pub const OperationId = enum(u64) { _ };
 pub const Origin = enum { manual, automatic, provider_overflow };
 pub const Stage = enum { preparation, summary, publication };
@@ -11,8 +11,9 @@ pub const Feedback = struct {
     outcome: Outcome,
     stage: Stage = .preparation,
     publication: Publication = .not_published,
-    /// Deliberately retains the original erased host/provider error, not text.
     err: ?anyerror = null,
+    scheduled: bool = false,
+    stopped_by_hook: bool = false,
 };
 
 pub fn failure(err: anyerror, stage: Stage, cancelled: bool) Feedback {
@@ -24,8 +25,6 @@ pub fn failure(err: anyerror, stage: Stage, cancelled: bool) Feedback {
     };
 }
 
-/// Carried only along the error return that actually escaped compaction.
-/// It is not inferred from a previous failed operation or from error text.
 pub const ErrorProvenance = struct {
     operation_id: OperationId,
     turn_id: ?u64,
@@ -44,16 +43,17 @@ pub const Operation = struct {
     turn_id: ?u64,
     origin: Origin,
     phase: Phase = .preparing,
-    /// Manual admission resets this when queued; automatic consumers use the turn clock.
     started_at_ms: i64,
     expires_at_ms: ?i64 = null,
+    settled_at_ms: i64 = 0,
+    progress: compaction_progress.Progress = .{},
     dismissed: bool = false,
 
     pub fn visible(self: Operation, now_ms: i64) bool {
         if (self.dismissed) return false;
         if (self.expires_at_ms) |expiry| if (now_ms >= expiry) return false;
         return switch (self.phase) {
-            .terminal => |feedback| feedback.outcome != .succeeded,
+            .terminal => |feedback| feedback.outcome != .succeeded and !feedback.stopped_by_hook,
             .preparing, .running, .stopping => true,
         };
     }
@@ -69,22 +69,31 @@ pub const Operation = struct {
             .terminal => |feedback| feedback.stage,
         };
     }
+
+    pub fn percent(self: Operation) ?u8 {
+        return switch (self.phase) {
+            .preparing => 0,
+            .running => |step| switch (step) {
+                .preparation => 0,
+                .summary => self.progress.shown(),
+                .publication => 100,
+            },
+            .stopping, .terminal => null,
+        };
+    }
 };
 
-/// Fixed-size, allocation-free copy. No borrowed mutable storage or permission snapshot.
 pub const Snapshot = struct {
     revision: u64 = 0,
     operation: ?Operation = null,
 };
 
-/// Owned exclusively by WorkerRuntime under worker_mutex. Clock inputs are explicit.
 pub const State = struct {
     snapshot: Snapshot = .{},
     next_id: u64 = 1,
 
     pub fn begin(self: *State, origin: Origin, turn_id: ?u64, now_ms: i64) OperationId {
         const id: OperationId = @fromBackingInt(@intCast(self.next_id));
-        // Neither counter is reused within a worker lifetime.
         self.next_id += 1;
         self.snapshot.operation = .{ .id = id, .turn_id = turn_id, .origin = origin, .started_at_ms = now_ms };
         self.snapshot.revision += 1;
@@ -108,6 +117,26 @@ pub const State = struct {
         self.snapshot.revision += 1;
     }
 
+    pub fn asked(self: *State, id: OperationId, now_ms: i64) void {
+        const op = self.match(id) orelse return;
+        if (!op.active()) return;
+        op.progress.asked(now_ms);
+        self.snapshot.revision += 1;
+    }
+
+    pub fn observed(self: *State, now_ms: i64) void {
+        const op = if (self.snapshot.operation) |*value| value else return;
+        if (!op.active()) return;
+        op.progress.observed(now_ms);
+    }
+
+    pub fn written(self: *State, id: OperationId, percent: u8, now_ms: i64) void {
+        const op = self.match(id) orelse return;
+        if (!op.active()) return;
+        if (!op.progress.written(percent, now_ms)) return;
+        self.snapshot.revision += 1;
+    }
+
     pub fn stopping(self: *State, id: OperationId) void {
         const op = self.match(id) orelse return;
         if (!op.active() or op.phase == .stopping) return;
@@ -119,6 +148,7 @@ pub const State = struct {
         const op = self.match(id) orelse return;
         if (!op.active()) return;
         op.phase = .{ .terminal = feedback };
+        op.settled_at_ms = now_ms;
         op.expires_at_ms = switch (feedback.outcome) {
             .no_op, .busy => now_ms +| 1500,
             .succeeded, .cancelled, .failed => null,
@@ -126,7 +156,6 @@ pub const State = struct {
         self.snapshot.revision += 1;
     }
 
-    /// Dismisses only the terminal feedback observed by the caller, never newer work.
     pub fn dismiss(self: *State, id: OperationId, revision: u64) bool {
         if (revision != self.snapshot.revision) return false;
         const op = self.match(id) orelse return false;
@@ -173,6 +202,16 @@ test "compaction activity is bounded and rejects stale updates and dismissals" {
     try std.testing.expect(!state.snapshot.operation.?.visible(80));
 }
 
+test "compaction activity records when an operation settled, once" {
+    var state: State = .{};
+    const id = state.begin(.manual, null, 1_000);
+    try std.testing.expectEqual(@as(i64, 0), state.snapshot.operation.?.settled_at_ms);
+    state.settle(id, .{ .outcome = .succeeded, .publication = .committed }, 131_000);
+    try std.testing.expectEqual(@as(i64, 131_000), state.snapshot.operation.?.settled_at_ms);
+    state.settle(id, failure(error.Cancelled, .summary, true), 140_000);
+    try std.testing.expectEqual(@as(i64, 131_000), state.snapshot.operation.?.settled_at_ms);
+}
+
 test "compaction activity transient expiry and persistent feedback are identity scoped" {
     var state: State = .{};
     for ([_]Outcome{ .no_op, .busy }) |outcome| {
@@ -198,9 +237,60 @@ test "compaction activity failure retains error and publication provenance" {
     try std.testing.expectEqual(Outcome.failed, uncertain.outcome);
     try std.testing.expectEqual(Publication.uncertain, uncertain.publication);
     try std.testing.expectEqual(error.SessionPersistenceUncertain, uncertain.err.?);
-    // A cooperative host can cancel transport before queued input sets the worker flag.
     try std.testing.expectEqual(Outcome.cancelled, failure(error.Cancelled, .summary, false).outcome);
     try std.testing.expectEqual(Outcome.cancelled, failure(error.Aborted, .publication, true).outcome);
     try std.testing.expectEqual(Outcome.failed, failure(error.Aborted, .publication, false).outcome);
     try std.testing.expectEqual(Outcome.failed, failure(error.ConnectionTimedOut, .summary, true).outcome);
+}
+
+test "the summary's count only goes up, and only for the compaction still running" {
+    var state: State = .{};
+    const first = state.begin(.manual, null, 1_000);
+    state.running(first, .summary);
+    state.written(first, 30, 1_000);
+    state.written(first, 20, 1_000);
+    try std.testing.expectEqual(@as(u8, 30), state.snapshot.operation.?.progress.notes);
+    state.settle(first, .{ .outcome = .succeeded }, 2_000);
+    state.written(first, 60, 2_000);
+    try std.testing.expectEqual(@as(u8, 30), state.snapshot.operation.?.progress.notes);
+    const second = state.begin(.automatic, 1, 3_000);
+    try std.testing.expectEqual(@as(u8, 0), state.snapshot.operation.?.progress.notes);
+    state.written(first, 80, 3_000);
+    try std.testing.expectEqual(@as(u8, 0), state.snapshot.operation.?.progress.notes);
+    const revision = state.snapshot.revision;
+    state.written(second, 0, 3_000);
+    try std.testing.expectEqual(revision, state.snapshot.revision);
+    state.written(second, 100, 3_000);
+    try std.testing.expectEqual(@as(u8, 99), state.snapshot.operation.?.progress.notes);
+}
+
+test "the row's number moves while a request waits and is 100 only while saving" {
+    var state: State = .{};
+    const id = state.begin(.manual, null, 1_000);
+    state.observed(1_000);
+    try std.testing.expectEqual(@as(?u8, 0), state.snapshot.operation.?.percent());
+    state.running(id, .summary);
+    state.asked(id, 1_000);
+    try std.testing.expectEqual(@as(?u8, 0), state.snapshot.operation.?.percent());
+    const revision = state.snapshot.revision;
+    state.observed(54_000);
+    try std.testing.expectEqual(@as(?u8, 23), state.snapshot.operation.?.percent());
+    state.observed(2_000);
+    try std.testing.expectEqual(@as(?u8, 23), state.snapshot.operation.?.percent());
+    state.observed(2_000 + 2 * std.time.ms_per_hour);
+    try std.testing.expectEqual(@as(?u8, 23), state.snapshot.operation.?.percent());
+    try std.testing.expectEqual(revision, state.snapshot.revision);
+    state.written(id, 99, 126_000);
+    try std.testing.expectEqual(@as(?u8, 99), state.snapshot.operation.?.percent());
+    state.running(id, .publication);
+    try std.testing.expectEqual(@as(?u8, 100), state.snapshot.operation.?.percent());
+    state.stopping(id);
+    try std.testing.expectEqual(@as(?u8, null), state.snapshot.operation.?.percent());
+    state.settle(id, .{ .outcome = .succeeded }, 127_000);
+    const settled = state.snapshot.revision;
+    const kept = state.snapshot.operation.?.progress;
+    state.asked(id, 128_000);
+    state.observed(900_000);
+    try std.testing.expectEqual(settled, state.snapshot.revision);
+    try std.testing.expectEqual(kept, state.snapshot.operation.?.progress);
 }

@@ -1,5 +1,3 @@
-// Activity rendering is surface-owned.
-
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -18,13 +16,12 @@ pub const ActivityPaintInput = struct {
     tool_label: ?[]const u8 = null,
     shimmer_pos: i16,
     style: ActivityPaintStyle = .thinking,
-    /// Wall-clock blink state synced to the elapsed counter; null falls back
-    /// to the frame-phase blink.
     thinking_blink: ?bool = null,
 };
 
 pub const ActivityPaintStyle = enum {
     thinking,
+    live,
     tool_marker,
     neutral,
     warning,
@@ -196,12 +193,12 @@ fn paintPlannedActivityRow(
     else
         surface.plan.activity_band.bottom -| row +| 1;
     const static_status = switch (input.style) {
-        .neutral, .warning, .success, .danger => true,
+        .live, .neutral, .warning, .success, .danger => true,
         .thinking, .tool_marker => false,
     };
     const preserve_trailing_context = switch (input.style) {
         .warning, .danger => true,
-        .thinking, .tool_marker, .neutral, .success => false,
+        .thinking, .live, .tool_marker, .neutral, .success => false,
     };
     const preview = if (static_status)
         try wrappedStaticActivityLabel(
@@ -216,10 +213,10 @@ fn paintPlannedActivityRow(
     defer preview.deinit(surface.alloc);
     var buf: [4096]u8 = undefined;
     const text = switch (input.style) {
-        .thinking => writeThinkingBlinkText(
+        .thinking, .live => writeThinkingBlinkText(
             &buf,
             preview.bytes,
-            input.thinking_blink orelse markerBlinkVisible(input.shimmer_pos),
+            input.thinking_blink orelse render_request.markerBlinkVisible(input.shimmer_pos),
         ),
         .tool_marker => writeToolMarkerBlinkText(&buf, preview.bytes, input.shimmer_pos),
         .neutral => writeStaticStyledText(&buf, preview.bytes, ui_render.dim_style),
@@ -252,13 +249,6 @@ fn paintPlannedActivityRow(
     };
 }
 
-// A steady on/off blink with no fade. Folding in the padding keeps the phase
-// non-negative so the blink wraps seamlessly across the fixed cycle.
-fn markerBlinkVisible(shimmer_pos: i16) bool {
-    const half = render_request.blink_half_period_frames;
-    return @mod(shimmer_pos + render_request.animation_padding, 2 * half) < half;
-}
-
 fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []const u8 {
     const marker = "•";
     if (!std.mem.startsWith(u8, label, marker)) {
@@ -271,8 +261,6 @@ fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []
         w.writeAll(" ") catch return label;
     }
     const rest = label[marker.len..];
-    // The token suffix recedes into the muted gray; the verb and elapsed
-    // counter keep the brighter label gray.
     if (std.mem.find(u8, rest, " (↑")) |token_suffix| {
         w.print("{s}{s}{s}{s}{s}", .{
             ui_render.permission_auto_style,
@@ -303,17 +291,6 @@ test "thinking blink keeps the counter bright and dims only the token suffix" {
 
     const plain = writeThinkingBlinkText(&out, "• Thinking (5s)", true);
     try std.testing.expect(std.mem.find(u8, plain, ui_render.dim_style) == null);
-}
-
-test "marker blink is on and off for equal halves of the 40-frame cycle" {
-    var on: usize = 0;
-    var pos: i16 = -8;
-    while (pos <= 31) : (pos += 1) {
-        if (markerBlinkVisible(pos)) on += 1;
-    }
-    try std.testing.expectEqual(@as(usize, 20), on);
-    try std.testing.expect(!markerBlinkVisible(31));
-    try std.testing.expect(markerBlinkVisible(-8));
 }
 
 fn writeStaticStyledText(out: []u8, label: []const u8, style: []const u8) []const u8 {
@@ -356,7 +333,7 @@ fn writeToolMarkerBlinkText(out: []u8, label: []const u8, shimmer_pos: i16) []co
 
     var marker_buf: [64]u8 = undefined;
     var marker_writer: std.Io.Writer = .fixed(&marker_buf);
-    if (markerBlinkVisible(shimmer_pos)) {
+    if (render_request.markerBlinkVisible(shimmer_pos)) {
         marker_writer.print("{s}{s}{s}", .{
             ui_render.permission_auto_style,
             label[marker_start..marker_end],
@@ -793,6 +770,36 @@ test "activity surface painter honors the thinking blink override" {
 
     try std.testing.expectEqual(@as(u21, ' '), hidden.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '•'), visible.surface.cellAt(4, 1).?.codepoint);
+}
+
+test "activity surface painter blinks the live bullet with the thinking row" {
+    const plan = testPlan(
+        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .top = 4, .bottom = 4, .owner = .activity },
+    );
+    var hidden = try testSurface(plan);
+    defer hidden.surface.deinit();
+    defer hidden.shadow.deinit();
+    var visible = try testSurface(plan);
+    defer visible.surface.deinit();
+    defer visible.shadow.deinit();
+
+    _ = try paintActivityIntoSurface(&hidden.surface, .{
+        .label = "• Gateway error · retrying (try 2)",
+        .style = .live,
+        .shimmer_pos = -render_request.animation_padding,
+        .thinking_blink = false,
+    });
+    _ = try paintActivityIntoSurface(&visible.surface, .{
+        .label = "• Gateway error · retrying (try 2)",
+        .style = .live,
+        .shimmer_pos = 4,
+        .thinking_blink = true,
+    });
+    try std.testing.expectEqual(@as(u21, ' '), hidden.surface.cellAt(4, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '•'), visible.surface.cellAt(4, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, 'G'), hidden.surface.cellAt(4, 3).?.codepoint);
+    try std.testing.expectEqual(@as(u21, 'G'), visible.surface.cellAt(4, 3).?.codepoint);
 }
 
 test "activity surface painter rejects activity over footer" {

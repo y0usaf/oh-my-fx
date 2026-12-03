@@ -1,4 +1,3 @@
-// Model-backed eval helpers. Requires a built binary and AI_GATEWAY_API_KEY.
 import { expect } from "bun:test";
 import { execFileSync, execSync, spawn as nodeSpawn } from "node:child_process";
 import {
@@ -15,16 +14,15 @@ import { join, resolve } from "node:path";
 export const FX_BIN = resolve(import.meta.dirname, "../../zig-out/bin/fx");
 export const REPO_ROOT = resolve(import.meta.dirname, "../..");
 
-export function providerVersionTestEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
-  const result = { ...env };
-  if (env.FX_E2E_OPENAI_CODEX_MODELS_URL && !env.FX_E2E_CODEX_VERSION_URL && !env.FX_E2E_CODEX_CLIENT_VERSION) {
-    result.FX_E2E_CODEX_CLIENT_VERSION = "0.153.0";
-  }
-  if ((env.FX_E2E_XAI_GROK_MODELS_URL || env.FX_E2E_XAI_GROK_RESPONSES_URL) && !env.FX_E2E_GROK_VERSION_URL && !env.FX_E2E_GROK_CLIENT_VERSION) {
-    result.FX_E2E_GROK_CLIENT_VERSION = "1.0.6";
-  }
-  return result;
-}
+export const pinnedClientVersions = (() => {
+  const source = readFileSync(join(REPO_ROOT, "src/core/gateway/provider_versions.zig"), "utf8");
+  const pinned = (name: string) => {
+    const match = source.match(new RegExp(`pub const ${name} = "(\\d+\\.\\d+\\.\\d+)";`));
+    if (!match) throw new Error(`no ${name} in src/core/gateway/provider_versions.zig`);
+    return match[1];
+  };
+  return { codex: pinned("codex_client_version"), grok: pinned("grok_client_version") };
+})();
 
 export const EVAL_MODELS = [
   "anthropic/claude-sonnet-4.6",
@@ -104,10 +102,6 @@ export interface EvalResult {
 }
 
 export interface EvalOptions {
-  /**
-   * Wall-clock budget for the whole run. fx is stopped when it runs out, and
-   * the same value is fx's default limit for shell commands.
-   */
   timeoutSec?: number;
   cwd?: string;
   model?: string;
@@ -161,19 +155,21 @@ function cleanupEvalHome(home: string): void {
 export function buildEvalProcessEnv(
   home: string,
   model: string,
+  own: Record<string, string | undefined> = {},
 ): Record<string, string | undefined> {
-  return {
-    ...dotEnvVars,
-    ...process.env,
-    NO_COLOR: "1",
-    HOME: home,
-    PATH: process.env.PATH ?? "",
-    FX_MODEL: model,
-  };
+  return fxChildEnv(
+    {
+      NO_COLOR: "1",
+      HOME: home,
+      PATH: process.env.PATH ?? "",
+      FX_MODEL: model,
+      ...own,
+    },
+    { keepCredentials: true, inherited: { ...dotEnvVars, ...process.env } },
+  );
 }
 
 export function buildEvalArgs(prompt: string, timeoutSec: number): string[] {
-  // fx reads --timeout in seconds.
   return [
     "ask",
     "--auto",
@@ -228,7 +224,6 @@ export async function runEval(
 
       let timedOut = false;
       const timer = setTimeout(() => {
-        // fx may have exited already with its close event still pending.
         timedOut =
           child.exitCode === null &&
           child.signalCode === null &&
@@ -460,8 +455,6 @@ export function assertFirstTerminalExecMatches(
   expect(pattern.test(first?.command_result?.command ?? "")).toBe(true);
 }
 
-// Generic fx CLI runner for deterministic command coverage.
-
 export interface FxRunResult {
   stdout: string;
   stderr: string;
@@ -475,9 +468,16 @@ export interface FxRunResult {
   processStateAfterClose: string;
 }
 
+export function needsProcessSnapshot(
+  close: { code: number | null; signal: NodeJS.Signals | null; timedOut: boolean },
+  requested = false,
+): boolean {
+  return close.timedOut || close.signal !== null || (requested && close.code !== 0);
+}
+
 function captureFxProcessState(): string {
   try {
-    return execFileSync("ps", ["-axo", "pid,ppid,stat,etime,command"], {
+    return execFileSync("ps", ["-ww", "-axo", "pid,ppid,stat,etime,command"], {
       encoding: "utf8",
     }).split("\n").filter((line) =>
       line.includes("/zig-out/bin/fx") ||
@@ -490,6 +490,133 @@ function captureFxProcessState(): string {
   }
 }
 
+export const CREDENTIAL_ENV_KEYS = [
+  "AI_GATEWAY_API_KEY",
+  "VERCEL_OIDC_TOKEN",
+  "VERCEL_TOKEN",
+] as const;
+
+export const DEFAULT_UNSET_ENV_KEYS = [
+  ...CREDENTIAL_ENV_KEYS,
+  "FX_TEST_GATEWAY_CHAT_URL",
+  "FX_TEST_GATEWAY_MODELS_URL",
+  "FX_TEST_GATEWAY_CREDITS_URL",
+  "FX_TEST_UPGRADE_BASE_URL",
+  "FX_TEST_UPGRADE_CHECK_INTERVAL_MS",
+  "FX_TEST_UPGRADE_IDLE_QUIET_MS",
+  "FX_TEST_VERCEL_API_URL",
+  "FX_TEST_OAUTH_ISSUER_URL",
+  "FX_TEST_CHATGPT_ISSUER_URL",
+  "FX_TEST_CHATGPT_ORIGIN",
+  "FX_TEST_CHATGPT_REVOKE_URL",
+  "FX_TEST_CHATGPT_TOKEN_URL",
+  "FX_TEST_GROK_ISSUER_URL",
+  "FX_TEST_GROK_ORIGIN",
+  "FX_TEST_GROK_REVOKE_URL",
+  "FX_TEST_GROK_TOKEN_URL",
+  "FX_TEST_GROK_USERINFO_URL",
+  "FX_TEST_GEMINI_BASE_URL",
+  "FX_TEST_GOOGLE_AUTH_URL",
+  "FX_TEST_GOOGLE_CLIENT_ID",
+  "FX_TEST_GOOGLE_CLIENT_SECRET",
+  "FX_TEST_GOOGLE_REVOKE_URL",
+  "FX_TEST_GOOGLE_TOKEN_URL",
+  "FX_TEST_OPENAI_CODEX_MODELS_URL",
+  "FX_TEST_OPENAI_CODEX_RESPONSES_URL",
+  "FX_TEST_XAI_GROK_MODALITIES_URL",
+  "FX_TEST_XAI_GROK_MODELS_URL",
+  "FX_TEST_XAI_GROK_RESPONSES_URL",
+  "FX_TEST_SLACK_ORIGIN",
+  "FX_TEST_USAGE_CLOCK_FILE",
+  "FX_PERMISSION_MODE",
+  "FX_PROVIDER",
+  "FX_HOME",
+  "FX_DEBUG_RECORD",
+  "FX_DEBUG_RECORD_SILENT_BANNER",
+  "FX_DEBUG_REVIEW_RECORD",
+  "FX_RECORD",
+  "FX_RECORD_INPUT",
+  "FX_MCP_CALL_SOCKET",
+  "FX_MCP_CALL_TOKEN",
+  "OSC7577_TOKEN",
+  "REX_BIN_DIR",
+  "REX_BLOCK",
+  "REX_SERVER",
+  "FX_TEST_ACP_COMMIT_FAIL",
+  "FX_TEST_APPROVAL_SCREEN_FAIL",
+  "FX_TEST_AUTH_LOCK_CONTENTION",
+  "FX_TEST_CACHE_WARMING_TTL_MS",
+  "FX_TEST_CLOSER_FINISH_HELD",
+  "FX_TEST_CLOSER_FINISH_RELEASE",
+  "FX_TEST_COMMAND_INDETERMINATE_AFTER_EXIT",
+  "FX_TEST_COMMAND_OUTPUT_INCOMPLETE_AFTER_EXIT",
+  "FX_TEST_DOCTOR_DEADLINE_MS",
+  "FX_TEST_FAIL_ON_DURABLE_MUTATION",
+  "FX_TEST_INPUT_LOOP_NETWORK_GUARD",
+  "FX_TEST_INSTANCES",
+  "FX_TEST_MCP_CALL_FOLLOW_WAIT_MS",
+  "FX_TEST_MCP_CALL_ROOM_WAIT_MS",
+  "FX_TEST_MCP_IDLE_MS",
+  "FX_TEST_MONITOR_GAP_MS",
+  "FX_TEST_RECOVERY_RETRY_BUDGET_MS",
+  "FX_TEST_REPORT_DELIVERY_HELD",
+  "FX_TEST_REPORT_DELIVERY_RELEASE",
+  "FX_TEST_REVIEW_RETRY_BUDGET_MS",
+  "FX_TEST_SESSION_FINALIZE_HELD",
+  "FX_TEST_SESSION_FINALIZE_RELEASE",
+  "FX_TEST_SESSION_OPEN_HELD",
+  "FX_TEST_SESSION_OPEN_RELEASE",
+  "FX_TEST_SESSION_WRITE_HELD",
+  "FX_TEST_SESSION_WRITE_RELEASE",
+  "FX_TEST_SHELL_QUIET_NOTICE_MS",
+  "FX_TEST_SHELL_YIELD_HELD",
+  "FX_TEST_SHELL_YIELD_RELEASE",
+  "FX_TEST_SHUTDOWN_RELEASE_HELD",
+  "FX_TEST_SHUTDOWN_RELEASE_RELEASE",
+  "FX_TEST_SKIP_ONBOARDING",
+  "FX_TEST_STEER_YIELD_GRACE_MS",
+  "FX_TEST_SUBAGENT_CLOSE_HELD",
+  "FX_TEST_SUBAGENT_CLOSE_RELEASE",
+  "FX_TEST_SUBAGENT_END_HELD",
+  "FX_TEST_SUBAGENT_END_RELEASE",
+  "FX_TEST_SUBAGENT_PUBLISH_HELD",
+  "FX_TEST_SUBAGENT_PUBLISH_RELEASE",
+  "FX_TEST_SUBAGENT_SETTLE_HELD",
+  "FX_TEST_SUBAGENT_SETTLE_RELEASE",
+  "FX_TEST_SUBAGENT_START_FAIL",
+  "FX_TEST_SUBAGENT_START_HELD",
+  "FX_TEST_SUBAGENT_START_RELEASE",
+  "FX_TEST_SUBAGENT_START_WAIT_MS",
+  "FX_TEST_TERMINAL_BACKEND_CLEANUP_DELAY_MS",
+  "FX_TEST_TERMINAL_COMMAND_BOUNDARY_DELAY_MS",
+  "FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN",
+  "FX_TEST_TERMINAL_FAIL_SIGNAL_STAGE",
+  "FX_TEST_TERMINAL_WRITE_BARRIER_PATH",
+  "FX_TEST_TERMINAL_WRITE_DELAY_MS",
+  "FX_TEST_WORKSPACE_CAPTURE_START_HELD",
+  "FX_TEST_WORKSPACE_CAPTURE_START_RELEASE",
+  "FX_TEST_WEB_FETCH_DNS_READY",
+  "FX_TEST_WEB_FETCH_DNS_RELEASE",
+  "FX_TEST_GREP_RELEASE",
+  "FX_TEST_ACP_PROMPT_TERMINAL_READY",
+  "FX_TEST_ACP_PROMPT_REAP_READY",
+  "FX_TEST_ACP_PROMPT_RELEASE",
+  "FX_TEST_ACP_PERMISSION_READY",
+  "FX_TEST_ACP_PERMISSION_RELEASE",
+] as const;
+
+export function fxChildEnv(
+  own: Record<string, string | undefined> = {},
+  options: { keepCredentials?: boolean; inherited?: Record<string, string | undefined> } = {},
+): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...(options.inherited ?? process.env) };
+  const kept = new Set<string>(options.keepCredentials ? CREDENTIAL_ENV_KEYS : []);
+  for (const key of DEFAULT_UNSET_ENV_KEYS) {
+    if (!kept.has(key)) delete env[key];
+  }
+  return { ...env, ...own };
+}
+
 export async function runFx(
   args: string[],
   opts: {
@@ -497,6 +624,7 @@ export async function runFx(
     env?: Record<string, string | undefined>;
     stdin?: string | Uint8Array;
     timeoutMs?: number;
+    processSnapshot?: boolean;
   } = {},
 ): Promise<FxRunResult> {
   if (!existsSync(FX_BIN)) {
@@ -506,13 +634,12 @@ export async function runFx(
   const { cwd, timeoutMs = 15_000 } = opts;
 
   return new Promise<FxRunResult>((resolvePromise) => {
-    const env: Record<string, string | undefined> = {
-      ...dotEnvVars,
-      ...process.env,
+    const env: Record<string, string | undefined> = fxChildEnv({
       NO_COLOR: "1",
       HOME: process.env.HOME ?? "",
       PATH: process.env.PATH ?? "",
-    };
+      FX_SOUND: "0",
+    }, { keepCredentials: true, inherited: { ...dotEnvVars, ...process.env } });
     for (const [key, value] of Object.entries(opts.env ?? {})) {
       if (value === undefined) {
         delete env[key];
@@ -521,7 +648,7 @@ export async function runFx(
       }
     }
     const child = nodeSpawn(FX_BIN, args, {
-      env: providerVersionTestEnv(env),
+      env,
       cwd: cwd ?? REPO_ROOT,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -554,7 +681,9 @@ export async function runFx(
         elapsedMs: performance.now() - startedAtMs,
         pid: child.pid ?? null,
         processStateAtTimeout,
-        processStateAfterClose: code === 0 && !timedOut ? "" : captureFxProcessState(),
+        processStateAfterClose: needsProcessSnapshot({ code, signal, timedOut }, opts.processSnapshot)
+          ? captureFxProcessState()
+          : "",
       });
     });
   });
@@ -563,3 +692,74 @@ export async function runFx(
 export const HAS_API_KEY: boolean = !!(
   process.env.AI_GATEWAY_API_KEY || process.env.VERCEL_OIDC_TOKEN
 );
+
+export const DEFAULT_PROXY_FLUSH_TIMEOUT_MS = 10_000;
+
+export async function awaitBoundedPending(
+  pending: Promise<unknown>[],
+  timeoutMs: number,
+  onTimeout?: () => void,
+): Promise<boolean> {
+  if (pending.length === 0) return true;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const settled = await Promise.race([
+    Promise.allSettled(pending).then(() => true),
+    new Promise<false>((resolve) => {
+      timer = setTimeout(() => resolve(false), timeoutMs);
+    }),
+  ]);
+  if (timer !== undefined) clearTimeout(timer);
+  if (!settled) onTimeout?.();
+  return settled;
+}
+
+export function tapTextStream(
+  source: ReadableStream<Uint8Array>,
+  onComplete: (text: string) => void,
+): { stream: ReadableStream<Uint8Array>; done: Promise<void> } {
+  const reader = source.getReader();
+  const decoder = new TextDecoder();
+  let text = "";
+  let clientOpen = true;
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) {
+      controller = c;
+    },
+    cancel() {
+      clientOpen = false;
+    },
+  });
+  const done = (async () => {
+    try {
+      while (true) {
+        const { done: finished, value } = await reader.read();
+        if (finished) break;
+        text += decoder.decode(value, { stream: true });
+        if (clientOpen) {
+          try {
+            controller.enqueue(value);
+          } catch {
+            clientOpen = false;
+          }
+        }
+      }
+      text += decoder.decode();
+      onComplete(text);
+      if (clientOpen) {
+        try {
+          controller.close();
+        } catch {
+        }
+      }
+    } catch (err) {
+      if (clientOpen) {
+        try {
+          controller.error(err);
+        } catch {
+        }
+      }
+    }
+  })();
+  return { stream, done };
+}

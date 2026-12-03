@@ -74,13 +74,11 @@ pub const CodeBlockPayload = struct {
 
 pub const TableCompletion = struct {
     ctx: *anyopaque,
-    /// Takes ownership of `table` only when it returns successfully.
     deliver: *const fn (ctx: *anyopaque, table: TablePayload, out: *std.ArrayList(u8)) anyerror!void,
 };
 
 pub const CodeBlockCompletion = struct {
     ctx: *anyopaque,
-    /// Takes ownership of `block` only when it returns successfully.
     deliver: *const fn (ctx: *anyopaque, block: CodeBlockPayload, out: *std.ArrayList(u8)) anyerror!void,
 };
 

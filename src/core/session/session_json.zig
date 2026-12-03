@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_data = @import("../images/image_data.zig");
@@ -36,7 +37,6 @@ const TestStoredSession = struct {
     }
 };
 
-/// Renders one session record as JSON; caller owns the returned slice and frees with allocator.free.
 pub const SessionTokenUsage = struct {
     input: u64 = 0,
     output: u64 = 0,
@@ -57,12 +57,12 @@ pub noinline fn renderSessionJson(
     defer out.deinit();
 
     try out.writer.writeAll("{\"schema_version\":1,\"id\":");
-    try std.json.Stringify.value(active_id, .{}, &out.writer);
+    try text_utils.writeJsonCompact(active_id, &out.writer);
     try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d}", .{ created_at_ms, updated_at_ms });
     try out.writer.writeAll(",\"workspace_root\":");
-    try std.json.Stringify.value(workspace_root, .{}, &out.writer);
+    try text_utils.writeJsonCompact(workspace_root, &out.writer);
     try out.writer.writeAll(",\"conversation_language\":");
-    try std.json.Stringify.value(language.view(), .{}, &out.writer);
+    try text_utils.writeJsonCompact(language.view(), &out.writer);
     if (token_usage.input > 0 or token_usage.output > 0) {
         try out.writer.print(",\"total_input_tokens\":{d},\"total_output_tokens\":{d}", .{ token_usage.input, token_usage.output });
     }
@@ -84,7 +84,7 @@ fn writeHistoryTurnJson(writer: *std.Io.Writer, turn: session.HistoryTurn) !void
     switch (turn) {
         .compacted_summary => |entry| {
             try writer.writeAll("{\"kind\":\"compacted_summary\",\"summary\":");
-            try std.json.Stringify.value(entry.summary, .{}, writer);
+            try text_utils.writeJsonCompact(entry.summary, writer);
             try writer.print(",\"removed_turn_count\":{d},\"compaction_count\":{d}", .{ entry.removed_turn_count, entry.compaction_count });
             try writer.writeByte('}');
         },
@@ -92,7 +92,7 @@ fn writeHistoryTurnJson(writer: *std.Io.Writer, turn: session.HistoryTurn) !void
             try writer.writeAll("{\"kind\":\"assistant\",\"user\":");
             try writeUserTurnJson(writer, entry.user);
             try writer.writeAll(",\"assistant\":");
-            try std.json.Stringify.value(entry.assistant, .{}, writer);
+            try text_utils.writeJsonCompact(entry.assistant, writer);
             if (!entry.execution.isEmpty()) {
                 try writer.writeAll(",\"execution\":");
                 try writeExecutionMemoryJson(writer, entry.execution);
@@ -104,7 +104,7 @@ fn writeHistoryTurnJson(writer: *std.Io.Writer, turn: session.HistoryTurn) !void
             try writeUserTurnJson(writer, entry.user);
             try writer.writeAll(",\"assistant\":");
             if (entry.assistant) |assistant| {
-                try std.json.Stringify.value(assistant, .{}, writer);
+                try text_utils.writeJsonCompact(assistant, writer);
             } else {
                 try writer.writeAll("null");
             }
@@ -117,7 +117,7 @@ fn writeHistoryTurnJson(writer: *std.Io.Writer, turn: session.HistoryTurn) !void
             try writer.writeAll(",\"completed_tool_names\":");
             try writeStringArrayJson(writer, entry.completed_tool_names);
             try writer.writeAll(",\"terminal_reason\":");
-            try std.json.Stringify.value(@tagName(entry.terminal_reason), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(entry.terminal_reason), writer);
             if (entry.cancellation_origin == .compaction) {
                 try writer.writeAll(",\"cancellation_origin\":\"compaction\"");
             }
@@ -132,14 +132,14 @@ fn writeHistoryTurnJson(writer: *std.Io.Writer, turn: session.HistoryTurn) !void
 
 fn writeToolCallJson(writer: *std.Io.Writer, tool_call: session.ToolCall) !void {
     try writer.writeAll("{\"id\":");
-    try std.json.Stringify.value(tool_call.id, .{}, writer);
+    try text_utils.writeJsonCompact(tool_call.id, writer);
     try writer.writeAll(",\"name\":");
-    try std.json.Stringify.value(tool_call.name, .{}, writer);
+    try text_utils.writeJsonCompact(tool_call.name, writer);
     try writer.writeAll(",\"arguments_json\":");
-    try std.json.Stringify.value(tool_call.arguments_json, .{}, writer);
+    try text_utils.writeJsonCompact(tool_call.arguments_json, writer);
     try writer.writeAll(",\"provider_result\":");
     if (tool_call.provider_result) |provider_result| {
-        try std.json.Stringify.value(provider_result, .{}, writer);
+        try text_utils.writeJsonCompact(provider_result, writer);
     } else {
         try writer.writeAll("null");
     }
@@ -152,22 +152,22 @@ pub fn writeExecutionMemoryJson(writer: *std.Io.Writer, execution: session.Execu
 
 fn writeUserTurnJson(writer: *std.Io.Writer, user: session.UserTurn) !void {
     try writer.writeAll("{\"text\":");
-    try std.json.Stringify.value(user.text, .{}, writer);
+    try text_utils.writeJsonCompact(user.text, writer);
     try writer.writeAll(",\"images\":[");
     for (user.images, 0..) |image, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"path\":");
-        try std.json.Stringify.value(image.path, .{}, writer);
+        try text_utils.writeJsonCompact(image.path, writer);
         try writer.writeAll(",\"media_type\":");
-        try std.json.Stringify.value(image.media_type, .{}, writer);
+        try text_utils.writeJsonCompact(image.media_type, writer);
         try writer.writeAll(",\"snapshot_path\":");
         try writeImageSnapshotLocatorJson(writer, image.snapshot_path);
         try writer.writeAll(",\"snapshot_sha256\":");
-        try std.json.Stringify.value(image.snapshot_sha256, .{}, writer);
+        try text_utils.writeJsonCompact(image.snapshot_sha256, writer);
         if (image.source_ref) |source_ref| {
             if (!image_data.validSourceRef(source_ref)) return error.InvalidSessionFormat;
             try writer.writeAll(",\"source_ref\":");
-            try std.json.Stringify.value(source_ref, .{}, writer);
+            try text_utils.writeJsonCompact(source_ref, writer);
         }
         try writer.writeByte('}');
     }
@@ -181,7 +181,7 @@ fn writeImageSnapshotLocatorJson(writer: *std.Io.Writer, value: ?[]const u8) !vo
     };
     var locator_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const locator = try session.projectSnapshotLocator(&locator_buffer, path);
-    try std.json.Stringify.value(locator, .{}, writer);
+    try text_utils.writeJsonCompact(locator, writer);
 }
 
 test "ordinary session JSON presentation omits per-turn work provenance" {
@@ -213,12 +213,11 @@ fn writeStringArrayJson(writer: *std.Io.Writer, items: anytype) !void {
     try writer.writeByte('[');
     for (items, 0..) |item, i| {
         if (i > 0) try writer.writeByte(',');
-        try std.json.Stringify.value(item, .{}, writer);
+        try text_utils.writeJsonCompact(item, writer);
     }
     try writer.writeByte(']');
 }
 
-/// Parses a session summary; caller owns returned fields and frees with SessionSummary.deinit.
 pub fn parseSessionSummary(comptime SessionSummary: type, alloc: Allocator, json_text: []const u8) !SessionSummary {
     var source = std.Io.Reader.fixed(json_text);
     return parseLegacySummaryStreaming(SessionSummary, alloc, &source) catch |err| switch (err) {
@@ -360,7 +359,6 @@ fn parseLegacySummaryStreamingImpl(
     return result;
 }
 
-/// Parses a full stored session; caller owns returned fields and frees with StoredSession.deinit.
 pub noinline fn parseStoredSession(comptime StoredSession: type, alloc: Allocator, json_text: []const u8) !StoredSession {
     return parseLegacyExact(StoredSession, alloc, json_text);
 }
@@ -1058,9 +1056,11 @@ fn parseConversationLanguage(raw: []const u8) !session.ConversationLanguage {
     return session.ConversationLanguage.fromSlice(raw) catch error.InvalidSessionFormat;
 }
 
-/// Parses only the workspace_root field; caller owns a returned string and frees with allocator.free.
 pub fn parseWorkspaceRoot(alloc: Allocator, json_text: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch return error.InvalidSessionFormat;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidSessionFormat,
+    };
     defer parsed.deinit();
     const root = try requireObject(parsed.value);
     return try optionalStringDup(alloc, root.get("workspace_root"));
@@ -1671,7 +1671,6 @@ test "legacy cancellation provenance reads old sessions and roundtrips optional 
             defer loaded.deinit(alloc);
             try std.testing.expectEqual(expected, loaded.history[0].interrupted.cancellation_origin);
             try std.testing.expectEqual(types.InterruptedTerminalReason.cancelled, loaded.history[0].interrupted.terminal_reason);
-            // This in-memory writer reports injected allocation failure as WriteFailed.
             const encoded = renderSessionJson(alloc, loaded.id, loaded.created_at_ms, loaded.updated_at_ms, loaded.conversation_language, loaded.workspace_root.?, loaded.history, .{}) catch |err|
                 return if (err == error.WriteFailed) error.OutOfMemory else err;
             defer alloc.free(encoded);
@@ -2137,6 +2136,16 @@ test "legacy exact and summary readers preserve resource exhaustion" {
             &source,
         ),
     );
+}
+
+test "FXC-2254: parseWorkspaceRoot returns OutOfMemory instead of InvalidSessionFormat on parse OOM" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        parseWorkspaceRoot(failing.allocator(), "{\"workspace_root\":\"/tmp/w\"}"),
+    );
+    try std.testing.expect(failing.has_induced_failure);
+    try std.testing.expectError(error.InvalidSessionFormat, parseWorkspaceRoot(std.testing.allocator, "{bad"));
 }
 
 test {

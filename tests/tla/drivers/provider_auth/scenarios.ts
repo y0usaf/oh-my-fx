@@ -1,6 +1,3 @@
-// Scenarios that drive the real credential edge through the interleavings
-// ProviderAuth models. Each names the model setup it runs under, so its trace
-// replays against exactly those constants.
 import type { Setup } from "./tlc";
 import type { World } from "./driver";
 
@@ -11,7 +8,6 @@ export interface Scenario {
   setup: Setup;
   script: (world: World) => Promise<void>;
   accounts?: string[];
-  /** The property verdicts this trace must reach; omitted ones must hold. */
   expect?: Record<string, "VIOLATED">;
 }
 
@@ -25,7 +21,6 @@ const alone = async (world: World) => { await world.send("r1"); };
 const together = async (world: World) => { await Promise.all([world.send("r1"), world.send("r2")]); };
 const inTurn = async (world: World) => { await world.send("r1"); await world.send("r2"); };
 
-/** r2 leaves with the rejected token, and its 401 comes back only after r1's refresh saved. */
 const lateRejection = async (world: World) => {
   world.hold("r2");
   const second = world.send("r2");

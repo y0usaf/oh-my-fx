@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const model_catalog = @import("../core/gateway/model_catalog.zig");
 const host_stream = @import("host_stream_provider.zig");
 const builtin_gateway = @import("../builtins/gateway.zig");
@@ -6,7 +7,6 @@ const Allocator = std.mem.Allocator;
 
 const max_catalog_bytes = 4 * 1024 * 1024;
 
-/// Borrows the host transport for the lifetime of the provider.
 pub fn provider(transport: *host_stream.Transport) model_catalog.Provider {
     return .{ .context = transport, .fetch_fn = fetch };
 }
@@ -36,13 +36,10 @@ fn fetch(raw: ?*anyopaque, alloc: Allocator, input: model_catalog.FetchInput) Al
 }
 
 pub const GetResult = union(enum) {
-    /// Owned by the caller.
     body: []u8,
     failure: model_catalog.Failure,
 };
 
-/// Sends one GET through the host and reads a 200 response body of at most
-/// `max_bytes`. Other statuses map to catalog failures.
 pub fn get(
     alloc: Allocator,
     transport: host_stream.Transport,
@@ -53,7 +50,7 @@ pub fn get(
 ) Allocator.Error!GetResult {
     var encoded: std.Io.Writer.Allocating = .init(alloc);
     defer encoded.deinit();
-    std.json.Stringify.value(headers, .{}, &encoded.writer) catch return error.OutOfMemory;
+    text_utils.writeJsonCompact(headers, &encoded.writer) catch return error.OutOfMemory;
     if (cancelled(cancel_flag)) return .{ .failure = .{ .category = .cancellation } };
     const handle = transport.open_fn(transport.context, "GET", url, encoded.written(), "") catch return .{ .failure = .{ .category = .transport } };
     if (handle < 0) return .{ .failure = .{ .category = .transport } };

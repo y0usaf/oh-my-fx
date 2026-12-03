@@ -2,20 +2,22 @@
 
 set -euo pipefail
 
+export LC_ALL=C
+
 repo_root="$(git rev-parse --show-toplevel)"
 cd "$repo_root"
 
 personal_paths="$({
-  git grep -n -E '/Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
-} | grep -Ev '/Users/(example|tester|private|me|<you>)/' || true)"
+  git grep -a -n -o -E '/?Users/[^/[:space:]]+/' -- . ':(exclude)scripts/check-public-surface.sh' || true
+} | grep -a -Ev ':/Users/(example|tester|private|me|<you>)/$' || true)"
 if [[ -n "$personal_paths" ]]; then
   printf 'Tracked personal paths found:\n%s\n' "$personal_paths" >&2
   exit 1
 fi
 
 real_team_ids="$({
-  git grep -n -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
-} | grep -Fv 'team_000000000000000000000000' || true)"
+  git grep -a -n -o -E 'team_[A-Za-z0-9]{24}' -- . ':(exclude)scripts/check-public-surface.sh' || true
+} | grep -a -Ev ':team_0{24}$' || true)"
 if [[ -n "$real_team_ids" ]]; then
   printf 'Tracked real-looking team identifiers found:\n%s\n' "$real_team_ids" >&2
   exit 1
@@ -50,8 +52,10 @@ trap 'rm -rf "$extract_dir"' EXIT
 tar -xzf "$capture" -C "$extract_dir"
 
 archive_matches="$({
-  grep -R -a -n -E '/Users/[^/[:space:]]+/|team_[A-Za-z0-9]{24}' "$extract_dir" || true
-} | grep -Ev '/Users/(guest|example|tester|private|me)/|team_000000000000000000000000' || true)"
+  grep -R -a -n -o -E '/?Users/[^/[:space:]]+/|team_[A-Za-z0-9]{24}' "$extract_dir" || true
+} | grep -a -Ev ':(/Users/(guest|example|tester|private|me)/|team_0{24})$' || true)"
+extract_prefix="$extract_dir/"
+archive_matches="${archive_matches//"$extract_prefix"/}"
 if [[ -n "$archive_matches" ]]; then
   printf 'Render fixture contains personal or internal data:\n%s\n' "$archive_matches" >&2
   exit 1

@@ -3,6 +3,7 @@ const image_attachments = @import("../../core/images/image_attachments.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const ui_render = @import("../render.zig");
+const render_request = @import("../render_request.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -14,7 +15,7 @@ pub fn composeDividerRow(alloc: Allocator, width: u16) !std.ArrayList(u8) {
     try row.appendSlice(alloc, ui_render.divider_style);
     var col: u16 = 0;
     while (col < width) : (col += 1) {
-        try row.appendSlice(alloc, "\xe2\x94\x80"); // ─ (U+2500)
+        try row.appendSlice(alloc, "\xe2\x94\x80");
     }
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
@@ -123,17 +124,12 @@ pub fn appendAbsoluteColumn(alloc: Allocator, out: *std.ArrayList(u8), col: u16)
     try out.appendSlice(alloc, seq);
 }
 
-/// Pads `out` with spaces until its visible width reaches `target_col`.
-/// No-op when the row is already at or past the column.
-/// Appends untrusted text as one line: control bytes escaped, whitespace
-/// flattened, and the end ellipsized to `width` columns.
 pub fn appendTerminalSafeSingleLine(alloc: Allocator, row: *std.ArrayList(u8), text: []const u8, width: usize) !void {
     var encoded = try text_utils.encodeTerminalSafeInline(alloc, text, 4096);
     defer encoded.deinit(alloc);
     try appendSingleLineEllipsized(alloc, row, encoded.bytes, width);
 }
 
-/// A dim label, then its value from `value_col`; both untrusted text.
 pub fn composeFactRow(alloc: Allocator, label: []const u8, value: []const u8, width: u16, value_col: usize, value_style: []const u8) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -149,7 +145,6 @@ pub fn composeFactRow(alloc: Allocator, label: []const u8, value: []const u8, wi
     return row;
 }
 
-/// One styled line of untrusted text, indented.
 pub fn composeTextRow(alloc: Allocator, text: []const u8, width: u16, style: []const u8, indent: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -160,10 +155,45 @@ pub fn composeTextRow(alloc: Allocator, text: []const u8, width: u16, style: []c
     return row;
 }
 
+pub const loading_marker_width: usize = 2;
+
+pub fn appendLoadingMarker(alloc: Allocator, row: *std.ArrayList(u8), phase: i16, room: usize) !usize {
+    if (room < loading_marker_width) return 0;
+    if (render_request.markerBlinkVisible(phase)) {
+        try row.appendSlice(alloc, ui_render.permission_auto_style);
+        try row.appendSlice(alloc, "•");
+        try row.appendSlice(alloc, ui_render.reset_style);
+        try row.append(alloc, ' ');
+    } else {
+        try row.appendSlice(alloc, "  ");
+    }
+    return loading_marker_width;
+}
+
 pub fn appendSpacesToColumn(alloc: Allocator, out: *std.ArrayList(u8), target_col: usize) !void {
     const current = display_width.visibleWidthIgnoringAnsi(out.items);
     if (current >= target_col) return;
     try out.appendNTimes(alloc, ' ', target_col - current);
+}
+
+test "the loading marker blinks with the working marker and keeps its two columns when off" {
+    const alloc = std.testing.allocator;
+    var on: std.ArrayList(u8) = .empty;
+    defer on.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), try appendLoadingMarker(alloc, &on, 0, 10));
+    const lit = try std.mem.concat(alloc, u8, &.{ ui_render.permission_auto_style, "•", ui_render.reset_style, " " });
+    defer alloc.free(lit);
+    try std.testing.expectEqualStrings(lit, on.items);
+
+    var off: std.ArrayList(u8) = .empty;
+    defer off.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), try appendLoadingMarker(alloc, &off, render_request.blink_half_period_frames - render_request.animation_padding, 10));
+    try std.testing.expectEqualStrings("  ", off.items);
+
+    var tight: std.ArrayList(u8) = .empty;
+    defer tight.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), try appendLoadingMarker(alloc, &tight, 0, 1));
+    try std.testing.expectEqualStrings("", tight.items);
 }
 
 test "clipped image badge closes OSC 8 before following cells" {

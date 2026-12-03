@@ -1,4 +1,3 @@
-"""Build hash-safe PGO supplements from dedicated workload profiles."""
 
 from __future__ import annotations
 

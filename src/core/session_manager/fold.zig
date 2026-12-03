@@ -1,29 +1,15 @@
-//! L2 pure core: lines in, state out.
-//!
-//! No I/O, no clock, no hidden allocation: every function takes its inputs
-//! and returns or updates a value it owns. `plan` decides what a batch may
-//! write; `apply` folds a written line into the state; `encodeState` and
-//! `decodeState` turn the state into a snapshot and back. Resuming from the
-//! newest snapshot must equal a full fold (`tests/tla/session_manager/ResumeSnapshot.tla`).
-
 const std = @import("std");
 const schema = @import("schema.zig");
 
 pub const Interruption = struct { turn: u64, reason: schema.Reason };
 
-/// One child spawned in this session (D22). Owns its slices.
 pub const Child = struct {
     id: []u8,
-    /// The child's newest work item.
     work_id: []u8,
-    /// That work item is spawned and not finished.
     open: bool = true,
-    /// How the newest finished work item ended; null before the first finish.
     outcome: ?schema.Outcome = null,
-    /// fx's `data` from the newest `child_spawned` and `child_finished`.
     spawn_data: ?[]u8 = null,
     finish_data: ?[]u8 = null,
-    /// Seq of the newest line about this child; fx uses it as a generation.
     seq: u64,
 
     fn deinit(child: Child, gpa: std.mem.Allocator) void {
@@ -54,17 +40,12 @@ pub const Child = struct {
     }
 };
 
-/// Everything the log implies about a session except its identity, which
-/// is line 1. Owns every slice; free with `deinit`.
 pub const State = struct {
-    /// Number of the open turn, if one is open.
     open_turn: ?u64 = null,
-    /// Highest turn number started; the next turn is this plus one.
     last_turn: u64 = 0,
     committed: u64 = 0,
     interrupted: u64 = 0,
     last_interrupted: ?Interruption = null,
-    /// Newest `set` value per key, as raw JSON.
     prefs: ?[]u8 = null,
     title: ?[]u8 = null,
     permissions: ?[]u8 = null,
@@ -76,18 +57,11 @@ pub const State = struct {
     moved_files: ?[]u8 = null,
     compaction_records: ?[]u8 = null,
     v1_source: ?[]u8 = null,
-    /// Every child spawned in this session, in first-spawn order (D22).
     children: std.ArrayList(Child) = .empty,
     last_compaction_seq: ?u64 = null,
-    /// Byte offset of the newest `compacted` line. fx's `data` there may
-    /// keep a tail of earlier lines, which the adapter reads back to.
     compaction_offset: ?u64 = null,
-    /// The last line is `closed`.
     clean_exit: bool = false,
     last_seq: u64 = 0,
-    /// `ts` of line 1 and of the newest line; 0 before the first turn
-    /// (D20). The session fills both in the copies it hands out, from the
-    /// log it reads and writes; the fold and snapshots leave them alone.
     created_ms: u64 = 0,
     updated_ms: u64 = 0,
 
@@ -100,13 +74,11 @@ pub const State = struct {
         state.* = undefined;
     }
 
-    /// Forgets every child: a fork owns none of its source's (D5).
     pub fn clearChildren(state: *State, gpa: std.mem.Allocator) void {
         for (state.children.items) |child| child.deinit(gpa);
         state.children.clearRetainingCapacity();
     }
 
-    /// A deep copy owned through `gpa`.
     pub fn clone(state: *const State, gpa: std.mem.Allocator) error{OutOfMemory}!State {
         var copy: State = state.*;
         copy.children = .empty;
@@ -139,7 +111,6 @@ pub const State = struct {
         return null;
     }
 
-    /// The child's newest work item, if it is unfinished.
     fn openWork(state: *const State, id: []const u8) ?[]const u8 {
         const child = state.children.items[state.findChild(id) orelse return null];
         return if (child.open) child.work_id else null;
@@ -165,8 +136,6 @@ pub const State = struct {
         try state.children.append(gpa, .{ .id = id, .work_id = work_id, .spawn_data = data, .seq = seq });
     }
 
-    /// Closes the child's open work item. A finish for any other work is
-    /// not a line the manager writes, and changes nothing.
     fn finishChild(state: *State, gpa: std.mem.Allocator, seq: u64, finished: schema.Body.Finished) error{OutOfMemory}!void {
         const known = &state.children.items[state.findChild(finished.child) orelse return];
         if (!known.open or !std.mem.eql(u8, known.work_id, finished.work_id)) return;
@@ -178,8 +147,6 @@ pub const State = struct {
         known.seq = seq;
     }
 
-    /// Field-by-field equality of the folded fields (not the two times),
-    /// used by the fold-equivalence checks.
     pub fn eql(a: *const State, b: *const State) bool {
         if (a.open_turn != b.open_turn or a.last_turn != b.last_turn) return false;
         if (a.committed != b.committed or a.interrupted != b.interrupted) return false;
@@ -209,22 +176,15 @@ fn dupeOptional(gpa: std.mem.Allocator, value: ?[]const u8) error{OutOfMemory}!?
     return if (value) |v| try gpa.dupe(u8, v) else null;
 }
 
-// ---------------------------------------------------------------------------
-// Folding written lines
-
 pub const Line = struct {
     seq: u64,
-    /// Byte offset of the line in the log.
     offset: u64,
     body: schema.Body,
 };
 
-/// Folds one written line into `state`. Snapshot lines change nothing but
-/// `last_seq`: they are a cache. In a forked session, child lines at or
-/// before `fork_seq` belong to the source and are skipped.
 pub fn apply(gpa: std.mem.Allocator, state: *State, fork_seq: u64, line: Line) error{OutOfMemory}!void {
     switch (line.body) {
-        .session_created, .item, .snapshot, .closed => {},
+        .session_created, .item, .snapshot, .closed, .input_accepted, .input_delivered, .input_withdrawn => {},
         .turn_started => |t| {
             state.open_turn = t.turn;
             state.last_turn = @max(state.last_turn, t.turn);
@@ -255,11 +215,6 @@ pub fn apply(gpa: std.mem.Allocator, state: *State, fork_seq: u64, line: Line) e
     state.clean_exit = line.body == .closed;
 }
 
-// ---------------------------------------------------------------------------
-// Planning a batch: the turn and child rules
-
-/// What a caller asks the manager to append. The manager stamps turn
-/// numbers; hosts never choose them.
 pub const Event = union(enum) {
     turn_started,
     item: Piece,
@@ -269,11 +224,12 @@ pub const Event = union(enum) {
     set: schema.Body.Setting,
     child_spawned: schema.Body.WorkItem,
     child_finished: schema.Body.Finished,
+    input_accepted: schema.Body.InputAccepted,
+    input_delivered: schema.Body.InputRef,
+    input_withdrawn: schema.Body.InputRef,
 };
 
-/// One completed piece of a turn: fx's data, and the blobs it refers to.
 pub const Piece = struct {
-    /// fx's name for the piece, such as `steering` or `tool_result` (D17).
     type: []const u8,
     data: []const u8,
     blobs: []const []const u8 = &.{},
@@ -281,9 +237,6 @@ pub const Piece = struct {
 
 pub const TransitionError = error{InvalidTransition};
 
-/// Pure: checks every event of a batch in order, as if the earlier ones
-/// were already written, and fills `out` with the bodies to write. Nothing
-/// changes when any event is refused, so a refused batch writes nothing.
 pub fn plan(state: *const State, events: []const Event, out: []schema.Body) TransitionError!void {
     std.debug.assert(out.len == events.len);
     var open_turn = state.open_turn;
@@ -314,8 +267,6 @@ pub fn plan(state: *const State, events: []const Event, out: []schema.Body) Tran
                 break :blk .{ .turn_interrupted = .{ .turn = turn, .reason = reason } };
             },
             .set => |s| .{ .set = s },
-            // One unfinished work item per child (`tests/tla/session_manager/Subagents.tla`
-            // OneOpenWork); a finish names exactly that one.
             .child_spawned => |c| blk: {
                 if (openWorkAt(state, events[0..i], c.child) != null) return error.InvalidTransition;
                 break :blk .{ .child_spawned = c };
@@ -325,12 +276,13 @@ pub fn plan(state: *const State, events: []const Event, out: []schema.Body) Tran
                 if (!std.mem.eql(u8, open, c.work_id)) return error.InvalidTransition;
                 break :blk .{ .child_finished = c };
             },
+            .input_accepted => |a| .{ .input_accepted = a },
+            .input_delivered => |r| .{ .input_delivered = r },
+            .input_withdrawn => |r| .{ .input_withdrawn = r },
         };
     }
 }
 
-/// The child's unfinished work item after `earlier` events of the batch,
-/// already checked in order, are applied to `state`.
 fn openWorkAt(state: *const State, earlier: []const Event, child: []const u8) ?[]const u8 {
     var open = state.openWork(child);
     for (earlier) |event| switch (event) {
@@ -345,11 +297,6 @@ fn openWorkAt(state: *const State, earlier: []const Event, child: []const u8) ?[
     return open;
 }
 
-// ---------------------------------------------------------------------------
-// Snapshots
-
-/// Appends the state as one JSON object (without `last_seq` and
-/// `clean_exit`, which the snapshot line's own position gives).
 pub fn encodeState(gpa: std.mem.Allocator, out: *std.ArrayList(u8), state: *const State) error{OutOfMemory}!void {
     try out.print(gpa, "{{\"open_turn\":", .{});
     try printOptional(gpa, out, state.open_turn);
@@ -359,8 +306,6 @@ pub fn encodeState(gpa: std.mem.Allocator, out: *std.ArrayList(u8), state: *cons
     if (state.last_interrupted) |i| {
         try out.print(gpa, "{{\"turn\":{d},\"reason\":\"{s}\"}}", .{ i.turn, @tagName(i.reason) });
     } else try out.appendSlice(gpa, "null");
-    // Raw values are written only when present, so a value that is the
-    // JSON `null` stays distinct from no value.
     inline for (setting_fields) |name| {
         if (@field(state, name)) |value| try appendRawField(gpa, out, name, value);
     }
@@ -393,8 +338,6 @@ fn printOptional(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: ?u64) e
     if (value) |v| try out.print(gpa, "{d}", .{v}) else try out.appendSlice(gpa, "null");
 }
 
-/// Rebuilds a State from a snapshot's `state` object. `arena` holds only
-/// parsing scratch; the result is owned through `gpa`.
 pub fn decodeState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw: []const u8) schema.BodyError!State {
     const f = try schema.Fields.parseObject(arena, raw);
     var state: State = .{
@@ -433,12 +376,8 @@ pub fn decodeState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw: []cons
     return state;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-
 const testing = std.testing;
 
-/// An in-memory log: bodies with seqs, no bytes. Snapshots hold encoded state.
 const MemLog = struct {
     arena: std.heap.ArenaAllocator,
     lines: std.ArrayList(Line) = .empty,
@@ -466,7 +405,6 @@ const MemLog = struct {
         return state;
     }
 
-    /// What resume computes: the newest snapshot, then the tail.
     fn resumeFold(m: *MemLog) !State {
         var newest: ?usize = null;
         for (m.lines.items, 0..) |line, i| {
@@ -488,7 +426,7 @@ fn randomEvent(random: std.Random) Event {
     const values = [_][]const u8{ "\"v1\"", "{\"m\":\"v2\"}", "[1, 2]", "null" };
     const data = [_]?[]const u8{ null, "{\"name\":\"n\"}", "null" };
     const outcomes = [_]schema.Outcome{ .ok, .failed, .cancelled, .interrupted };
-    return switch (random.uintLessThan(u8, 9)) {
+    return switch (random.uintLessThan(u8, 12)) {
         0 => .turn_started,
         1 => .{ .item = .{ .type = "assistant", .data = "{\"text\":\"piece\"}" } },
         2 => .{ .compacted = "{\"summary\":\"s\"}" },
@@ -506,17 +444,19 @@ fn randomEvent(random: std.Random) Event {
             .outcome = outcomes[random.uintLessThan(usize, outcomes.len)],
             .data = data[random.uintLessThan(usize, data.len)],
         } },
+        8 => .{ .input_accepted = .{ .id = 1, .text = "queued" } },
+        9 => .{ .input_delivered = .{ .id = 1 } },
+        10 => .{ .input_withdrawn = .{ .id = 1 } },
         else => .turn_started,
     };
 }
 
-/// `TurnLifecycle.tla` `Valid(l, k)` for one event, from the spec's view.
 fn specValid(open: bool, event: Event) ?bool {
     return switch (event) {
         .turn_started => !open,
         .item, .turn_committed, .turn_interrupted => open,
-        .compacted, .set => true,
-        .child_spawned, .child_finished => null, // not in TurnLifecycle
+        .compacted, .set, .input_accepted, .input_delivered, .input_withdrawn => true,
+        .child_spawned, .child_finished => null,
     };
 }
 
@@ -537,7 +477,6 @@ test "plan accepts exactly the transitions TurnLifecycle allows" {
             try apply(testing.allocator, &state, 0, .{ .seq = step + 1, .offset = 0, .body = out[0] });
             try kinds.append(testing.allocator, std.meta.activeTag(out[0]));
         }
-        // AtMostOneOpenTurn, ItemsInsideTurns, EndsCloseATurn over the written kinds.
         var open = false;
         for (kinds.items) |kind| switch (kind) {
             .turn_started => {
@@ -581,7 +520,6 @@ test "child work is finished once, and only after its spawn" {
     try testing.expectError(error.InvalidTransition, plan(&state, &.{ finish, finish }, &two));
     try plan(&state, &.{finish}, &one);
     try apply(testing.allocator, &state, 0, .{ .seq = 2, .offset = 0, .body = one[0] });
-    // The child stays listed with its outcome; its work is no longer open.
     try testing.expectEqual(@as(usize, 1), state.children.items.len);
     try testing.expect(!state.children.items[0].open);
     try testing.expectEqual(@as(?schema.Outcome, .ok), state.children.items[0].outcome);
@@ -602,7 +540,6 @@ test "a child has one unfinished work item, and keeps its newest work, outcome a
         seq += 1;
         try apply(testing.allocator, &state, 0, .{ .seq = seq, .offset = 0, .body = one[0] });
     }
-    // A second spawn, or a finish of other work, is refused while w2 is open.
     try testing.expectError(error.InvalidTransition, plan(&state, &.{.{ .child_spawned = .{ .child = "c", .work_id = "w3" } }}, &one));
     try testing.expectError(error.InvalidTransition, plan(&state, &.{.{ .child_finished = .{ .child = "c", .work_id = "w1", .outcome = .ok } }}, &one));
     const child = state.children.items[0];
@@ -613,7 +550,6 @@ test "a child has one unfinished work item, and keeps its newest work, outcome a
     try testing.expectEqual(@as(?[]u8, null), child.spawn_data);
     try testing.expectEqualStrings("{\"error\":\"e\"}", child.finish_data.?);
     try testing.expectEqual(@as(u64, 3), child.seq);
-    // The parent cancels it.
     try plan(&state, &.{.{ .child_finished = .{ .child = "c", .work_id = "w2", .outcome = .cancelled } }}, &one);
     try apply(testing.allocator, &state, 0, .{ .seq = 4, .offset = 0, .body = one[0] });
     try testing.expectEqual(@as(?schema.Outcome, .cancelled), state.children.items[0].outcome);
@@ -641,7 +577,6 @@ test "resume from the newest snapshot equals a full fold, and snapshots are igno
         const length = random.uintLessThan(usize, 50);
         for (0..length) |_| {
             if (random.uintLessThan(u8, 6) == 0) {
-                // The manager writes a snapshot of the state folded so far.
                 var encoded: std.ArrayList(u8) = .empty;
                 try encodeState(m.arena.allocator(), &encoded, &state);
                 const body: schema.Body = .{ .snapshot = .{ .covers_seq = state.last_seq, .state = encoded.items, .compaction_offset = state.compaction_offset } };
@@ -661,10 +596,10 @@ test "resume from the newest snapshot equals a full fold, and snapshots are igno
         var stripped = try m.fullFold(true);
         defer stripped.deinit(testing.allocator);
         try testing.expect(full.eql(&state));
-        try testing.expect(resumed.eql(&full)); // ResumeEqualsFullReplay
-        stripped.last_seq = full.last_seq; // stripping renumbers nothing but removes lines
+        try testing.expect(resumed.eql(&full));
+        stripped.last_seq = full.last_seq;
         stripped.clean_exit = full.clean_exit;
-        try testing.expect(stripped.eql(&full)); // SnapshotsAreIgnorable
+        try testing.expect(stripped.eql(&full));
     }
 }
 
@@ -675,7 +610,6 @@ test "snapshot state round trips" {
     defer state.deinit(testing.allocator);
     state.title = try testing.allocator.dupe(u8, "\"a \\\"title\\\"\"");
     state.language = try testing.allocator.dupe(u8, "\"und-Latn\"");
-    // The JSON `null` as a value is kept apart from no value.
     state.usage = try testing.allocator.dupe(u8, "null");
     try state.children.append(testing.allocator, .{
         .id = try testing.allocator.dupe(u8, "c\"1"),
@@ -698,4 +632,110 @@ test "snapshot state round trips" {
     try testing.expect(decoded.eql(&state));
     try testing.expectEqualStrings("null", decoded.usage.?);
     try testing.expectEqual(@as(?[]u8, null), decoded.prefs);
+}
+
+test "item outside a turn is still refused" {
+    var state: State = .{};
+    defer state.deinit(testing.allocator);
+    var one: [1]schema.Body = undefined;
+    try testing.expectError(error.InvalidTransition, plan(&state, &.{.{ .item = .{ .type = "assistant", .data = "{}" } }}, &one));
+}
+
+test "older reader: a log with input_accepted, input_delivered, and input_withdrawn folds to the same turn state" {
+    const base_lines = [_][]const u8{
+        "{\"v\":1,\"seq\":2,\"ts\":10,\"kind\":\"turn_started\",\"turn\":1",
+        "{\"v\":1,\"seq\":3,\"ts\":11,\"kind\":\"item\",\"turn\":1,\"type\":\"user\",\"data\":{\"text\":\"hi\"}",
+        "{\"v\":1,\"seq\":4,\"ts\":12,\"kind\":\"turn_committed\",\"turn\":1",
+        "{\"v\":1,\"seq\":5,\"ts\":13,\"kind\":\"turn_started\",\"turn\":2",
+        "{\"v\":1,\"seq\":6,\"ts\":14,\"kind\":\"item\",\"turn\":2,\"type\":\"user\",\"data\":{\"text\":\"next\"}",
+        "{\"v\":1,\"seq\":7,\"ts\":15,\"kind\":\"turn_interrupted\",\"turn\":2,\"reason\":\"cancel\"",
+    };
+    const with_inputs = [_][]const u8{
+        "{\"v\":1,\"seq\":2,\"ts\":10,\"kind\":\"input_accepted\",\"id\":1,\"text\":\"later\"",
+        "{\"v\":1,\"seq\":3,\"ts\":11,\"kind\":\"turn_started\",\"turn\":1",
+        "{\"v\":1,\"seq\":4,\"ts\":12,\"kind\":\"input_accepted\",\"id\":2,\"text\":\"steer\"",
+        "{\"v\":1,\"seq\":5,\"ts\":13,\"kind\":\"item\",\"turn\":1,\"type\":\"user\",\"data\":{\"text\":\"hi\"}",
+        "{\"v\":1,\"seq\":6,\"ts\":14,\"kind\":\"input_delivered\",\"id\":2",
+        "{\"v\":1,\"seq\":7,\"ts\":15,\"kind\":\"turn_committed\",\"turn\":1",
+        "{\"v\":1,\"seq\":8,\"ts\":16,\"kind\":\"input_withdrawn\",\"id\":1",
+        "{\"v\":1,\"seq\":9,\"ts\":17,\"kind\":\"turn_started\",\"turn\":2",
+        "{\"v\":1,\"seq\":10,\"ts\":18,\"kind\":\"item\",\"turn\":2,\"type\":\"user\",\"data\":{\"text\":\"next\"}",
+        "{\"v\":1,\"seq\":11,\"ts\":19,\"kind\":\"turn_interrupted\",\"turn\":2,\"reason\":\"cancel\"",
+    };
+
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+
+    var base_state: State = .{};
+    defer base_state.deinit(testing.allocator);
+    for (base_lines) |raw| {
+        const h = try schema.parseHeader(raw);
+        if (h.kind) |k| {
+            const body = try schema.parseBody(arena.allocator(), k, raw[h.len..]);
+            try apply(testing.allocator, &base_state, 0, .{ .seq = h.seq, .offset = 0, .body = body });
+        }
+    }
+
+    var with_state: State = .{};
+    defer with_state.deinit(testing.allocator);
+    var recognized_inputs: usize = 0;
+    for (with_inputs) |raw| {
+        const h = try schema.parseHeader(raw);
+        if (h.kind) |k| {
+            if (std.mem.startsWith(u8, h.kind_name, "input_")) recognized_inputs += 1;
+            const body = try schema.parseBody(arena.allocator(), k, raw[h.len..]);
+            try apply(testing.allocator, &with_state, 0, .{ .seq = h.seq, .offset = 0, .body = body });
+        } else {
+            with_state.last_seq = h.seq;
+            with_state.clean_exit = false;
+        }
+    }
+
+    try testing.expectEqual(base_state.open_turn, with_state.open_turn);
+    try testing.expectEqual(base_state.last_turn, with_state.last_turn);
+    try testing.expectEqual(base_state.committed, with_state.committed);
+    try testing.expectEqual(base_state.interrupted, with_state.interrupted);
+    try testing.expectEqual(base_state.last_interrupted, with_state.last_interrupted);
+    try testing.expectEqual(base_state.last_compaction_seq, with_state.last_compaction_seq);
+    try testing.expectEqual(base_state.compaction_offset, with_state.compaction_offset);
+    try testing.expectEqual(@as(usize, 4), recognized_inputs);
+}
+
+test "input_accepted, input_delivered, and input_withdrawn plan and apply inside and outside turns without changing turn state" {
+    var state: State = .{};
+    defer state.deinit(testing.allocator);
+    var out: [3]schema.Body = undefined;
+
+    try plan(&state, &.{
+        .{ .input_accepted = .{ .id = 1, .text = "queued" } },
+        .{ .input_delivered = .{ .id = 1 } },
+        .{ .input_withdrawn = .{ .id = 2 } },
+    }, &out);
+    for (out, 1..) |body, seq| {
+        try apply(testing.allocator, &state, 0, .{ .seq = seq, .offset = 0, .body = body });
+    }
+    try testing.expectEqual(@as(?u64, null), state.open_turn);
+    try testing.expectEqual(@as(u64, 0), state.last_turn);
+    try testing.expectEqual(@as(u64, 0), state.committed);
+    try testing.expectEqual(@as(u64, 0), state.interrupted);
+    try testing.expectEqual(@as(?Interruption, null), state.last_interrupted);
+    try testing.expectEqual(@as(u64, 3), state.last_seq);
+
+    try apply(testing.allocator, &state, 0, .{ .seq = 4, .offset = 0, .body = .{ .turn_started = .{ .turn = 1 } } });
+    try testing.expectEqual(@as(?u64, 1), state.open_turn);
+
+    try plan(&state, &.{
+        .{ .input_accepted = .{ .id = 3, .text = "steer" } },
+        .{ .input_delivered = .{ .id = 3 } },
+        .{ .input_withdrawn = .{ .id = 4 } },
+    }, &out);
+    for (out, 5..) |body, seq| {
+        try apply(testing.allocator, &state, 0, .{ .seq = seq, .offset = 0, .body = body });
+    }
+    try testing.expectEqual(@as(?u64, 1), state.open_turn);
+    try testing.expectEqual(@as(u64, 1), state.last_turn);
+    try testing.expectEqual(@as(u64, 0), state.committed);
+    try testing.expectEqual(@as(u64, 0), state.interrupted);
+    try testing.expectEqual(@as(?Interruption, null), state.last_interrupted);
+    try testing.expectEqual(@as(u64, 7), state.last_seq);
 }

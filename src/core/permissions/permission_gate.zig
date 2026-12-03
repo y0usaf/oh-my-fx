@@ -2,10 +2,8 @@ const std = @import("std");
 const command_admission = @import("command_admission.zig");
 const core_types = @import("../shared/types.zig");
 
-/// Permission mode threaded through core tool dispatch.
 pub const PermissionMode = core_types.PermissionMode;
 
-/// Action selected by the core permission gate.
 pub const Action = enum {
     allow,
     deny,
@@ -21,14 +19,12 @@ pub const PermissionDecisionError = error{
     SystemFdQuotaExceeded,
 };
 
-/// Pure permission decision with a human-readable reason.
 pub const Decision = struct {
     action: Action,
     reason: []const u8,
     reason_owned: bool = false,
     denial_reason: ?core_types.ToolPermissionDenialReason = null,
     structured_model_output: bool = false,
-    // Single-grant behavior is unchanged; suggestions are additive metadata.
     grant_suggestions: []core_types.PermissionGrant = &.{},
     grant_suggestions_owned: bool = false,
     grant_suggestions_alloc: ?std.mem.Allocator = null,
@@ -97,7 +93,6 @@ fn fallbackDecision(tool: anytype, input: anytype) Decision {
     };
 }
 
-/// Decides an ordinary typed-tool invocation without an operational error edge.
 pub fn decideOrdinary(tool: anytype, input: anytype, ctx: anytype) Decision {
     comptime requireDecisionShape(@TypeOf(tool), @TypeOf(input), @TypeOf(ctx), Decision);
 
@@ -106,7 +101,6 @@ pub fn decideOrdinary(tool: anytype, input: anytype, ctx: anytype) Decision {
     return fallbackDecision(tool, input);
 }
 
-/// Decides a run-dispatch invocation while preserving policy I/O failures.
 pub fn decide(tool: anytype, input: anytype, ctx: anytype) PermissionDecisionError!Decision {
     comptime requireDecisionShape(
         @TypeOf(tool),
@@ -212,6 +206,7 @@ test "Decision deinit frees owned grant suggestions" {
     errdefer alloc.free(target_path);
 
     grants[0] = .{
+        .shell_epoch = 0,
         .tool_name = tool_name,
         .target_path = target_path,
     };

@@ -128,7 +128,7 @@ pub fn descriptorDevice(handle: std.Io.File.Handle) FileIdentityError!u64 {
             while (true) {
                 var native = std.mem.zeroes(std.c.Stat);
                 switch (std.c.errno(std.c.fstat(handle, &native))) {
-                    .SUCCESS => break :blk @intCast(native.dev),
+                    .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -181,7 +181,7 @@ pub fn directoryEntryDevice(
                     &native,
                     std.c.AT.SYMLINK_NOFOLLOW,
                 ))) {
-                    .SUCCESS => break :blk @intCast(native.dev),
+                    .SUCCESS => break :blk @as(u32, @bitCast(native.dev)),
                     .INTR => {},
                     .NOMEM => return error.SystemResources,
                     .MFILE => return error.ProcessFdQuotaExceeded,
@@ -224,8 +224,6 @@ pub fn resolveWorkspaceOrExternalPath(
     );
 }
 
-/// Resolves decoded filename bytes without trimming or unescaping them.
-/// The returned path is owned by `arena`; root and containment policy are unchanged.
 pub fn resolve_workspace_or_external_literal_path(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
@@ -234,7 +232,6 @@ pub fn resolve_workspace_or_external_literal_path(
     return resolve_workspace_or_external_literal_path_with_home(arena, workspace_root, path, io_mod.homeDir());
 }
 
-/// Same literal policy with captured HOME bytes. The caller owns the result.
 pub fn resolve_workspace_or_external_literal_path_with_home(
     arena: std.mem.Allocator,
     workspace_root: []const u8,
@@ -397,7 +394,6 @@ fn resolveBoundedFileTargetInput(
         },
         .home_relative => |relative| blk: {
             const home = io_mod.homeDir() orelse return error.HomeNotSet;
-            if (home.len == 0 or !std.Io.Dir.path.isAbsolute(home)) return error.InvalidPath;
             break :blk .{
                 .absolute = try normalizeBaseRelativePathInto(scratch, home, relative),
                 .external_intent = true,
@@ -1160,6 +1156,26 @@ pub fn pathInside(root: []const u8, candidate: []const u8) bool {
     return candidate.len > root.len and candidate[root.len] == std.Io.Dir.path.sep;
 }
 
+pub fn workspaceRelative(workspace_root: []const u8, path: []const u8) []const u8 {
+    if (workspace_root.len <= 1 or !std.Io.Dir.path.isAbsolute(workspace_root)) return path;
+    if (!pathInside(workspace_root, path)) return path;
+    const start = if (workspace_root[workspace_root.len - 1] == std.Io.Dir.path.sep) workspace_root.len else workspace_root.len + 1;
+    return if (start >= path.len) "." else path[start..];
+}
+
+test "workspaceRelative shortens only paths inside the workspace" {
+    try std.testing.expectEqualStrings("AGENTS.md", workspaceRelative("/w/repo", "/w/repo/AGENTS.md"));
+    try std.testing.expectEqualStrings(".fx/skills", workspaceRelative("/w/repo/", "/w/repo/.fx/skills"));
+    try std.testing.expectEqualStrings(".", workspaceRelative("/w/repo", "/w/repo"));
+    try std.testing.expectEqualStrings(".", workspaceRelative("/w/repo/", "/w/repo/"));
+    try std.testing.expectEqualStrings("/w/repo-evil/AGENTS.md", workspaceRelative("/w/repo", "/w/repo-evil/AGENTS.md"));
+    try std.testing.expectEqualStrings("/w/AGENTS.md", workspaceRelative("/w/repo", "/w/AGENTS.md"));
+    try std.testing.expectEqualStrings("/home/u/.fx/skills", workspaceRelative("/w/repo", "/home/u/.fx/skills"));
+    try std.testing.expectEqualStrings("/etc/x", workspaceRelative("/", "/etc/x"));
+    try std.testing.expectEqualStrings("/w/repo/a", workspaceRelative("", "/w/repo/a"));
+    try std.testing.expectEqualStrings("/w/repo/a", workspaceRelative("w/repo", "/w/repo/a"));
+}
+
 test "pathInside preserves exact child empty-root and prefix semantics" {
     try std.testing.expect(pathInside("/workspace", "/workspace"));
     try std.testing.expect(pathInside("/workspace", "/workspace/file.txt"));
@@ -1167,6 +1183,10 @@ test "pathInside preserves exact child empty-root and prefix semantics" {
     try std.testing.expect(pathInside("", ""));
     try std.testing.expect(!pathInside("", "/workspace"));
     try std.testing.expect(!pathInside("/workspace", "/workspace-evil/file.txt"));
+    try std.testing.expect(pathInside("/", "/anywhere"));
+    try std.testing.expect(!pathInside("/", "anywhere"));
+    try std.testing.expect(pathInside("/Users/example/repo/", "/Users/example/repo/sub"));
+    try std.testing.expect(!pathInside("/Users/example/repo", "/Users/example/repo2"));
 }
 
 fn writeTestFile(dir: std.Io.Dir, path: []const u8, content: []const u8) !void {
@@ -1260,6 +1280,57 @@ test "bounded resolver anchors existing explicit external target at parent" {
     try std.testing.expect(resolved.anchor_is_external);
     try std.testing.expectEqual(@as(usize, 1), resolved.relative_components.len);
     try std.testing.expectEqualStrings("file.txt", resolved.canonical_target_path[resolved.relative_components[0].start..resolved.relative_components[0].end]);
+}
+
+test "bounded resolver expands ~ under an absolute HOME and refuses a relative one" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try writeTestFile(tmp.dir, "home/file.txt", "home");
+
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const expected = try std.Io.Dir.path.join(arena, &.{ home, "file.txt" });
+
+    var environ = std.process.Environ.Map.init(alloc);
+    defer environ.deinit();
+    try environ.put("HOME", home);
+    io_mod.setEnvironMap(&environ);
+    defer io_mod.resetEnvironForTest();
+
+    var primary: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var secondary: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    var components: [8]BoundedFileTargetComponent = undefined;
+
+    const resolved = try resolveFileMutationTargetBounded(
+        workspace,
+        "~/file.txt",
+        .existing,
+        &primary,
+        &secondary,
+        &components,
+    );
+    try std.testing.expectEqualStrings(expected, resolved.canonical_target_path);
+    try std.testing.expect(resolved.anchor_is_external);
+
+    try environ.put("HOME", "relative/home");
+    try std.testing.expectError(error.HomeNotSet, resolveFileMutationTargetBounded(
+        workspace,
+        "~/file.txt",
+        .existing,
+        &primary,
+        &secondary,
+        &components,
+    ));
 }
 
 test "bounded resolver resolves missing external final target from existing parent" {
@@ -2311,4 +2382,23 @@ test "ensureParentDirectories creates missing absolute parent directories" {
 
     var parent = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), parent_path, .{});
     parent.close(io_mod.getIo());
+}
+
+test "FXC-2428: device helpers read /dev and /dev/zero without panicking on a negative Darwin dev_t" {
+    if (builtin_mod.target.os.tag != .macos) return error.SkipZigTest;
+    const zio = io_mod.getIo();
+    var root = try std.Io.Dir.openDirAbsolute(zio, "/", .{});
+    defer root.close(zio);
+    var dev = try std.Io.Dir.openDirAbsolute(zio, "/dev", .{});
+    defer dev.close(zio);
+    var zero = try std.Io.Dir.openFileAbsolute(zio, "/dev/zero", .{ .mode = .read_only });
+    defer zero.close(zio);
+
+    const dev_device = try descriptorDevice(dev.handle);
+    try std.testing.expectEqual(dev_device, try directoryEntryDevice(root, "dev"));
+    try std.testing.expectEqual(dev_device, try descriptorDevice(dev.handle));
+
+    const zero_device = try descriptorDevice(zero.handle);
+    try std.testing.expectEqual(zero_device, try directoryEntryDevice(dev, "zero"));
+    try std.testing.expectEqual(dev_device, zero_device);
 }

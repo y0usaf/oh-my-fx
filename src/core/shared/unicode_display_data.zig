@@ -1,26 +1,3 @@
-//! Unicode 17.0 terminal display data.
-//!
-//! Generated from:
-//! https://www.unicode.org/Public/17.0.0/ucd/EastAsianWidth.txt
-//! SHA-256: ea7ce50f3444a050333448dffef1cadd9325af55cbb764b4a2280faf52170a33
-//! https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-data.txt
-//! SHA-256: 2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b
-//! https://www.unicode.org/Public/17.0.0/ucd/emoji/emoji-variation-sequences.txt
-//! SHA-256: bb3d09ef03f206012c7532dd52dc0a21c9efddba0135ea4cf0d9201b8b9bba7e
-//! https://www.unicode.org/Public/emoji/latest/emoji-sequences.txt
-//! Version: 17.0; SHA-256: 12cc8267dc33cbd11ed32bcf6fc5dc2ad9c7a77bae1bdfba2f41b1b9b3ead8dd
-//! https://www.unicode.org/Public/emoji/latest/emoji-zwj-sequences.txt
-//! Version: 17.0; SHA-256: 5b25441daed2322b068c5e70cda522946a4f0274df864445a1965a92e5fc5cad
-//!
-//! Selected properties: East_Asian_Width W/F, Emoji_Presentation,
-//! Emoji_Modifier, text/emoji variation bases, Emoji_Keycap_Sequence,
-//! RGI_Emoji_Flag_Sequence, RGI_Emoji_Tag_Sequence,
-//! RGI_Emoji_Modifier_Sequence, and RGI_Emoji_ZWJ_Sequence.
-//!
-//! Unicode data is used under https://www.unicode.org/license.txt.
-//! This module contains immutable lookup data only; display policy lives
-//! in display_width.zig.
-
 pub const Range = struct {
     first: u21,
     last: u21,

@@ -16,17 +16,19 @@ permissions:
 concurrency:
   group: stable-release
   cancel-in-progress: false
+  queue: max
 
 jobs:
   check-version:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       needed: ${{ steps.check.outputs.needed }}
       publish: ${{ steps.check.outputs.publish }}
       version: ${{ steps.check.outputs.version }}
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           fetch-depth: 0
 
@@ -34,6 +36,8 @@ jobs:
         id: check
         env:
           VALIDATE_ONLY: ${{ github.event_name == 'workflow_dispatch' && inputs.validate_only }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
         run: |
           VERSION=$(grep 'pub const version' src/main.zig | head -1 | sed 's/.*"\(.*\)".*/\1/')
           if ! [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
@@ -42,6 +46,13 @@ jobs:
           fi
           TAG="v${VERSION}"
           echo "version=${TAG}" >> "$GITHUB_OUTPUT"
+          # Only the push that changes the version, the release PR's merge,
+          # starts a release. Later pushes would build newer code under the
+          # same version; run this workflow by hand to retry a release.
+          PREVIOUS=""
+          if [[ "$EVENT_NAME" == push ]]; then
+            PREVIOUS=$(git show "${BEFORE_SHA}:src/main.zig" 2>/dev/null | grep 'pub const version' | head -1 | sed 's/.*"\(.*\)".*/\1/' || true)
+          fi
           if [[ "$VALIDATE_ONLY" == true ]]; then
             echo "needed=true" >> "$GITHUB_OUTPUT"
             echo "publish=false" >> "$GITHUB_OUTPUT"
@@ -50,68 +61,139 @@ jobs:
             echo "needed=false" >> "$GITHUB_OUTPUT"
             echo "publish=false" >> "$GITHUB_OUTPUT"
             echo "Tag ${TAG} exists, no release needed"
+          elif [[ -n "$PREVIOUS" && "$PREVIOUS" == "$VERSION" ]]; then
+            echo "needed=false" >> "$GITHUB_OUTPUT"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            echo "Version ${TAG} did not change in this push, no release needed"
           else
             echo "needed=true" >> "$GITHUB_OUTPUT"
             echo "publish=true" >> "$GITHUB_OUTPUT"
             echo "Tag ${TAG} missing, release needed"
           fi
 
-  build-linux:
+  build-linux-aarch64:
     needs: check-version
     if: needs.check-version.outputs.needed == 'true'
-    name: Build ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/pgso-linux-arm64.yml
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
+    with:
+      evidence-retention-days: 90
+      embed-google-client-secret: true
+
+  build-linux-x86_64:
+    needs: check-version
+    if: needs.check-version.outputs.needed == 'true'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/pgso-linux-x86_64.yml
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
+    with:
+      evidence-retention-days: 90
+      embed-google-client-secret: true
+
+  package-linux:
+    needs: [check-version, build-linux-aarch64, build-linux-x86_64]
+    if: needs.check-version.outputs.needed == 'true'
+    name: Package ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
     strategy:
       fail-fast: false
       matrix:
         include:
-          - name: linux-x86_64
-            target: x86_64-linux
           - name: linux-aarch64
-            target: aarch64-linux
+            runner: ubuntu-24.04-arm
+            arch: aarch64
+            artifact-id: ${{ needs.build-linux-aarch64.outputs.artifact-id }}
+          - name: linux-x86_64
+            runner: ubuntu-24.04
+            arch: x86_64
+            artifact-id: ${{ needs.build-linux-x86_64.outputs.artifact-id }}
+    env:
+      ARCH: ${{ matrix.arch }}
+      ARCHIVE: fx-${{ matrix.name }}.tar.gz
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
-      - name: Setup Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+      - name: Require native host
+        run: test "$(uname -m)" = "$ARCH"
+
+      - name: Download eligible candidate
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          version: "0.17.0"
+          artifact-ids: ${{ matrix.artifact-id }}
+          merge-multiple: true
+          path: ${{ runner.temp }}/fx-pgso
 
-      - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}
+      - name: Restore executable mode
+        run: chmod +x "$RUNNER_TEMP/fx-pgso/candidate/fx"
 
-      - name: Package
+      - name: Confirm release eligibility
+        run: python3 -m scripts.pgso report --output-dir "$RUNNER_TEMP/fx-pgso" >/dev/null
+
+      - name: Confirm the candidate is the qualified binary
         run: |
-          python3 -c 'import pathlib; n = pathlib.Path("zig-out/bin/fx").stat().st_size; print(f"linux executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' >> "$GITHUB_STEP_SUMMARY"
-          package_dir="$RUNNER_TEMP/fx-package-${{ matrix.name }}"
-          mkdir -p "$package_dir"
-          cp zig-out/bin/fx LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
-          tar -czf fx-${{ matrix.name }}.tar.gz -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
-          sha256sum fx-${{ matrix.name }}.tar.gz > fx-${{ matrix.name }}.tar.gz.sha256
+          python3 - "$RUNNER_TEMP/fx-pgso" <<'EOF'
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          manifest = json.loads((root / "manifest.json").read_text(encoding="utf-8"))
+          expected = manifest["evidence"]["artifacts"]["candidate"]["sha256"]
+          actual = hashlib.sha256((root / "candidate/fx").read_bytes()).hexdigest()
+          if actual != expected:
+              sys.exit(f"candidate SHA-256 {actual} is not the qualified {expected}")
+          EOF
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - name: Smoke-test the candidate
+        run: |
+          "$RUNNER_TEMP/fx-pgso/candidate/fx" --version
+          "$RUNNER_TEMP/fx-pgso/candidate/fx" help >/dev/null
+
+      - name: Package stable release candidate
+        run: |
+          python3 -c 'import pathlib, sys; n = pathlib.Path(sys.argv[1]).stat().st_size; print(f"linux PGSO executable: {n:,} bytes ({n / 1048576:.6f} MiB)")' "$RUNNER_TEMP/fx-pgso/candidate/fx" >> "$GITHUB_STEP_SUMMARY"
+          package_dir="$RUNNER_TEMP/fx-release-package"
+          mkdir -p "$package_dir"
+          cp "$RUNNER_TEMP/fx-pgso/candidate/fx" LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          tar -czf "$RUNNER_TEMP/$ARCHIVE" -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
+          cd "$RUNNER_TEMP"
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+
+      - name: Upload stable release artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fx-${{ matrix.name }}
           path: |
-            fx-${{ matrix.name }}.tar.gz
-            fx-${{ matrix.name }}.tar.gz.sha256
+            ${{ runner.temp }}/${{ env.ARCHIVE }}
+            ${{ runner.temp }}/${{ env.ARCHIVE }}.sha256
+          if-no-files-found: error
 
   build-macos-x86_64:
     needs: check-version
     if: needs.check-version.outputs.needed == 'true'
     name: Build macos-x86_64
     runs-on: macos-15-intel
+    timeout-minutes: 120
     environment: apple-signing
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
-          version: "0.17.0"
+          version: "0.17.1"
 
       - name: Build
+        env:
+          FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
         run: zig build -Doptimize=ReleaseSafe -Dtarget=x86_64-macos
 
       - name: Sign and notarize
@@ -140,7 +222,7 @@ jobs:
           shasum -a 256 fx-macos-x86_64.tar.gz > fx-macos-x86_64.tar.gz.sha256
 
       - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fx-macos-x86_64
           path: |
@@ -154,10 +236,11 @@ jobs:
       actions: read
       contents: read
     uses: ./.github/workflows/pgso-macos-arm64.yml
+    secrets:
+      FX_GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.FX_GOOGLE_OAUTH_CLIENT_SECRET }}
     with:
-      # Keep release evidence long enough to serve as the main control for
-      # manual PGSO comparisons.
       evidence-retention-days: 90
+      embed-google-client-secret: true
 
   sign-macos-arm64:
     needs: [check-version, build-macos-arm64]
@@ -170,13 +253,13 @@ jobs:
       actions: read
       contents: read
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
 
       - name: Require native arm64 host
         run: test "$(uname -m)" = arm64
 
       - name: Download eligible candidate
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           artifact-ids: ${{ needs.build-macos-arm64.outputs.artifact-id }}
           merge-multiple: true
@@ -221,7 +304,7 @@ jobs:
 
       - name: Upload arm64 signing control
         if: github.event_name == 'workflow_dispatch' && inputs.validate_only
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: signing-control-macos-arm64
           path: ${{ runner.temp }}/fx-signing-control.tar.gz
@@ -238,7 +321,7 @@ jobs:
           shasum -a 256 fx-macos-aarch64.tar.gz > fx-macos-aarch64.tar.gz.sha256
 
       - name: Upload stable release artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: fx-macos-aarch64
           path: |
@@ -247,17 +330,21 @@ jobs:
           if-no-files-found: error
 
   release:
-    needs: [check-version, build-linux, build-macos-x86_64, sign-macos-arm64]
+    needs: [check-version, package-linux, build-macos-x86_64, sign-macos-arm64]
     if: needs.check-version.outputs.publish == 'true' && !(github.event_name == 'workflow_dispatch' && inputs.validate_only)
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     environment: release
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Check pinned provider client versions
+        run: scripts/check-provider-versions.sh
 
       - name: Download artifacts
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           pattern: fx-*
           merge-multiple: true
@@ -273,8 +360,8 @@ jobs:
 
       - name: Extract changelog entry
         run: |
-          awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' CHANGELOG.md > /tmp/release-notes.md
-          LINES=$(wc -l < /tmp/release-notes.md | tr -d ' ')
+          awk '/<!-- release:start -->/{found=1; next} /<!-- release:end -->/{found=0} found{print}' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          LINES=$(wc -l < "$RUNNER_TEMP/release-notes.md" | tr -d ' ')
           if [ "$LINES" -lt 2 ]; then
             echo "Error: No release notes found between <!-- release:start --> and <!-- release:end --> markers in CHANGELOG.md"
             exit 1
@@ -282,10 +369,10 @@ jobs:
           echo "Extracted release notes ($LINES lines)"
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65
         with:
           tag_name: ${{ needs.check-version.outputs.version }}
-          body_path: /tmp/release-notes.md
+          body_path: ${{ runner.temp }}/release-notes.md
           files: |
             fx-*.tar.gz
             fx-*.tar.gz.sha256
@@ -320,7 +407,7 @@ jobs:
             fi
           done
 
-          echo -n "$VERSION" > /tmp/latest.txt
+          echo -n "$VERSION" > "$RUNNER_TEMP/latest.txt"
           HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
             -X PUT "https://blob.vercel-storage.com/${CDN_BASE}/latest.txt" \
             -H "Authorization: Bearer ${BLOB_READ_WRITE_TOKEN}" \
@@ -328,5 +415,5 @@ jobs:
             -H "x-content-type: text/plain" \
             -H "x-add-random-suffix: 0" \
             -H "x-cache-control-max-age: 60" \
-            --data-binary "@/tmp/latest.txt")
+            --data-binary "@$RUNNER_TEMP/latest.txt")
           echo "Updated latest.txt to $VERSION ($HTTP_CODE)"

@@ -1,14 +1,3 @@
-// TLC gate for tests/tla/usage/UsageModel.tla: one run per check in a fresh
-// folder, and the verdict each check must reach.
-//
-//   PASS     the configuration's properties hold.
-//   CAUGHT   a planted bug is reported by the property it targets.
-//   FINDING  a property stated for users is broken by the model of the code;
-//            TLC's counterexample is kept in that run's tlc.log.
-//
-// It also simulates drivable behaviors (DriveSpec) in ideal and non-ideal
-// conditions for driver.ts to replay against the real binary. Nothing here
-// downloads anything or calls a model.
 import { closeSync, cpSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, resolve } from "node:path";
@@ -27,10 +16,8 @@ export type Verdict = "PASS" | "CAUGHT" | "FINDING";
 export interface Check {
   label: string;
   expect: Verdict;
-  /** For CAUGHT and FINDING: the invariant or property TLC must name. */
   names?: string;
   config: string;
-  /** Planted bug: one exact text replacement in UsageModel.tla. */
   mutant?: { find: string; replace: string };
 }
 
@@ -56,8 +43,6 @@ export function checks(): Check[] {
   const ideal = cfg("Ideal.cfg");
   const hostile = cfg("Hostile.cfg");
   const hostileSwitch = cfg("HostileSwitch.cfg");
-  // A planted bug is checked against only the property it targets, so the
-  // verdict cannot come from another property tripping first.
   const target = (base: string, name: string) => only(base, ["TypeOK", name]);
   return [
     { label: "ideal", expect: "PASS", config: ideal },
@@ -83,14 +68,17 @@ export function checks(): Check[] {
       label: "bug-view-ignores-day", expect: "CAUGHT", names: "TodayIsToday", config: target(ideal, "TodayIsToday"),
       mutant: { find: "today |-> IF r.todayDay = Day(w) THEN r.todayAt ELSE None", replace: "today |-> r.todayAt" },
     },
-    // Two bugs an earlier fx had, planted back.
+    {
+      label: "bug-view-shows-future-finished", expect: "CAUGHT", names: "FinishedNotFuture", config: target(hostile, "FinishedNotFuture"),
+      mutant: { find: "fin |-> IF r.finDay # None /\\ r.finDay <= Day(w) THEN r.finDay ELSE None]", replace: "fin |-> r.finDay]" },
+    },
     {
       label: "bug-future-stamp-wins", expect: "CAUGHT", names: "SuccessShowsToday", config: target(hostile, "SuccessShowsToday"),
       mutant: { find: "    LET xToday == x.todayAt # None /\\ x.todayAt <= w", replace: "    LET xToday == x.todayAt # None" },
     },
     {
       label: "bug-reload-replaces-memory", expect: "CAUGHT", names: "FinishedStaysShown", config: target(hostile, "FinishedStaysShown"),
-      mutant: { find: "THEN m ELSE Newer(m, cache[i], Wall)", replace: "THEN m ELSE cache[i]" },
+      mutant: { find: "THEN m ELSE Newer(m, cache[i], w)", replace: "THEN m ELSE cache[i]" },
     },
     {
       label: "bug-r-held-by-floor", expect: "CAUGHT", names: "RAlwaysWorks", config: target(ideal, "RAlwaysWorks"),
@@ -160,7 +148,6 @@ export async function runChecks(outDir: string, only?: RegExp): Promise<CheckRes
   return results;
 }
 
-/** Drivable configuration text: DriveSpec in ideal or non-ideal conditions. */
 export function driveConfig(hostile: boolean, maxt = 7): string {
   return cfg("Hostile.cfg")
     .replace(/^    HOSTILE = \w+$/m, `    HOSTILE = ${hostile ? "TRUE" : "FALSE"}`)
@@ -170,7 +157,6 @@ export function driveConfig(hostile: boolean, maxt = 7): string {
     .replace(/^    MAXFAULTS = \d+$/m, "    MAXFAULTS = 3");
 }
 
-/** Simulates `count` drivable behaviors; returns the trace files. */
 export async function simulate(outDir: string, label: string, hostile: boolean, count: number, depth: number, seed: number): Promise<string[]> {
   const work = join(outDir, label);
   const traces = join(work, "traces");

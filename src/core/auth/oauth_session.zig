@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -6,23 +7,40 @@ const host_contract = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const native_keychain = @import("../hosts/native_keychain.zig");
 const io_mod = @import("../shared/io.zig");
+const leased_lock = @import("../shared/leased_lock.zig");
+const oauth_transport = @import("oauth_transport.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const js_host_auth = @import("js_host_auth.zig");
 const secret = @import("secret.zig");
 const session_presence = @import("session_presence.zig");
+const sign_in_trace = @import("sign_in_trace.zig");
+const types = @import("../shared/types.zig");
+const url_authority = @import("../shared/url_authority.zig");
 
 const Allocator = std.mem.Allocator;
 
 pub const issuer = "https://vercel.com";
 pub const client_id_env = "FX_OAUTH_CLIENT_ID";
 pub const default_client_id = "cl_zzh5hiOZbwJ9bfqEcYqPIJv3TaPaEYL0";
-const e2e_issuer_url_env = "FX_E2E_OAUTH_ISSUER_URL";
+const e2e_issuer_url_env = "FX_TEST_OAUTH_ISSUER_URL";
 pub const auth_file_name = profile_paths.auth_file_name;
+pub const kept_team_file_name = "vercel-team.json";
+const max_kept_team_file_bytes = 1024;
+
+pub fn hasKeepableTeam(team_id: ?[]const u8, team_slug: ?[]const u8) bool {
+    return keepableTeamValue(team_id) != null or keepableTeamValue(team_slug) != null;
+}
+
+fn keepableTeamValue(value: ?[]const u8) ?[]const u8 {
+    const team = value orelse return null;
+    return if (types.validGatewayTeam(team)) team else null;
+}
 const schema_version: i64 = 1;
 const max_auth_file_bytes: usize = 64 * 1024;
 const expiry_skew_ms: i64 = 60 * 1000;
 const mutation_lock_file_name = "auth.lock";
-const mutation_lock_deadline_ms: u64 = 2000;
+const mutation_step_ms: i64 = @max(native_keychain.keychain_call_ms, oauth_transport.default_request_timeout_ms);
+const mutation_lock_wait_ms: i64 = mutation_step_ms + leased_lock.slack_ms;
 const e2e_lock_contention_file_name = "auth-lock-contention";
 
 const StorageBackend = enum {
@@ -96,9 +114,11 @@ fn selectStorageBackend(os_tag: std.Target.Os.Tag, keychain_disabled: bool) Stor
     return .profile_file;
 }
 
+pub fn storesInKeychain() bool {
+    return storageBackend() == .macos_keychain;
+}
+
 fn storageBackend() StorageBackend {
-    // A temporary HOME does not isolate the host account's macOS Keychain.
-    // Keychain-specific tests inject their backend explicitly.
     if (comptime builtin.is_test) return .profile_file;
     return selectStorageBackend(builtin.target.os.tag, native_keychain.isDisabled());
 }
@@ -167,7 +187,7 @@ const MutationLockProbe = struct {
 };
 
 fn signalE2ELockContention(fx_dir: std.Io.Dir) void {
-    const enabled = io_mod.getenv("FX_E2E_AUTH_LOCK_CONTENTION") orelse return;
+    const enabled = io_mod.getenv("FX_TEST_AUTH_LOCK_CONTENTION") orelse return;
     if (!std.mem.eql(u8, enabled, "1")) return;
     var file = fx_dir.createFile(io_mod.getIo(), e2e_lock_contention_file_name, .{
         .truncate = true,
@@ -294,30 +314,21 @@ const KeychainObservation = union(enum) {
 };
 
 fn observeAuthFile(alloc: Allocator, fx_dir: *std.Io.Dir) !FileObservation {
-    var file = fx_dir.openFile(io_mod.getIo(), auth_file_name, .{
-        .mode = .read_only,
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return .absent,
-        else => {
-            debug_trace.logf("auth", "session load failed source=file step=open err={s}", .{@errorName(err)});
-            return .unusable;
-        },
-    };
-    defer file.close(io_mod.getIo());
-
-    const stat = file.stat(io_mod.getIo()) catch |err| {
-        debug_trace.logf("auth", "session load failed source=file step=stat err={s}", .{@errorName(err)});
+    var current = (session_presence.openCurrent(fx_dir.*, auth_file_name) catch |err| {
+        debug_trace.logf("auth", "session load failed source=file step=open err={s}", .{@errorName(err)});
         return .unusable;
-    };
+    }) orelse return .absent;
+    defer current.file.close(io_mod.getIo());
+    var file = current.file;
+
+    const stat = current.stat;
     if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) {
         debug_trace.logf("auth", "session load failed source=file step=permissions err=InsecureAuthFile", .{});
         return .unusable;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_auth_file_bytes) catch |err| switch (err) {
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &file, max_auth_file_bytes) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
             debug_trace.logf("auth", "session load failed source=file step=read err={s}", .{@errorName(err)});
@@ -376,6 +387,7 @@ pub const Mutation = if (host_target.is_wasm) HostMutation else NativeMutation;
 const NativeMutation = struct {
     fx_dir: io_mod.VerifiedDir,
     lock: io_mod.TimedAdvisoryLock,
+    stamp_ms: i64,
     backend: StorageBackend,
     keychain: KeychainBackend,
     authority: Authority = .unresolved,
@@ -386,7 +398,46 @@ const NativeMutation = struct {
         }
     }
 
+    pub fn restamp(self: *NativeMutation) void {
+        self.stamp_ms = leased_lock.restamp(self.lock.file, "auth", "fx login");
+    }
+
+    fn stamped(self: *NativeMutation) KeychainBackend {
+        return .{
+            .context = self,
+            .load_fn = stampedLoad,
+            .store_fn = stampedStore,
+            .delete_fn = stampedDelete,
+            .presence_fn = stampedPresence,
+        };
+    }
+
+    fn stampedLoad(context: ?*anyopaque, alloc: Allocator) KeychainError!?[]u8 {
+        const self: *NativeMutation = @ptrCast(@alignCast(context.?));
+        self.restamp();
+        return self.keychain.load(alloc);
+    }
+
+    fn stampedStore(context: ?*anyopaque, value: []const u8) KeychainError!void {
+        const self: *NativeMutation = @ptrCast(@alignCast(context.?));
+        self.restamp();
+        return self.keychain.store(value);
+    }
+
+    fn stampedDelete(context: ?*anyopaque, alloc: Allocator) KeychainError!bool {
+        const self: *NativeMutation = @ptrCast(@alignCast(context.?));
+        self.restamp();
+        return self.keychain.delete(alloc);
+    }
+
+    fn stampedPresence(context: ?*anyopaque) native_keychain.Error!host_contract.SecretStorePresence {
+        const self: *NativeMutation = @ptrCast(@alignCast(context.?));
+        self.restamp();
+        return self.keychain.presence();
+    }
+
     pub fn deinit(self: *Mutation) void {
+        debug_trace.logf("auth", "fx login lock released stamp={d} at={d}", .{ self.stamp_ms, io_mod.awakeMilliTimestamp() });
         self.lock.release();
         self.fx_dir.close();
         self.* = undefined;
@@ -414,10 +465,24 @@ const NativeMutation = struct {
         try io_mod.durableReplaceVerified(alloc, &self.fx_dir, auth_file_name, text);
     }
 
+    pub fn keepTeam(self: *Mutation, alloc: Allocator, team_id: ?[]const u8, team_slug: ?[]const u8) !void {
+        const text = (try stringifyKeptTeam(alloc, team_id, team_slug)) orelse return error.NoKeepableTeam;
+        defer alloc.free(text);
+        try io_mod.durableReplaceVerified(alloc, &self.fx_dir, kept_team_file_name, text);
+    }
+
+    pub fn forgetTeam(self: *Mutation) !bool {
+        self.fx_dir.dir.deleteFile(io_mod.getIo(), kept_team_file_name) catch |err| switch (err) {
+            error.FileNotFound => return false,
+            else => return err,
+        };
+        return true;
+    }
+
     pub fn delete(self: *Mutation, alloc: Allocator) !DeleteResult {
         var result: DeleteResult = .{};
         if (self.backend == .macos_keychain) {
-            const deleted = self.keychain.delete(alloc) catch blk: {
+            const deleted = self.stamped().delete(alloc) catch blk: {
                 result.local_cleanup_failed = true;
                 break :blk false;
             };
@@ -443,7 +508,7 @@ const NativeMutation = struct {
     fn loadKeychainResolved(self: *Mutation, alloc: Allocator) !?Session {
         var file = try observeAuthFile(alloc, &self.fx_dir.dir);
         defer file.deinit(alloc);
-        var keychain = try observeKeychain(alloc, self.keychain);
+        var keychain = try observeKeychain(alloc, self.stamped());
         defer keychain.deinit(alloc);
 
         switch (selectResolution(file.state(), keychain.state())) {
@@ -482,7 +547,7 @@ const NativeMutation = struct {
                 if (migrated) self.authority = .keychain;
             },
             .keychain, .missing => {
-                try publishAndVerifyKeychain(alloc, self.keychain, session);
+                try publishAndVerifyKeychain(alloc, self.stamped(), session);
                 self.authority = .keychain;
             },
             .unresolved => unreachable,
@@ -490,7 +555,7 @@ const NativeMutation = struct {
     }
 
     fn publishAndCleanup(self: *Mutation, alloc: Allocator, session: Session) !bool {
-        publishAndVerifyKeychain(alloc, self.keychain, session) catch |err| {
+        publishAndVerifyKeychain(alloc, self.stamped(), session) catch |err| {
             debug_trace.logf("auth", "session migration deferred step=publish err={s}", .{@errorName(err)});
             return false;
         };
@@ -521,8 +586,9 @@ const HostMutation = struct {
     revision_len: usize = 0,
     exists: bool = false,
 
-    // Host storage validates writes through its revisioned save callback.
     pub fn requireWritable(_: *HostMutation) error{CredentialStorageUnavailable}!void {}
+
+    pub fn restamp(_: *HostMutation) void {}
 
     fn init(store: js_host_auth.SessionStore) HostMutation {
         return .{ .store = store };
@@ -551,6 +617,12 @@ const HostMutation = struct {
         const revision = try self.store.commit(alloc, text, expected);
         defer alloc.free(revision);
         try self.captureStoredRevision(revision);
+    }
+
+    pub fn keepTeam(_: *HostMutation, _: Allocator, _: ?[]const u8, _: ?[]const u8) !void {}
+
+    pub fn forgetTeam(_: *HostMutation) !bool {
+        return false;
     }
 
     pub fn delete(self: *HostMutation, _: Allocator) !DeleteResult {
@@ -608,6 +680,8 @@ fn selectIssuerUrl(override: ?[]const u8) ![]const u8 {
 }
 
 fn isLoopbackHttpUrl(url: []const u8, require_origin: bool) bool {
+    if (url_authority.hasSpaceOrControl(url)) return false;
+    if (url_authority.bracketedAuthorityIsBad(url) or url_authority.authorityPortIsBad(url)) return false;
     const uri = std.Uri.parse(url) catch return false;
     if (!std.ascii.eqlIgnoreCase(uri.scheme, "http") or
         uri.user != null or
@@ -633,21 +707,17 @@ pub fn load(alloc: Allocator) !?Session {
         return null;
     };
     if (storageBackend() == .macos_keychain) {
-        if (try beginExistingNativeMutation()) |existing| {
-            var mutation = existing;
-            defer mutation.deinit();
-            return mutation.load(alloc);
-        }
+        if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, native_keychain_backend);
         return loadKeychainWithoutProfile(alloc);
     }
-    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) catch |err| {
+    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
         debug_trace.logf("auth", "session load failed step=open_home err={s}", .{@errorName(err)});
         if (err == error.FileNotFound) return null;
         return session_presence.storageError(auth_file_name, err);
     };
     defer home_dir.close(io_mod.getIo());
 
-    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.root_dir_name, .{
+    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.rootName(), .{
         .iterate = true,
         .follow_symlinks = false,
     }) catch |err| {
@@ -667,27 +737,20 @@ fn loadFromHost(alloc: Allocator, store: js_host_auth.SessionStore) !?Session {
 }
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) !?Session {
-    var file = fx_dir.openFile(io_mod.getIo(), auth_file_name, .{
-        .mode = .read_only,
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => {
-            debug_trace.logf("auth", "session load failed step=open_file err={s}", .{@errorName(err)});
-            return session_presence.storageError(auth_file_name, err);
-        },
-    };
-    defer file.close(io_mod.getIo());
+    var current = (session_presence.openCurrent(fx_dir.*, auth_file_name) catch |err| {
+        debug_trace.logf("auth", "session load failed step=open_file err={s}", .{@errorName(err)});
+        return session_presence.storageError(auth_file_name, err);
+    }) orelse return null;
+    defer current.file.close(io_mod.getIo());
 
-    const stat = file.stat(io_mod.getIo()) catch |err| return session_presence.storageError(auth_file_name, err);
+    const stat = current.stat;
     if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) {
         debug_trace.logf("auth", "session load failed step=permissions err=InsecureAuthFile", .{});
         return error.InsecureAuthFile;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_auth_file_bytes) catch |err| return session_presence.storageError(auth_file_name, err);
+    var wiping: secret.Wiping = .init(alloc);
+    const bytes = io_mod.readFileToEnd(wiping.allocator(), &current.file, max_auth_file_bytes) catch |err| return session_presence.storageError(auth_file_name, err);
     defer secret.zeroAndFree(alloc, bytes);
     return try parseStoredSession(alloc, bytes);
 }
@@ -725,28 +788,56 @@ pub fn beginExistingMutation() !?Mutation {
 }
 
 fn beginExistingNativeMutation() !?Mutation {
+    const fx_dir = (try openExistingNativeFxDir()) orelse return null;
+    return @as(?Mutation, try lockMutation(fx_dir));
+}
+
+fn openExistingNativeFxDir() !?io_mod.VerifiedDir {
     const home = io_mod.homeDir() orelse return error.HomeNotSet;
     var home_dir = io_mod.VerifiedDir{
-        .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) catch |err| return session_presence.storageError(auth_file_name, err),
+        .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| return session_presence.storageError(auth_file_name, err),
     };
     defer home_dir.close();
 
-    const fx_dir = openExistingPrivateFxDir(&home_dir) catch |err| switch (err) {
-        error.FileNotFound => return null,
-        else => return session_presence.storageError(auth_file_name, err),
+    return openExistingPrivateFxDir(&home_dir) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => session_presence.storageError(auth_file_name, err),
     };
-    return @as(?Mutation, try lockMutation(fx_dir));
+}
+
+fn loadKeychainProfile(alloc: Allocator, fx_dir: io_mod.VerifiedDir, keychain: KeychainBackend) !?Session {
+    var read_dir = fx_dir;
+    defer read_dir.close();
+    const lock_dir: io_mod.VerifiedDir = .{
+        .dir = read_dir.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true }) catch |err| return session_presence.storageError(auth_file_name, err),
+    };
+    var mutation = lockMutationWithBackend(lock_dir, 0, .{}, .macos_keychain, keychain) catch |err| {
+        if (err != error.LockBusy) return err;
+        debug_trace.logf("auth", "session load read without the fx login lock reason=lock_busy", .{});
+        return loadKeychainUnlocked(alloc, &read_dir.dir, keychain);
+    };
+    defer mutation.deinit();
+    return mutation.load(alloc);
+}
+
+fn loadKeychainUnlocked(alloc: Allocator, fx_dir: *std.Io.Dir, keychain: KeychainBackend) !?Session {
+    var file = try observeAuthFile(alloc, fx_dir);
+    defer file.deinit(alloc);
+    var observed = try observeKeychain(alloc, keychain);
+    defer observed.deinit(alloc);
+    return switch (selectResolution(file.state(), observed.state())) {
+        .missing => null,
+        .keychain => observed.takeSession().?,
+        .file_migrate, .file_defer_migration => file.takeSession().?,
+        .storage_error => observed.storageError(),
+    };
 }
 
 fn loadKeychainWithoutProfile(alloc: Allocator) !?Session {
     var keychain = try observeKeychain(alloc, native_keychain_backend);
     defer keychain.deinit(alloc);
 
-    if (try beginExistingNativeMutation()) |existing| {
-        var mutation = existing;
-        defer mutation.deinit();
-        return mutation.load(alloc);
-    }
+    if (try openExistingNativeFxDir()) |fx_dir| return loadKeychainProfile(alloc, fx_dir, native_keychain_backend);
 
     return switch (selectResolution(.absent, keychain.state())) {
         .missing => null,
@@ -759,17 +850,17 @@ fn loadKeychainWithoutProfile(alloc: Allocator) !?Session {
 fn beginMutation() !Mutation {
     const home = io_mod.homeDir() orelse return error.HomeNotSet;
     var home_dir = io_mod.VerifiedDir{
-        .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }),
+        .dir = try std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }),
     };
     defer home_dir.close();
 
-    const fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.root_dir_name);
+    const fx_dir = try io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
     return lockMutation(fx_dir);
 }
 
 fn lockMutation(open_fx_dir: io_mod.VerifiedDir) !Mutation {
     var probe = MutationLockProbe{ .fx_dir = open_fx_dir.dir };
-    return lockMutationWithOps(open_fx_dir, mutation_lock_deadline_ms, .{
+    return lockMutationWithOps(open_fx_dir, mutation_lock_wait_ms, .{
         .ctx = &probe,
         .try_lock = MutationLockProbe.tryLock,
     });
@@ -777,12 +868,12 @@ fn lockMutation(open_fx_dir: io_mod.VerifiedDir) !Mutation {
 
 fn lockMutationWithOps(
     open_fx_dir: io_mod.VerifiedDir,
-    deadline_ms: u64,
+    wait_ms: i64,
     ops: io_mod.LockOps,
 ) !Mutation {
     return lockMutationWithBackend(
         open_fx_dir,
-        deadline_ms,
+        wait_ms,
         ops,
         storageBackend(),
         native_keychain_backend,
@@ -791,7 +882,7 @@ fn lockMutationWithOps(
 
 fn lockMutationWithBackend(
     open_fx_dir: io_mod.VerifiedDir,
-    deadline_ms: u64,
+    wait_ms: i64,
     ops: io_mod.LockOps,
     backend: StorageBackend,
     keychain: KeychainBackend,
@@ -799,24 +890,38 @@ fn lockMutationWithBackend(
     var fx_dir = open_fx_dir;
     errdefer fx_dir.close();
 
-    var lock = io_mod.acquireTimedAdvisoryLockWithOps(
+    const started = io_mod.awakeMilliTimestamp();
+    const taken = leased_lock.acquire(
         &fx_dir,
         mutation_lock_file_name,
-        deadline_ms,
+        started,
+        wait_ms,
         ops,
-    ) catch |err| return session_presence.storageError(auth_file_name, err);
+        "auth",
+        "fx login",
+    ) catch |err| {
+        if (wait_ms > 0) sign_in_trace.record(.lock_wait, true, "outcome={s} waited_ms={d} limit_ms={d}", .{
+            if (err == error.LockBusy) "given_up" else @errorName(err),
+            io_mod.awakeMilliTimestamp() - started,
+            wait_ms,
+        });
+        return session_presence.storageError(auth_file_name, err);
+    };
+    if (wait_ms > 0) sign_in_trace.record(.lock_wait, false, "outcome=taken waited_ms={d}", .{taken.stamp_ms - started});
+    var lock = taken.lock;
     errdefer lock.release();
 
     return .{
         .fx_dir = fx_dir,
         .lock = lock,
+        .stamp_ms = taken.stamp_ms,
         .backend = backend,
         .keychain = keychain,
     };
 }
 
 fn openExistingPrivateFxDir(home_dir: *io_mod.VerifiedDir) !io_mod.VerifiedDir {
-    var dir = try home_dir.dir.openDir(io_mod.getIo(), profile_paths.root_dir_name, .{
+    var dir = try home_dir.dir.openDir(io_mod.getIo(), profile_paths.rootName(), .{
         .iterate = true,
         .follow_symlinks = false,
     });
@@ -848,7 +953,8 @@ fn deleteAuthFile(fx_dir: *std.Io.Dir, ops: io_mod.DurableOps) !DeleteOutcome {
 }
 
 pub fn parse(alloc: Allocator, bytes: []const u8) !Session {
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{});
+    var wiping: secret.Wiping = .init(alloc);
+    var parsed = try std.json.parseFromSlice(std.json.Value, wiping.allocator(), bytes, .{});
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidAuthSession;
     const object = parsed.value.object;
@@ -890,8 +996,133 @@ pub fn parse(alloc: Allocator, bytes: []const u8) !Session {
     };
 }
 
-pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
+pub const KeptTeam = struct {
+    id: ?[]u8 = null,
+    slug: ?[]u8 = null,
+
+    pub fn deinit(self: *KeptTeam, alloc: Allocator) void {
+        if (self.id) |value| alloc.free(value);
+        if (self.slug) |value| alloc.free(value);
+        self.* = .{};
+    }
+};
+
+pub fn loadKeptTeam(alloc: Allocator) ?KeptTeam {
+    if (comptime host_target.is_wasm) return null;
+    return readKeptTeam(alloc) catch |err| {
+        debug_trace.logf("auth", "kept team ignored reason={s}", .{@errorName(err)});
+        return null;
+    };
+}
+
+fn readKeptTeam(alloc: Allocator) !?KeptTeam {
+    const home = io_mod.homeDir() orelse return null;
+    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer home_dir.close(io_mod.getIo());
+    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.rootName(), .{ .follow_symlinks = false }) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer fx_dir.close(io_mod.getIo());
+
+    var current = (try session_presence.openCurrent(fx_dir, kept_team_file_name)) orelse return null;
+    defer current.file.close(io_mod.getIo());
+    const stat = current.stat;
+    if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o077 != 0) return error.InsecureKeptTeamFile;
+    const bytes = try io_mod.readFileToEnd(alloc, &current.file, max_kept_team_file_bytes);
+    defer alloc.free(bytes);
+    return try parseKeptTeam(alloc, bytes);
+}
+
+fn parseKeptTeam(alloc: Allocator, bytes: []const u8) !KeptTeam {
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidKeptTeam,
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidKeptTeam;
+    const id = try keptTeamValue(parsed.value.object, "team_id");
+    const slug = try keptTeamValue(parsed.value.object, "team_slug");
+    if (id == null and slug == null) return error.InvalidKeptTeam;
+    const id_copy = if (id) |value| try alloc.dupe(u8, value) else null;
+    errdefer if (id_copy) |value| alloc.free(value);
+    const slug_copy = if (slug) |value| try alloc.dupe(u8, value) else null;
+    return .{ .id = id_copy, .slug = slug_copy };
+}
+
+fn keptTeamValue(object: std.json.ObjectMap, key: []const u8) error{InvalidKeptTeam}!?[]const u8 {
+    const value = object.get(key) orelse return null;
+    if (value == .null) return null;
+    if (value != .string or !types.validGatewayTeam(value.string)) return error.InvalidKeptTeam;
+    return value.string;
+}
+
+fn stringifyKeptTeam(alloc: Allocator, team_id: ?[]const u8, team_slug: ?[]const u8) !?[]u8 {
+    const id = keepableTeamValue(team_id);
+    const slug = keepableTeamValue(team_slug);
+    if (id == null and slug == null) return null;
     var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    const writer = &out.writer;
+    try writer.writeAll("{");
+    if (id) |value| {
+        try text_utils.writeJsonCompact("team_id", writer);
+        try writer.writeAll(":");
+        try text_utils.writeJsonCompact(value, writer);
+    }
+    if (slug) |value| {
+        if (id != null) try writer.writeAll(",");
+        try text_utils.writeJsonCompact("team_slug", writer);
+        try writer.writeAll(":");
+        try text_utils.writeJsonCompact(value, writer);
+    }
+    try writer.writeAll("}\n");
+    return try out.toOwnedSlice();
+}
+
+fn fuzzParseKeptTeam(_: void, smith: *std.testing.Smith) anyerror!void {
+    const alloc = std.testing.allocator;
+    var buffer: [max_kept_team_file_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    var kept = parseKeptTeam(alloc, buffer[0..len]) catch |err| switch (err) {
+        error.InvalidKeptTeam => return,
+        else => return err,
+    };
+    defer kept.deinit(alloc);
+    try std.testing.expect(kept.id != null or kept.slug != null);
+    if (kept.id) |value| try std.testing.expect(types.validGatewayTeam(value));
+    if (kept.slug) |value| try std.testing.expect(types.validGatewayTeam(value));
+    const text = (try stringifyKeptTeam(alloc, kept.id, kept.slug)).?;
+    defer alloc.free(text);
+    var again = try parseKeptTeam(alloc, text);
+    defer again.deinit(alloc);
+    try std.testing.expectEqualDeep(kept.id, again.id);
+    try std.testing.expectEqualDeep(kept.slug, again.slug);
+}
+
+test "a kept team file reads as valid team names or is refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzParseKeptTeam, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"team_id\":\"team_456\",\"team_slug\":\"other-team\"}\n",
+            "{\"team_slug\":\"other-team\"}",
+            "{\"team_id\":\"team 456;\"}",
+            "{\"team_id\":null,\"team_slug\":null}",
+            "[\"team_456\"]",
+            "{\"team_id\":\"\xe2\x80\xaeteam\"}",
+        }) ++ @import("fuzz_corpus").kept_team_file.*),
+    });
+}
+
+test "every saved input of the kept_team_file fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").kept_team_file);
+}
+
+pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
+    var wiping: secret.Wiping = .init(alloc);
+    var out: std.Io.Writer.Allocating = .init(wiping.allocator());
     errdefer out.deinit();
     const writer = &out.writer;
     try writer.writeAll("{\"version\":1");
@@ -910,9 +1141,9 @@ pub fn stringify(alloc: Allocator, session: Session) ![]u8 {
 
 fn writeField(writer: *std.Io.Writer, name: []const u8, value: []const u8) !void {
     try writer.writeAll(",");
-    try std.json.Stringify.value(name, .{}, writer);
+    try text_utils.writeJsonCompact(name, writer);
     try writer.writeAll(":");
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
 fn dupeRequiredString(alloc: Allocator, object: std.json.ObjectMap, key: []const u8) ![]u8 {
@@ -1150,6 +1381,66 @@ fn testKeychainMutation(dir: std.Io.Dir, keychain: KeychainBackend) !Mutation {
     );
 }
 
+test "the fx login lock is stamped before each Keychain call made under it" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const Probe = struct {
+        fake: FakeOAuthKeychain,
+        dir: std.Io.Dir,
+        stamps: std.ArrayList(i64) = .empty,
+
+        fn backend(self: *@This()) KeychainBackend {
+            return .{ .context = self, .load_fn = probeLoad, .store_fn = probeStore, .delete_fn = probeDelete, .presence_fn = probePresence };
+        }
+
+        fn record(self: *@This()) void {
+            var dir: io_mod.VerifiedDir = .{ .dir = self.dir };
+            const stamp = leased_lock.readStamp(&dir, mutation_lock_file_name) orelse return;
+            self.stamps.append(std.testing.allocator, stamp) catch return;
+            io_mod.sleep(3 * std.time.ns_per_ms);
+        }
+
+        fn probeLoad(raw: ?*anyopaque, a: Allocator) KeychainError!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.record();
+            return FakeOAuthKeychain.loadCallback(&self.fake, a);
+        }
+
+        fn probeStore(raw: ?*anyopaque, value: []const u8) KeychainError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.record();
+            return FakeOAuthKeychain.storeCallback(&self.fake, value);
+        }
+
+        fn probeDelete(raw: ?*anyopaque, a: Allocator) KeychainError!bool {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.record();
+            return FakeOAuthKeychain.deleteCallback(&self.fake, a);
+        }
+
+        fn probePresence(raw: ?*anyopaque) native_keychain.Error!host_contract.SecretStorePresence {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return FakeOAuthKeychain.presenceCallback(&self.fake);
+        }
+    };
+    var probe: Probe = .{ .fake = .{ .alloc = alloc }, .dir = tmp.dir };
+    defer probe.fake.deinit();
+    defer probe.stamps.deinit(alloc);
+
+    var mutation = try testKeychainMutation(tmp.dir, probe.backend());
+    defer mutation.deinit();
+    const taken = mutation.stamp_ms;
+    var session = try parse(alloc, test_session_json);
+    defer session.deinit(alloc);
+    try mutation.save(alloc, session);
+    try std.testing.expectEqual(@as(usize, 2), probe.stamps.items.len);
+    try std.testing.expect(probe.stamps.items[0] >= taken);
+    try std.testing.expect(probe.stamps.items[1] > probe.stamps.items[0]);
+    try std.testing.expectEqual(probe.stamps.items[1], mutation.stamp_ms);
+}
+
 test "OAuth migration keeps a valid file authoritative until verified cleanup" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -1188,6 +1479,48 @@ test "OAuth migration keeps a valid file authoritative until verified cleanup" {
     var updated = try parse(alloc, fake.value.?);
     defer updated.deinit(alloc);
     try std.testing.expectEqualStrings("keychain-only-update", updated.access_token);
+}
+
+test "a Keychain login read never waits for another process's fx login lock and migrates once the lock is free" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeTestAuthFile(tmp.dir, test_session_json);
+    var fake = FakeOAuthKeychain{ .alloc = alloc };
+    defer fake.deinit();
+
+    var holder = try testKeychainMutation(tmp.dir, fake.backend());
+    const started = io_mod.milliTimestamp();
+    var busy = (try loadKeychainProfile(alloc, .{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, fake.backend())).?;
+    defer busy.deinit(alloc);
+    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expectEqualStrings("access", busy.access_token);
+    try std.testing.expectEqual(@as(usize, 0), fake.store_calls);
+    _ = try tmp.dir.statFile(std.testing.io, auth_file_name, .{});
+    holder.deinit();
+
+    var free = (try loadKeychainProfile(alloc, .{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, fake.backend())).?;
+    defer free.deinit(alloc);
+    try std.testing.expectEqualStrings("access", free.access_token);
+    try std.testing.expectEqual(@as(usize, 1), fake.store_calls);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.statFile(std.testing.io, auth_file_name, .{}));
+}
+
+test "a Keychain login read while another process holds the fx login lock returns the Keychain login" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fake = FakeOAuthKeychain{ .alloc = alloc, .value = try alloc.dupe(u8, alternate_test_session_json) };
+    defer fake.deinit();
+    var holder = try testKeychainMutation(tmp.dir, fake.backend());
+    defer holder.deinit();
+
+    var loaded = (try loadKeychainProfile(alloc, .{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, fake.backend())).?;
+    defer loaded.deinit(alloc);
+    var expected = try parse(alloc, alternate_test_session_json);
+    defer expected.deinit(alloc);
+    try std.testing.expectEqualStrings(expected.access_token, loaded.access_token);
+    try std.testing.expectEqual(@as(usize, 0), fake.store_calls);
 }
 
 test "new OAuth login replaces an existing file before deferred migration" {
@@ -1532,6 +1865,49 @@ test "OAuth session mutation lock serializes independent handles" {
     );
 }
 
+test "the fx login lock records each wait it makes, and none for a lock it only tries" {
+    sign_in_trace.reset();
+    defer sign_in_trace.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var held = try lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 0, .{});
+    try std.testing.expectError(
+        error.LockBusy,
+        lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 0, .{}),
+    );
+    var events: [sign_in_trace.ring_capacity]sign_in_trace.Event = undefined;
+    try std.testing.expectEqual(@as(usize, 0), sign_in_trace.snapshot(&events));
+
+    try std.testing.expectError(
+        error.LockBusy,
+        lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 50, .{}),
+    );
+    held.deinit();
+
+    var taken = try lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 50, .{});
+    taken.deinit();
+    const Denied = struct {
+        fn tryLock(_: ?*anyopaque, _: std.Io.File) anyerror!bool {
+            return error.AccessDenied;
+        }
+    };
+    try std.testing.expectError(
+        error.CredentialStorageUnavailable,
+        lockMutationWithOps(.{ .dir = try tmp.dir.openDir(std.testing.io, ".", .{ .iterate = true }) }, 50, .{ .try_lock = Denied.tryLock }),
+    );
+
+    try std.testing.expectEqual(@as(usize, 3), sign_in_trace.snapshot(&events));
+    try std.testing.expect(events[0].failed);
+    try std.testing.expect(std.mem.startsWith(u8, events[0].detail(), "outcome=given_up waited_ms="));
+    try std.testing.expect(std.mem.endsWith(u8, events[0].detail(), " limit_ms=50"));
+    try std.testing.expect(!events[1].failed);
+    try std.testing.expect(std.mem.startsWith(u8, events[1].detail(), "outcome=taken waited_ms="));
+    try std.testing.expect(events[2].failed);
+    try std.testing.expect(std.mem.startsWith(u8, events[2].detail(), "outcome=AccessDenied waited_ms="));
+    for (events[0..3]) |*event| try std.testing.expectEqualStrings("lock_wait", event.name());
+}
+
 test "oauth E2E issuer override accepts loopback HTTP only" {
     try std.testing.expectEqualStrings(
         "http://127.0.0.1:43123",
@@ -1557,4 +1933,101 @@ test "oauth E2E issuer override accepts loopback HTTP only" {
         error.InvalidE2EOAuthEndpoint,
         validateE2EEndpoint("http://127.0.0.1:43123", "https://example.com/oauth/token"),
     );
+}
+
+test "oauth E2E issuer override refuses a bracketed host with text after it" {
+    try std.testing.expectEqualStrings("http://[::1]:43123", try selectIssuerUrl("http://[::1]:43123"));
+    for ([_][]const u8{ "http://[::1]evil.test:43123", "http://[::1]x:43123", "http://[]:43123" }) |url| {
+        try std.testing.expectError(error.InvalidE2EOAuthIssuer, selectIssuerUrl(url));
+    }
+    try validateE2EEndpoint("http://127.0.0.1:43123", "http://[::1]:43123/oauth/token");
+    try std.testing.expectError(
+        error.InvalidE2EOAuthEndpoint,
+        validateE2EEndpoint("http://127.0.0.1:43123", "http://[::1]evil.test:43123/oauth/token"),
+    );
+}
+
+test "oauth E2E endpoint refuses a space or a control byte, which std.http would write into the request line" {
+    for ([_][]const u8{
+        "http://127.0.0.1:43123/oauth/token\r\nX-Injected: 1",
+        "http://127.0.0.1:43123/oauth/to\nken",
+        "http://127.0.0.1:43123/oauth/to ken",
+        "http://localhost:43123/oauth/to\tken",
+        "http://[::1]:43123/oauth/to\x7fken",
+    }) |endpoint| {
+        validateE2EEndpoint("http://127.0.0.1:43123", endpoint) catch |err| {
+            try std.testing.expectEqual(error.InvalidE2EOAuthEndpoint, err);
+            continue;
+        };
+        std.debug.print("endpoint {f}\n", .{std.zig.fmtString(endpoint)});
+        return error.TestUnexpectedResult;
+    }
+    try validateE2EEndpoint("http://127.0.0.1:43123", "http://127.0.0.1:43123/oauth/to%20ken");
+}
+
+test "saving and loading an auth session gives back no block that still holds its tokens" {
+    var long: [1200]u8 = @splat('x');
+    @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
+    for ([_][]const u8{ "SECRET_MARK", &long }) |token| {
+        const session: Session = .{
+            .issuer = @constCast(issuer),
+            .client_id = @constCast("cl_test"),
+            .access_token = @constCast(token),
+            .refresh_token = @constCast(token),
+            .expires_at_ms = 1234,
+            .scope = @constCast("openid offline_access"),
+            .token_type = @constCast("Bearer"),
+        };
+        {
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            const text = try stringify(alloc, session);
+            var loaded = try parse(alloc, text);
+            secret.zeroAndFree(alloc, text);
+            loaded.deinit(alloc);
+            try scan.expectWiped();
+        }
+        {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            const text = try stringify(std.testing.allocator, session);
+            defer secret.zeroAndFree(std.testing.allocator, text);
+            try writeTestAuthFile(tmp.dir, text);
+            var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+            const alloc = scan.allocator();
+            var observation = try observeAuthFile(alloc, &tmp.dir);
+            try std.testing.expect(observation == .valid);
+            observation.deinit(alloc);
+            try scan.expectWiped();
+        }
+    }
+}
+
+test "a saved auth session that fails midway gives back no block that still holds its tokens" {
+    var long: [1200]u8 = @splat('x');
+    @memcpy(long[0.."SECRET_MARK".len], "SECRET_MARK");
+    const session: Session = .{
+        .issuer = @constCast(issuer),
+        .client_id = @constCast("cl_test"),
+        .access_token = &long,
+        .refresh_token = &long,
+        .expires_at_ms = 1234,
+        .scope = @constCast("openid offline_access"),
+        .token_type = @constCast("Bearer"),
+    };
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+        var failing = std.testing.FailingAllocator.init(scan.allocator(), .{ .fail_index = fail_index });
+        const alloc = failing.allocator();
+        const text = stringify(alloc, session) catch |err| {
+            if (err != error.OutOfMemory and err != error.WriteFailed) return err;
+            try std.testing.expectEqual(@as(usize, 0), scan.holding);
+            continue;
+        };
+        secret.zeroAndFree(alloc, text);
+        try scan.expectWiped();
+        break;
+    }
+    try std.testing.expect(fail_index > 1);
 }

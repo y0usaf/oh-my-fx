@@ -1,13 +1,3 @@
-// Connects behavior observed from the real fx binary to TLC.
-//
-// 1. ShellOracle prints the model's emission set and Record(e) for each one.
-//    Every modeled emission must have been observed, or the check is INCONCLUSIVE.
-// 2. The observations become ShellObserved.tla. ShellTrace replays them through
-//    ShellContract's own Process step. ACCEPTED requires TLC exit 12 on the
-//    NotAllMatched sentinel with every turn matched; a completed search is REJECTED.
-// 3. After acceptance, each design property is checked on the same replay.
-//
-// Strict verdicts: unreadable or missing evidence is never acceptance.
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
@@ -22,13 +12,10 @@ export interface ObservedCall {
   id: string;
   intent: string;
   shape: string;
-  /** Exact argument text sent to fx. */
   sent: string;
-  /** null when the result could not be read. */
   executed: boolean | null;
   decoded: string;
   outcome: string;
-  /** How the call appeared in the next request; absent when fx sent none. */
   history: { observed: true; input: unknown } | { observed: false };
   resultBody: string;
 }
@@ -49,16 +36,12 @@ export interface RuntimeResult {
   turns: number;
   matchedTurns: number;
   mismatch?: { turn: string; call?: string; observed?: unknown; predicted?: unknown };
-  /** Every observed call that differs from the model's prediction. Diagnostic only;
-   * the verdict comes from TLC. */
   divergences?: Array<{ turn: string; call: string; observed: unknown; predicted: unknown }>;
   properties: Record<string, { verdict: PropertyVerdict; detail?: string }>;
   report: string;
   hashes: Record<string, string>;
 }
 
-/** Design properties that the runtime trace can decide. AdmissionConsistency needs
- * what permission admission saw, which the runtime does not expose. */
 export const RUNTIME_PROPERTIES = ["Exactness", "Completeness", "HistoryFidelity", "ZshForgiving", "GuardBound"] as const;
 
 const tlaDir = join(TLA_ROOT, "shell_command");
@@ -78,12 +61,10 @@ function tryParse(text: string): { ok: true; value: unknown } | { ok: false } {
 const isObject = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
-/** The form an accepted call takes in history under each design. */
 function canonical(design: Design, input: unknown): boolean {
   if (!isObject(input)) return false;
   if (design === "current") {
-    const keys = Object.keys(input);
-    return keys.length === 1 && keys[0] === "request" && isObject(input.request) && typeof input.request.action === "string";
+    return !("request" in input) && typeof input.action === "string";
   }
   return !("request" in input) && !("action" in input) &&
     (typeof input.command === "string" || typeof input.session_id === "string");
@@ -93,10 +74,16 @@ export function historyClass(design: Design, call: ObservedCall): string {
   if (!call.history.observed) return "unobserved";
   const input = call.history.input;
   if (call.executed && canonical(design, input)) return "canonical";
-  // Text that is not JSON cannot be replayed; fx shows {} so providers accept the history.
   if (!call.executed && call.shape === "invalid_json" && isDeepStrictEqual(input, {})) return "placeholder";
   const sent = tryParse(call.sent);
   if (sent.ok && isDeepStrictEqual(input, sent.value)) return `as_sent:${call.shape}`;
+  if (sent.ok && isObject(sent.value) && isObject(sent.value.request) &&
+    isDeepStrictEqual(input, sent.value.request)) return `unwrapped:${call.shape}`;
+  if (sent.ok && isObject(sent.value) && !("action" in sent.value) && isObject(input) &&
+    typeof input.action === "string" && Object.keys(input)[0] === "action") {
+    const { action: _action, ...rest } = input;
+    if (isDeepStrictEqual(rest, sent.value)) return `inferred:${call.shape}`;
+  }
   return `rewrapped:${call.shape}`;
 }
 
@@ -164,7 +151,6 @@ function stage(root: string, name: string, observed?: string): string {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   for (const module of MODULES) copyFileSync(join(tlaDir, module), join(dir, module));
-  // Only ShellTrace extends ShellObserved; TLC parses just the root module's imports.
   if (observed !== undefined) writeFileSync(join(dir, "ShellObserved.tla"), observed, { mode: 0o600 });
   return dir;
 }
@@ -172,12 +158,10 @@ function stage(root: string, name: string, observed?: string): string {
 const completed = (log: string) => log.includes("Model checking completed. No error has been found.");
 const violated = (log: string, name: string) => log.includes(`Invariant ${name} is violated`);
 
-/** The model's emission set and predicted record per emission, from TLC itself. */
 export async function modelOracle(design: Design, reportRoot: string) {
   mkdirSync(reportRoot, { recursive: true, mode: 0o700 });
   const dir = stage(mkdtempSync(join(reportRoot, `oracle-${design}-`)), "oracle");
   const run = await runTlc(dir, "ShellOracle.tla", config(design, "INIT Init\nNEXT OracleNext"));
-  // TLC wraps long tuples across lines; join them before matching.
   const text = run.log.replace(/\n\s+/g, " ");
   const predictions = new Map<string, Prediction>();
   const line = /<<\s*"FXT_PREDICT",\s*"([a-z_]+)",\s*"([a-z_]+)",\s*(TRUE|FALSE),\s*"([a-z_]+)",\s*"([a-z_:]+)",\s*"([a-z_]+)"\s*>>/g;
@@ -192,7 +176,6 @@ export async function modelOracle(design: Design, reportRoot: string) {
   return { predictions, emits: [...predictions.keys()].sort(), log: join(dir, "tlc.log") };
 }
 
-/** Replays the observations through the model for one design and checks the design properties. */
 export async function checkRuntime(turns: ObservedTurn[], design: Design, reportRoot: string,
   options: { requireCoverage?: boolean } = {}): Promise<RuntimeResult> {
   mkdirSync(reportRoot, { recursive: true, mode: 0o700 });
@@ -237,7 +220,7 @@ export async function checkRuntime(turns: ObservedTurn[], design: Design, report
       return finish("TOOL_ERROR", `unexpected TLC result (exit ${conformance.exitCode}); see ${join(conformance.dir, "tlc.log")}`,
         { matchedTurns: matched.size });
     }
-    const index = matched.size;  // turns replay in order; this is the first unmatched one
+    const index = matched.size;
     const turn = turns[index]!;
     const differs = (call: ObservedCall) => {
       const p = oracle.predictions.get(`${call.intent}/${call.shape}`);

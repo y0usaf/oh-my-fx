@@ -6,14 +6,13 @@ pub const FrameDocumentAppendClear = union(enum) {
 };
 
 pub const FrameDocumentAppend = struct {
-    /// Terminal-wire bytes; every LF must be preceded by CR.
     bytes: []const u8 = &.{},
     start_row: u16 = 1,
     start_col: u16 = 1,
-    /// Source continuation after an occupied right margin, not a row replay.
     start_pending_wrap: bool = false,
     clear: FrameDocumentAppendClear = .remainder,
     reset_replay: bool = false,
+    skip: ?DocumentSkip = null,
 
     pub fn isEmpty(self: FrameDocumentAppend) bool {
         return self.bytes.len == 0;
@@ -40,6 +39,14 @@ pub const FrameDocumentAppend = struct {
                 self.start_row + @min(rows, target_rows - self.start_row + 1) - 1,
         };
     }
+};
+
+pub const DocumentSkip = struct {
+    len: usize,
+    rows: u16,
+    rows_after: u32,
+    cols: u16,
+    resume_bytes: []const u8,
 };
 
 pub const AcceptedScrollRows = struct {

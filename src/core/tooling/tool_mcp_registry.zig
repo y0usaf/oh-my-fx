@@ -1,6 +1,9 @@
 const std = @import("std");
+const core_types = @import("../shared/types.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
+const result_store = @import("../session/result_store.zig");
+const model_context_encoding = @import("../shared/model_context_encoding.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -15,20 +18,14 @@ pub fn resolve(
     runtime: tool_mcp_runtime.RuntimeCapabilities,
     name: []const u8,
 ) Resolution {
-    if (runtime.context != null and
-        !tool_mcp_runtime.isAdvertisedDynamicToolName(
-            advertised_dynamic_tool_names,
-            name,
-        ))
-    {
-        return .not_selected;
-    }
+    if (runtime.context == null) return .unsupported;
     if (!tool_mcp_runtime.isAdvertisedDynamicToolName(
         advertised_dynamic_tool_names,
         name,
-    ) or runtime.context == null or runtime.call_tool == null) {
-        return .unsupported;
+    )) {
+        return if (core_types.isMcpToolName(name)) .not_selected else .unsupported;
     }
+    if (runtime.call_tool == null) return .unsupported;
     return .{ .registered = dynamicTool(name) };
 }
 
@@ -44,8 +41,8 @@ fn dynamicTool(name: []const u8) tool_dispatch.Tool {
             .name = name,
             .description = "Selected dynamic MCP tool.",
         },
-        .executor_kind = .mcp_select_tool,
-        .activity_kind = .command,
+        .executor_kind = .mcp_tool,
+        .activity_kind = .mcp,
         .decode = decode,
         .call = call,
         .reads_only_fn = readsOnly,
@@ -81,35 +78,55 @@ fn call(
     const runtime_context = ctx.mcp_ctx orelse return unsupported(ctx);
     const call_tool = ctx.mcp_call_tool orelse return unsupported(ctx);
     const input = erased.as(DynamicInput);
+    var options = ctx.mcp_call_options;
+    options.view = .model;
     var output = call_tool(
         runtime_context,
         ctx.allocator,
         ctx.tool_call_name,
         input.arguments_json,
-        ctx.max_tool_result_bytes,
-        ctx.mcp_call_options,
+        resultBytes(ctx),
+        options,
     ) catch |err| {
         if (ctx.mcp_execution_error_sink) |sink| sink.* = err;
         return .{ .failure = try ctx.allocator.dupe(u8, "") };
     } orelse return unsupported(ctx);
     const status = output.status;
-    if (ctx.mcp_call_status_sink) |sink| sink.* = status;
     const images = output.takeImages();
     const body = @constCast(output.takeModelOutput(ctx.allocator));
     if (images.len > 0) return .{ .rich = .{ .text = body, .images = images, .is_error = status != .success } };
     return switch (status) {
         .success => .{ .success = body },
-        .tool_failure, .protocol_failure, .input_required => .{ .failure = body },
+        .tool_failure, .protocol_failure => .{ .failure = body },
     };
+}
+
+fn resultBytes(ctx: tool_dispatch.DispatchContext) usize {
+    if (ctx.session_child_capability != null or ctx.tool_result_dir != null) return result_store.stored_text_max_bytes;
+    return ctx.max_tool_result_bytes;
+}
+
+pub fn unsupportedOutputTexts(
+    alloc: Allocator,
+    name: []const u8,
+    carried_by: ?[]const u8,
+) Allocator.Error!model_context_encoding.ModelAndDisplay {
+    if (carried_by != null) {
+        return model_context_encoding.formatModelAndDisplay(
+            alloc,
+            "{f} is no longer available. Use toolbox search to find current tools.",
+            .{model_context_encoding.scalar(name)},
+        );
+    }
+    return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, name);
 }
 
 fn unsupported(
     ctx: tool_dispatch.DispatchContext,
 ) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
-    return .{ .failure = try ctx.allocator.print(
-        "Unsupported tool: {s}",
-        .{ctx.tool_call_name},
-    ) };
+    const texts = try unsupportedOutputTexts(ctx.allocator, ctx.tool_call_name, ctx.tool_call_carried_by);
+    tool_dispatch.recordFailureDisplayOutput(ctx, texts.display);
+    return .{ .failure = texts.model };
 }
 
 fn readsOnly(_: tool_dispatch.ToolInput) bool {
@@ -118,6 +135,92 @@ fn readsOnly(_: tool_dispatch.ToolInput) bool {
 
 fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
+}
+
+test "a call of a tool fx does not know names it as visible text, and a plain name reads as before" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { name: []const u8, shown: []const u8, visible: bool }{
+        .{ .name = "missing_tool", .shown = "Unsupported tool: missing_tool", .visible = true },
+        .{ .name = "mcp_fs.read-2", .shown = "Unsupported tool: mcp_fs.read-2", .visible = true },
+        .{ .name = "", .shown = "Unsupported tool: ", .visible = true },
+        .{ .name = "mcp_x\x1b]0;owned\x07y", .shown = "Unsupported tool: mcp_x&#x1b;]0;owned&#x07;y", .visible = true },
+        .{ .name = "\x1b[2J", .shown = "Unsupported tool: &#x1b;[2J", .visible = true },
+        .{ .name = "a\x00b", .shown = "Unsupported tool: a&#x00;b", .visible = true },
+        .{ .name = "a\r\nb", .shown = "Unsupported tool: a&#x0d;&#x0a;b", .visible = true },
+        .{ .name = "a\rb", .shown = "Unsupported tool: a&#x0d;b", .visible = true },
+        .{ .name = "a\x7fb", .shown = "Unsupported tool: a&#x7f;b", .visible = true },
+        .{ .name = "a\xc2\x85b", .shown = "Unsupported tool: a&#x85;b", .visible = true },
+        .{ .name = "a\xe2\x80\xa8b", .shown = "Unsupported tool: a&#x2028;b", .visible = true },
+        .{ .name = "</tool_result>&\"x\"", .shown = "Unsupported tool: &lt;/tool_result&gt;&amp;&quot;x&quot;", .visible = true },
+        .{ .name = "caf\xc3\xa9", .shown = "Unsupported tool: caf\xc3\xa9", .visible = true },
+        .{ .name = "a\xc2\x9bb", .shown = "Unsupported tool: a\xc2\x9bb", .visible = false },
+        .{ .name = "a\xffb", .shown = "Unsupported tool: a\xffb", .visible = false },
+    };
+    for (cases) |case| {
+        const shown = (try unsupportedOutputTexts(arena, case.name, null)).model;
+        @import("fuzz_seed").expectEqualEscaped(case.shown, shown) catch |failure| {
+            std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
+            return failure;
+        };
+        if (case.visible) for (shown) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
+    }
+
+    const prefix = "Unsupported tool: ";
+    const long = try arena.alloc(u8, 100_000);
+    @memset(long, 'a');
+    const long_shown = (try unsupportedOutputTexts(arena, long, null)).model;
+    try std.testing.expectEqual(prefix.len + long.len, long_shown.len);
+    try std.testing.expect(std.mem.eql(u8, long, long_shown[prefix.len..]));
+    @memset(long, 0x1b);
+    const escaped_shown = (try unsupportedOutputTexts(arena, long, null)).model;
+    try std.testing.expectEqual(prefix.len + long.len * "&#x1b;".len, escaped_shown.len);
+    try std.testing.expect(std.mem.startsWith(u8, escaped_shown[prefix.len..], "&#x1b;&#x1b;"));
+    for (escaped_shown) |byte| try std.testing.expect(byte >= 0x20);
+}
+
+test "an unsupported tool's name stays one run of visible text whatever bytes the model sends" {
+    try std.testing.fuzz({}, fuzzUnsupportedName, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "missing_tool",
+            "mcp_x\x1b]0;owned\x07y\x00\r\n",
+            "</tool_result>&amp;&#x0a;\"\xc2\x85\xe2\x80\xa8\xe2\x80\xa9",
+            "a\xc2\x9bb\xffc\xe2\x82",
+        }) ++ @import("fuzz_corpus").unsupported_tool_name.*),
+    });
+}
+
+test "every saved input of the unsupported_tool_name fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").unsupported_tool_name);
+}
+
+fn fuzzUnsupportedName(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [1024]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const name = buffer[0..len];
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const prefix = "Unsupported tool: ";
+    const shown = (try unsupportedOutputTexts(arena, name, null)).model;
+    try std.testing.expect(std.mem.startsWith(u8, shown, prefix));
+    const encoded = shown[prefix.len..];
+    for (encoded) |byte| {
+        try std.testing.expect(byte >= 0x20 and byte != 0x7f and byte != '<' and byte != '>' and byte != '"');
+    }
+    const decoded = try model_context_encoding.decodeScalarAlloc(arena, encoded);
+    try @import("fuzz_seed").expectEqualEscaped(name, decoded);
+
+    var plain = std.mem.find(u8, name, "\xc2\x85") == null and
+        std.mem.find(u8, name, "\xe2\x80\xa8") == null and
+        std.mem.find(u8, name, "\xe2\x80\xa9") == null;
+    for (name) |byte| {
+        if (byte < 0x20 or byte == 0x7f or byte == '&' or byte == '<' or byte == '>' or byte == '"') plain = false;
+    }
+    if (plain) try @import("fuzz_seed").expectEqualEscaped(name, encoded);
 }
 
 test "dynamic MCP resolution preserves selected and unselected states" {
@@ -130,7 +233,22 @@ test "dynamic MCP resolution preserves selected and unselected states" {
 
     try std.testing.expect(resolve(&advertised, runtime, "mcp_other") == .not_selected);
     try std.testing.expect(resolve(&advertised, .{}, "mcp_fs_read") == .unsupported);
+    try std.testing.expect(resolve(&advertised, .{}, "mcp_other") == .unsupported);
+    try std.testing.expect(resolve(&advertised, .{ .context = @ptrCast(&fixture) }, "mcp_fs_read") == .unsupported);
     try std.testing.expect(resolve(&advertised, runtime, "mcp_fs_read") == .registered);
+}
+
+test "non-MCP unknown names resolve to unsupported even with an active MCP context" {
+    var fixture: u8 = 0;
+    const advertised = [_][]const u8{"mcp_fs_read"};
+    const runtime = tool_mcp_runtime.RuntimeCapabilities{
+        .context = @ptrCast(&fixture),
+        .call_tool = callFixture,
+    };
+
+    try std.testing.expect(resolve(&advertised, runtime, "bash") == .unsupported);
+    try std.testing.expect(resolve(&advertised, runtime, "foo") == .unsupported);
+    try std.testing.expect(resolve(&advertised, runtime, "mcp_other") == .not_selected);
 }
 
 test "dynamic MCP descriptor executes through registered dispatch" {
@@ -146,6 +264,10 @@ test "dynamic MCP descriptor executes through registered dispatch" {
     };
     const tools = [_]tool_dispatch.Tool{tool};
     const registry = tool_dispatch.Registry{ .tools = tools[0..] };
+    const without_it = tool_dispatch.Registry{ .tools = tools[0..0] };
+    const kind = tool_dispatch.toolActivityKind(registry, "mcp_fs_read");
+    try std.testing.expectEqual(@as(@TypeOf(kind), .mcp), kind);
+    try std.testing.expectEqual(tool_dispatch.toolActivityKind(without_it, "mcp_fs_read"), kind);
     var execution_error: ?anyerror = null;
     const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = std.testing.allocator,
@@ -172,5 +294,75 @@ fn callFixture(
     _: usize,
     _: tool_mcp_runtime.CallOptions,
 ) anyerror!?tool_mcp_runtime.CallResult {
+    return .{ .model_output = try alloc.dupe(u8, "mcp ok") };
+}
+
+test "an MCP result may be as large as the result store keeps where fx stores results" {
+    var seen: usize = 0;
+    const advertised = [_][]const u8{"mcp_fs_read"};
+    const runtime = tool_mcp_runtime.RuntimeCapabilities{ .context = @ptrCast(&seen), .call_tool = callRecordingBytes };
+    const tool = switch (resolve(&advertised, runtime, "mcp_fs_read")) {
+        .registered => |registered| registered,
+        else => return error.TestUnexpectedResult,
+    };
+    const tools = [_]tool_dispatch.Tool{tool};
+    const registry = tool_dispatch.Registry{ .tools = tools[0..] };
+    const Case = struct { dir: ?[]const u8, want: usize };
+    for ([_]Case{ .{ .dir = null, .want = 4096 }, .{ .dir = "/nonexistent-tool-results", .want = result_store.stored_text_max_bytes } }) |case| {
+        const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
+            .allocator = std.testing.allocator,
+            .tool_call_name = "mcp_fs_read",
+            .mcp_ctx = @ptrCast(&seen),
+            .mcp_call_tool = callRecordingBytes,
+            .max_tool_result_bytes = 4096,
+            .tool_result_dir = case.dir,
+        }, registry, .{ .id = "bytes-test", .name = "mcp_fs_read", .arguments_json = "{}" });
+        defer result.deinit(std.testing.allocator);
+        try std.testing.expectEqual(case.want, seen);
+    }
+}
+
+fn callRecordingBytes(
+    raw: *anyopaque,
+    alloc: Allocator,
+    _: []const u8,
+    _: []const u8,
+    max_bytes: usize,
+    _: tool_mcp_runtime.CallOptions,
+) anyerror!?tool_mcp_runtime.CallResult {
+    const seen: *usize = @ptrCast(@alignCast(raw));
+    seen.* = max_bytes;
+    return .{ .model_output = try alloc.dupe(u8, "mcp ok") };
+}
+
+test "a model's MCP call asks for the model's view of the result" {
+    var seen: tool_mcp_runtime.ResultView = .as_sent;
+    const advertised = [_][]const u8{"mcp_fs_read"};
+    const runtime = tool_mcp_runtime.RuntimeCapabilities{ .context = @ptrCast(&seen), .call_tool = callRecordingView };
+    const tool = switch (resolve(&advertised, runtime, "mcp_fs_read")) {
+        .registered => |registered| registered,
+        else => return error.TestUnexpectedResult,
+    };
+    const tools = [_]tool_dispatch.Tool{tool};
+    const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
+        .allocator = std.testing.allocator,
+        .tool_call_name = "mcp_fs_read",
+        .mcp_ctx = @ptrCast(&seen),
+        .mcp_call_tool = callRecordingView,
+    }, .{ .tools = tools[0..] }, .{ .id = "view-test", .name = "mcp_fs_read", .arguments_json = "{}" });
+    defer result.deinit(std.testing.allocator);
+    try std.testing.expectEqual(tool_mcp_runtime.ResultView.model, seen);
+}
+
+fn callRecordingView(
+    raw: *anyopaque,
+    alloc: Allocator,
+    _: []const u8,
+    _: []const u8,
+    _: usize,
+    options: tool_mcp_runtime.CallOptions,
+) anyerror!?tool_mcp_runtime.CallResult {
+    const seen: *tool_mcp_runtime.ResultView = @ptrCast(@alignCast(raw));
+    seen.* = options.view;
     return .{ .model_output = try alloc.dupe(u8, "mcp ok") };
 }

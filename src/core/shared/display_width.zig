@@ -43,72 +43,123 @@ const RgiNode = packed struct(u32) {
     padding: u10 = 0,
 };
 
-const rgi_codepoint_count: usize = blk: {
-    @setEvalBranchQuota(2_000_000);
-    var unique: [unicode_data.rgi_trie_edges.len]u21 = undefined;
-    var count: usize = 0;
-    for (unicode_data.rgi_trie_edges) |edge| {
-        var seen = false;
-        for (unique[0..count]) |codepoint| {
-            if (codepoint == edge.codepoint) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
-            unique[count] = edge.codepoint;
-            count += 1;
-        }
-    }
-    break :blk count;
+const RgiEdge = extern struct {
+    cp_id: u8,
+    child: u8,
 };
 
-const RgiData = struct {
-    nodes: [unicode_data.rgi_trie_nodes.len]RgiNode,
-    edge_codepoint_ids: [unicode_data.rgi_trie_edges.len]u8,
-    codepoints: [rgi_codepoint_count]u21,
-};
+const rgi_build = blk: {
+    @setEvalBranchQuota(4_000_000);
+    const orig_nodes = unicode_data.rgi_trie_nodes;
+    const orig_edges = unicode_data.rgi_trie_edges;
 
-const rgi_data: RgiData = blk: {
-    @setEvalBranchQuota(2_000_000);
-    if (rgi_codepoint_count > std.math.maxInt(u8) + 1) {
-        @compileError("RGI trie edge alphabet no longer fits in u8");
-    }
-
-    var data: RgiData = undefined;
+    var codepoints: [256]u21 = undefined;
     var codepoint_count: usize = 0;
-    for (unicode_data.rgi_trie_edges, 0..) |edge, edge_index| {
-        if (edge.child != edge_index + 1) {
-            @compileError("RGI trie child numbering is no longer implicit");
+    var orig_edge_cp_ids: [orig_edges.len]u8 = undefined;
+    for (orig_edges, 0..) |edge, edge_index| {
+        if (edge.child <= edge_index) {
+            @compileError("RGI trie is no longer topologically ordered");
         }
-
-        var codepoint_id: ?u8 = null;
-        for (data.codepoints[0..codepoint_count], 0..) |codepoint, index| {
-            if (codepoint == edge.codepoint) {
-                codepoint_id = @intCast(index);
+        var found: ?u8 = null;
+        for (codepoints[0..codepoint_count], 0..) |cp, idx| {
+            if (cp == edge.codepoint) {
+                found = @intCast(idx);
                 break;
             }
         }
-        if (codepoint_id == null) {
-            codepoint_id = @intCast(codepoint_count);
-            data.codepoints[codepoint_count] = edge.codepoint;
+        if (found == null) {
+            if (codepoint_count >= 256) @compileError("RGI trie edge alphabet no longer fits in u8");
+            found = @intCast(codepoint_count);
+            codepoints[codepoint_count] = edge.codepoint;
             codepoint_count += 1;
         }
-        data.edge_codepoint_ids[edge_index] = codepoint_id.?;
-    }
-    if (codepoint_count != rgi_codepoint_count) {
-        @compileError("RGI trie edge alphabet count mismatch");
+        orig_edge_cp_ids[edge_index] = found.?;
     }
 
-    for (unicode_data.rgi_trie_nodes, 0..) |node, index| {
-        data.nodes[index] = .{
-            .edge_start = @intCast(node.edge_start),
-            .edge_len = @intCast(node.edge_len),
-            .terminal = node.terminal,
-        };
+    const hash_cap = 1024;
+    var hash_slots: [hash_cap]?u16 = @splat(null);
+    var node_map: [orig_nodes.len]u8 = undefined;
+    var min_nodes: [512]RgiNode = undefined;
+    var min_edges: [orig_edges.len]RgiEdge = undefined;
+    var min_node_count: usize = 0;
+    var min_edge_count: usize = 0;
+
+    var orig_idx: usize = orig_nodes.len;
+    while (orig_idx > 0) {
+        orig_idx -= 1;
+        const onode = orig_nodes[orig_idx];
+        var h: u32 = if (onode.terminal) 0x9e3779b1 else 0x85ebca6b;
+        h = (h ^ onode.edge_len) *% 16777619;
+        var k: usize = 0;
+        while (k < onode.edge_len) : (k += 1) {
+            const eidx = onode.edge_start + k;
+            const cp_id = orig_edge_cp_ids[eidx];
+            const child_id = node_map[orig_edges[eidx].child];
+            h = (h ^ (@as(u32, cp_id) << 8 | child_id)) *% 16777619;
+        }
+
+        var slot = h & (hash_cap - 1);
+        var matched: ?u8 = null;
+        while (hash_slots[slot]) |cand_idx| {
+            const cand = min_nodes[cand_idx];
+            if (cand.terminal == onode.terminal and cand.edge_len == onode.edge_len) {
+                var same = true;
+                var j: usize = 0;
+                while (j < onode.edge_len) : (j += 1) {
+                    const eidx = onode.edge_start + j;
+                    const ce = min_edges[cand.edge_start + j];
+                    if (ce.cp_id != orig_edge_cp_ids[eidx] or ce.child != node_map[orig_edges[eidx].child]) {
+                        same = false;
+                        break;
+                    }
+                }
+                if (same) {
+                    matched = @intCast(cand_idx);
+                    break;
+                }
+            }
+            slot = (slot + 1) & (hash_cap - 1);
+        }
+
+        if (matched) |existing| {
+            node_map[orig_idx] = existing;
+        } else {
+            if (min_node_count >= 256) @compileError("Minimized RGI DAFSA no longer fits in u8 node IDs");
+            const new_id: u8 = @intCast(min_node_count);
+            const edge_start = min_edge_count;
+            var j: usize = 0;
+            while (j < onode.edge_len) : (j += 1) {
+                const eidx = onode.edge_start + j;
+                min_edges[min_edge_count] = .{
+                    .cp_id = orig_edge_cp_ids[eidx],
+                    .child = node_map[orig_edges[eidx].child],
+                };
+                min_edge_count += 1;
+            }
+            min_nodes[min_node_count] = .{
+                .edge_start = @intCast(edge_start),
+                .edge_len = @intCast(onode.edge_len),
+                .terminal = onode.terminal,
+            };
+            hash_slots[slot] = @intCast(min_node_count);
+            min_node_count += 1;
+            node_map[orig_idx] = new_id;
+        }
     }
-    break :blk data;
+
+    const final_nodes = min_nodes[0..min_node_count].*;
+    const final_edges = min_edges[0..min_edge_count].*;
+    const final_codepoints = codepoints[0..codepoint_count].*;
+    break :blk .{
+        .root = node_map[0],
+        .nodes = final_nodes,
+        .edges = final_edges,
+        .codepoints = final_codepoints,
+    };
 };
+
+const RgiData = @TypeOf(rgi_build);
+const rgi_data: RgiData = rgi_build;
 
 pub const DecodedRune = struct {
     len: usize,
@@ -131,8 +182,6 @@ pub noinline fn visibleWidth(text: []const u8) usize {
     return width;
 }
 
-// Same as visibleWidth, but skips over ANSI escape sequences so callers can
-// measure the rendered cell width of text that already contains styling.
 pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
     var width: usize = 0;
     var i: usize = 0;
@@ -148,8 +197,6 @@ pub noinline fn visibleWidthIgnoringAnsi(text: []const u8) usize {
     return width;
 }
 
-// Returns the first variant whose visible width fits max_width, falling back
-// to the last (shortest) variant so callers always get something to clip.
 pub noinline fn widestFitting(variants: []const []const u8, max_width: usize) []const u8 {
     std.debug.assert(variants.len > 0);
     for (variants) |variant| {
@@ -172,9 +219,6 @@ pub noinline fn prefixByWidth(text: []const u8, max_width: usize) []const u8 {
     return text[0..i];
 }
 
-// Same as prefixByWidth, but skips ANSI escape sequences so callers can clip
-// text that already carries styling bytes without the escape sequences eating
-// into the width budget.
 pub noinline fn prefixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     if (max_width == 0) return "";
 
@@ -208,9 +252,6 @@ pub noinline fn suffixByWidth(text: []const u8, max_width: usize) []const u8 {
     return text[i..];
 }
 
-// Same as suffixByWidth, but ANSI-aware. Walks forward so escape sequences
-// stay attached to the visible rune that follows them; splitting an OSC-8
-// open/close pair would leak a dangling hyperlink into the terminal.
 pub noinline fn suffixByWidthIgnoringAnsi(text: []const u8, max_width: usize) []const u8 {
     if (max_width == 0) return text[text.len..];
 
@@ -281,14 +322,10 @@ noinline fn runeWidth(codepoint: u21) usize {
     return 1;
 }
 
-/// Returns whether width `w` at one-based `col` exceeds `cols` under DECAWM-OFF.
-/// Requires non-zero inputs and widens arithmetic to avoid `u16` overflow.
 pub fn shouldWrapAt(col: u16, w: u16, cols: u16) bool {
     return @as(u32, col) + @as(u32, w) - 1 > @as(u32, cols);
 }
 
-/// Returns the next fixed eight-column tab stop, clamped to the right margin.
-/// Columns are one-based. Callers must provide non-zero `col` and `cols`.
 pub fn nextTabStopColumn(col: u16, cols: u16) u16 {
     std.debug.assert(col > 0);
     std.debug.assert(cols > 0);
@@ -299,11 +336,6 @@ pub fn nextTabStopColumn(col: u16, cols: u16) u16 {
     return @intCast(@min(next_stop, @as(u32, cols)));
 }
 
-/// Decodes `sequence` as exactly one UTF-8 scalar value. Unlike the
-/// deprecated `std.unicode.utf8Decode`, any input that is not one complete
-/// well-formed sequence returns `error.InvalidUtf8`: a lone non-ASCII byte
-/// no longer decodes as itself, and a lead byte that disagrees with the
-/// slice length no longer reaches the fixed-length decoders' assertions.
 pub fn decodeUtf8Sequence(sequence: []const u8) error{InvalidUtf8}!u21 {
     if (sequence.len == 0) return error.InvalidUtf8;
     const len = std.unicode.utf8ByteSequenceLength(sequence[0]) catch return error.InvalidUtf8;
@@ -334,6 +366,12 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
     if (index + 1 >= text.len) return text.len;
 
     const kind = text[index + 1];
+    if (isEscapeIntermediate(kind)) {
+        var i = index + 2;
+        while (i < text.len and isEscapeIntermediate(text[i])) : (i += 1) {}
+        if (i < text.len and isEscapeFinal(text[i])) return i + 1;
+        return i;
+    }
     if (kind == '[') {
         var i = index + 2;
         while (i < text.len) : (i += 1) {
@@ -352,7 +390,15 @@ pub noinline fn ansiSequenceEnd(text: []const u8, index: usize) usize {
         return text.len;
     }
 
-    return @min(index + 2, text.len);
+    return if (kind < 0x80) @min(index + 2, text.len) else index + 1;
+}
+
+pub fn isEscapeIntermediate(byte: u8) bool {
+    return byte >= 0x20 and byte <= 0x2f;
+}
+
+pub fn isEscapeFinal(byte: u8) bool {
+    return byte >= 0x30 and byte <= 0x7e;
 }
 
 pub noinline fn previousRuneStart(text: []const u8, end: usize) usize {
@@ -376,7 +422,6 @@ pub noinline fn wrapCutIgnoringAnsi(text: []const u8, max_width: usize) []const 
     var last_space: ?usize = null;
     var index: usize = 0;
     while (index < prefix.len) {
-        // A space inside an escape, such as an OSC 8 URL, is not a break.
         if (prefix[index] == 0x1b) {
             index = ansiSequenceEnd(prefix, index);
             continue;
@@ -419,6 +464,23 @@ fn isZeroWidthContinuation(codepoint: u21) bool {
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);
 }
 
+pub fn joinsPrevious(text: []const u8, index: usize) bool {
+    if (index == 0 or index >= text.len) return false;
+    const next = decodeNextRune(text, index).codepoint;
+    if (isZeroWidthContinuation(next)) return true;
+    if (next == 0x3099 or next == 0x309a) return true;
+    if ((next >= 0x1160 and next <= 0x11ff) or (next >= 0xd7b0 and next <= 0xd7ff)) return true;
+    var start = index - 1;
+    while (start > 0 and index - start < 4 and text[start] & 0xc0 == 0x80) start -= 1;
+    const previous = decodeNextRune(text, start).codepoint;
+    if (previous == 0x200d) return true;
+    return isRegionalIndicator(previous) and isRegionalIndicator(next);
+}
+
+fn isRegionalIndicator(codepoint: u21) bool {
+    return codepoint >= 0x1f1e6 and codepoint <= 0x1f1ff;
+}
+
 fn isInRanges(codepoint: u21, ranges: []const PackedRange) bool {
     var low: usize = 0;
     var high = ranges.len;
@@ -454,7 +516,7 @@ fn isInSourceRanges(codepoint: u21, ranges: []const unicode_data.Range) bool {
 }
 
 fn matchRgiSequence(text: []const u8, index: usize) usize {
-    var node_index: u32 = 0;
+    var node_index: u8 = rgi_data.root;
     var cursor = index;
     var longest: usize = 0;
     var depth: usize = 0;
@@ -470,23 +532,70 @@ fn matchRgiSequence(text: []const u8, index: usize) usize {
     return longest;
 }
 
-fn findTrieChild(node_index: u32, codepoint: u21) ?u32 {
+fn findTrieChild(node_index: u8, codepoint: u21) ?u8 {
     const node = rgi_data.nodes[node_index];
     const edge_start: usize = node.edge_start;
     var low = edge_start;
     var high = edge_start + node.edge_len;
     while (low < high) {
         const middle = low + (high - low) / 2;
-        const edge_codepoint = rgi_data.codepoints[rgi_data.edge_codepoint_ids[middle]];
+        const edge = rgi_data.edges[middle];
+        const edge_codepoint = rgi_data.codepoints[edge.cp_id];
         if (codepoint < edge_codepoint) {
             high = middle;
         } else if (codepoint > edge_codepoint) {
             low = middle + 1;
         } else {
-            return @intCast(middle + 1);
+            return edge.child;
         }
     }
     return null;
+}
+
+fn isWordPieceWhitespace(byte: u8) bool {
+    return byte == ' ' or byte == '\t' or byte == '\n' or byte == '\r';
+}
+
+pub fn nextWordPieceEnd(bytes: []const u8, start: usize, skip_ansi_escapes: bool) usize {
+    if (start >= bytes.len) return bytes.len;
+    var i = start;
+    var saw_visible = false;
+
+    while (i < bytes.len) {
+        const byte = bytes[i];
+        if (skip_ansi_escapes and byte == 0x1b) {
+            const end = ansiSequenceEnd(bytes, i);
+            i = if (end > i) end else i + 1;
+            continue;
+        }
+        if (isWordPieceWhitespace(byte)) break;
+        if (byte < 0x80) {
+            const unit = displayUnitAt(bytes, i);
+            if (unit.cell_width == 2) {
+                if (!saw_visible) i += unit.byte_len;
+                break;
+            }
+            saw_visible = true;
+            i += unit.byte_len;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(byte) catch {
+            saw_visible = true;
+            i += 1;
+            continue;
+        };
+        if (i + seq_len > bytes.len) return bytes.len;
+        const unit = displayUnitAt(bytes, i);
+        if (unit.cell_width == 2) {
+            if (!saw_visible) i += unit.byte_len;
+            break;
+        }
+        saw_visible = true;
+        i += @max(unit.byte_len, 1);
+    }
+
+    while (i < bytes.len and isWordPieceWhitespace(bytes[i])) : (i += 1) {}
+    return i;
 }
 
 test "RGI runtime lookup data stays within the measured size budget" {
@@ -516,8 +625,6 @@ test "decodeUtf8Sequence decodes one sequence and rejects malformed input" {
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("\xc0\x80"));
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("\xed\xa0\x80"));
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("😀a"));
-    // A lead byte that disagrees with the slice length, as when a caller
-    // walks back over continuation bytes in malformed text.
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("\xe4\x80"));
     try std.testing.expectError(error.InvalidUtf8, decodeUtf8Sequence("\x80\x80\x80\x80"));
 }
@@ -547,8 +654,6 @@ test "shouldWrapAt is strictly overflow-based" {
     try std.testing.expect(shouldWrapAt(10, 2, 10));
     try std.testing.expect(!shouldWrapAt(1, 1, 1));
 
-    // Start at c = 2 so c - 1 stays >= 1; cols = 0 is excluded by the
-    // helper precondition and guarded by current callers.
     var c: u16 = 2;
     while (c <= 256) : (c += 1) {
         try std.testing.expect(!shouldWrapAt(c, 1, c));
@@ -569,8 +674,6 @@ test "nextTabStopColumn uses absolute stops and clamps safely" {
 }
 
 test "prefixByWidthIgnoringAnsi keeps opening OSC-8 attached to visible bytes" {
-    // OSC-8 open does not consume any visible cells; the first two bytes of
-    // the hyperlink body do. Budget of 2 keeps the open + 2 cells.
     const text = "\x1b]8;;file:///x\x1b\\ab\x1b]8;;\x1b\\";
     const out = prefixByWidthIgnoringAnsi(text, 2);
     try std.testing.expectEqual(@as(usize, 2), visibleWidthIgnoringAnsi(out));
@@ -651,6 +754,33 @@ test "ansiSequenceEnd preserves current CSI OSC and ESC boundaries" {
 
     const bare_escape = "\x1b";
     try std.testing.expectEqual(bare_escape.len, ansiSequenceEnd(bare_escape, 0));
+}
+
+test "ansiSequenceEnd ends a bare ESC before a multi-byte character at the ESC" {
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xd0\xaf", 0));
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xe2\x82\xac", 0));
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\xf0\x9f\x98\x80", 0));
+    try std.testing.expectEqual(@as(usize, 1), ansiSequenceEnd("\x1b\x80", 0));
+    try std.testing.expectEqual(@as(usize, 2), ansiSequenceEnd("\x1bA\xd0\xaf", 0));
+}
+
+test "ansiSequenceEnd skips an escape with intermediate bytes through its final byte" {
+    try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b(B\x1b[m", 0));
+    try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b)0", 0));
+    try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b#8", 0));
+    try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b%G", 0));
+    try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b F", 0));
+    try std.testing.expectEqual(@as(usize, 4), ansiSequenceEnd("\x1b$(B", 0));
+
+    try std.testing.expectEqual(@as(usize, 2), ansiSequenceEnd("\x1b(", 0));
+    try std.testing.expectEqual(@as(usize, 3), ansiSequenceEnd("\x1b$(", 0));
+
+    try std.testing.expectEqual(@as(usize, 2), ansiSequenceEnd("\x1b(\nB", 0));
+    try std.testing.expectEqual(@as(usize, 2), ansiSequenceEnd("\x1b(\x1b[m", 0));
+
+    try std.testing.expectEqual(@as(usize, 12), visibleWidthIgnoringAnsi("\x1b%G\x1b)0\x1b#8Build failed\x1b(B\x1b[m"));
+    try std.testing.expectEqual(@as(usize, 14), visibleWidthIgnoringAnsi("\x1b]8;;file:///x\x07Problems found\x1b]8;;\x07"));
+    try std.testing.expectEqual(@as(usize, 14), visibleWidthIgnoringAnsi("\x1b]8;;file:///x\x1b\\Problems found\x1b]8;;\x1b\\"));
 }
 
 test "previousRuneStart preserves byte-boundary behavior" {
@@ -828,15 +958,19 @@ test "display unit clipping preserves sequence boundaries" {
 
 test "fuzz display unit boundaries" {
     try std.testing.fuzz({}, fuzzDisplayUnitBoundaries, .{
-        .corpus = &.{
+        .corpus = &(@import("fuzz_seed").slices(.{
             "",
             "plain text",
             "\xff\xf0\x28\x8c\x28",
             "\u{2600}\u{FE0E}\u{2600}\u{FE0F}",
             "\u{1F44D}\u{1F3FD}\u{1F1FA}\u{1F1F8}",
             "#\u{FE0F}\u{20E3}\u{1F469}\u{200D}\u{1F4BB}",
-        },
+        }) ++ @import("fuzz_corpus").display_width.*),
     });
+}
+
+test "every saved input of the display_width fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").display_width);
 }
 
 fn fuzzDisplayUnitBoundaries(_: void, smith: *std.testing.Smith) !void {
@@ -882,4 +1016,100 @@ fn isDisplayUnitBoundary(text: []const u8, target: usize) bool {
         index += unit.byte_len;
     }
     return index == target;
+}
+
+fn isValidUtf8Boundary(text: []const u8, target: usize) bool {
+    if (target == 0 or target == text.len) return true;
+    var index: usize = 0;
+    while (index < target) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(text[index]) catch {
+            index += 1;
+            continue;
+        };
+        if (index + seq_len > text.len) {
+            for (text[index + 1 ..]) |b| {
+                if ((b & 0b1100_0000) != 0b1000_0000) {
+                    index += 1;
+                    break;
+                }
+            } else return false;
+            continue;
+        }
+        _ = decodeUtf8Sequence(text[index .. index + seq_len]) catch {
+            index += 1;
+            continue;
+        };
+        if (index + seq_len > target) return false;
+        index += seq_len;
+    }
+    return true;
+}
+
+test "nextWordPieceEnd stays within bounds and preserves UTF-8 and ANSI escape boundaries" {
+    try std.testing.fuzz({}, fuzzNextWordPieceEnd, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "hello world\n",
+            "\x1b[31mstyled\x1b[0m text",
+            "\x1b]8;;https://example.com\x07link\x1b]8;;\x07 ",
+            "a\u{1F44D}\u{1F3FD}b",
+            "caf\u{00E9} \u{754C} \u{1F469}\u{200D}\u{1F4BB}",
+            "\xff\xf0\x28\x8c\x28",
+            "tail\x1b[31",
+            "utf8\xe2\x82",
+            "\x9cQ \xf1\x1b\xf1\t\x84",
+        }) ++ @import("fuzz_corpus").next_word_piece_end.*),
+    });
+}
+
+test "every saved input of the next_word_piece_end fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").next_word_piece_end);
+}
+
+fn fuzzNextWordPieceEnd(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [256]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const text = buffer[0..len];
+
+    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, false));
+    try std.testing.expectEqual(text.len, nextWordPieceEnd(text, text.len, true));
+
+    for ([_]bool{ false, true }) |skip_ansi| {
+        var pos: usize = 0;
+        while (pos < text.len) {
+            const end = nextWordPieceEnd(text, pos, skip_ansi);
+            try std.testing.expect(end > pos and end <= text.len);
+            try std.testing.expect(isValidUtf8Boundary(text, end));
+            if (skip_ansi) {
+                var j = pos;
+                while (j < end) {
+                    if (text[j] == 0x1b) {
+                        const esc_end = ansiSequenceEnd(text, j);
+                        try std.testing.expect(esc_end <= end);
+                        j = if (esc_end > j) esc_end else j + 1;
+                    } else {
+                        j += 1;
+                    }
+                }
+            }
+            pos = end;
+        }
+    }
+}
+
+test "minimized RGI DAFSA matches original Unicode trie on every node and edge" {
+    const Check = struct {
+        fn walk(orig_idx: u32, dafsa_idx: u8) !void {
+            const orig = unicode_data.rgi_trie_nodes[orig_idx];
+            const min = rgi_data.nodes[dafsa_idx];
+            try std.testing.expectEqual(orig.terminal, min.terminal);
+            try std.testing.expectEqual(@as(usize, orig.edge_len), @as(usize, min.edge_len));
+            for (0..orig.edge_len) |k| {
+                const oe = unicode_data.rgi_trie_edges[orig.edge_start + k];
+                const next_dafsa = findTrieChild(dafsa_idx, oe.codepoint) orelse return error.TestUnexpectedResult;
+                try walk(oe.child, next_dafsa);
+            }
+        }
+    };
+    try Check.walk(0, rgi_data.root);
 }

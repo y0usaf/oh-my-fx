@@ -15,7 +15,6 @@ if (!supportsJspi()) {
 
 const wasm = await readFile(wasmPath);
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
 const issuer = "https://vercel.com";
 const verificationUrl = "https://vercel.com/oauth/device";
 const verificationUrlComplete = `${verificationUrl}?user_code=TEST-CODE`;
@@ -88,8 +87,6 @@ const stubFetch = async (input, init = {}) => {
   }
   if (url.href === "https://api.vercel.com/login/oauth/revoke") return json({});
   if (`${url.origin}${url.pathname}` === "https://ai-gateway.vercel.sh/coding-agent/v1/models") {
-    // Like AI Gateway, the catalog reads an fx login's team only from the
-    // teamId query value; the x-vercel-ai-gateway-team header is not enough.
     if (headers.get("authorization") === `Bearer ${accessToken}` && url.searchParams.get("teamId") !== teamId) {
       return json({ error: { message: "Authentication failed.", type: "authentication_error" } }, 401);
     }
@@ -140,6 +137,8 @@ const oauthSessionStore = {
 };
 
 function createTerminalCapture() {
+  const transcriptDecoder = new TextDecoder();
+  const traceDecoder = new TextDecoder();
   let transcript = "";
   let trace = "";
   const events = [];
@@ -149,7 +148,7 @@ function createTerminalCapture() {
       rows: 28,
       write(value) {
         const chunk = value instanceof Uint8Array ? value : encoder.encode(value);
-        transcript += decoder.decode(chunk, { stream: true });
+        transcript += transcriptDecoder.decode(chunk, { stream: true });
       },
       async drain() {},
       onData() { return () => {}; },
@@ -157,7 +156,7 @@ function createTerminalCapture() {
     },
     stderr(value) {
       const chunk = value instanceof Uint8Array ? value : encoder.encode(value);
-      trace += decoder.decode(chunk, { stream: true });
+      trace += traceDecoder.decode(chunk, { stream: true });
     },
     event(event) { events.push(event); },
     transcript() { return transcript; },

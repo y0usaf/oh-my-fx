@@ -1,11 +1,12 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const io_mod = @import("../core/shared/io.zig");
 const gateway_client = @import("client.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
+const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_failure_diagnostics = @import("vercel_failure_diagnostics.zig");
 const chat_completions_protocol = @import("chat_completions_protocol.zig");
-const credential_authority = @import("../core/auth/credential_authority.zig");
 
 const Allocator = std.mem.Allocator;
 const max_error_body_bytes = 1024 * 1024;
@@ -17,8 +18,8 @@ pub const Transport = struct {
     status_fn: *const fn (?*anyopaque, i32, *u16) i32,
     next_fn: *const fn (?*anyopaque, i32, []u8) i32,
     close_fn: *const fn (?*anyopaque, i32) void,
-    // Optional logical-completion signal, independent of HTTP EOF or close.
     consumed_fn: ?*const fn (?*anyopaque, i32) void = null,
+    retry_after_fn: ?*const fn (?*anyopaque, i32) i32 = null,
 
     fn open(self: Transport, method: []const u8, url: []const u8, headers: []const u8, body: []const u8) !i32 {
         return self.open_fn(self.context, method, url, headers, body);
@@ -41,8 +42,6 @@ pub const Transport = struct {
     }
 };
 
-/// The HTTP status a host reported, or null when `code` is outside 100 to 599.
-/// A host can report any `u16`, and `std.http.Status` cannot hold most of them.
 pub fn httpStatus(code: u16) ?std.http.Status {
     if (code < 100 or code > 599) return null;
     return @fromBackingInt(@intCast(code));
@@ -72,6 +71,9 @@ pub fn provider(context: *ProviderContext) stream_provider.Provider {
         .stream_fn = stream,
         .build_request_fn = buildRequest,
         .project_replay_fn = vercel_protocol.selectReplayParts,
+        .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
+        .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+        .effort_updates_fn = vercel_model_policy.effortUpdates,
     };
 }
 
@@ -81,6 +83,30 @@ pub fn initContext(
     transport: Transport,
 ) ProviderContext {
     return .{ .build_fn = build_fn, .endpoint = endpoint, .transport = transport };
+}
+
+test "host provider says which replies bind their reasoning and writes no compaction block" {
+    var context: ProviderContext = undefined;
+    const adapter = provider(&context);
+    const binds = adapter.binds_reasoning_fn.?;
+    try std.testing.expect(binds("anthropic/claude-opus-5.5"));
+    try std.testing.expect(binds("openai/gpt-6.1-sol"));
+    try std.testing.expect(!binds("google/gemini-3-flash"));
+    try std.testing.expect(!binds("anthropic/claude-sonnet-4.5"));
+    try std.testing.expect(binds("claude-opus-4-6"));
+    try std.testing.expect(binds("gpt-6.1-sol"));
+    try std.testing.expect(!binds("gemini-4-hydrogen"));
+    try std.testing.expect(adapter.provider_compaction_fn == null);
+    try std.testing.expect(adapter.providerCompaction("anthropic/claude-opus-5.5") == null);
+}
+
+test "host provider takes effort updates for GPT-6 models only" {
+    var context: ProviderContext = undefined;
+    const adapter = provider(&context);
+    try std.testing.expect(adapter.effortUpdates("openai/gpt-6.1-sol"));
+    try std.testing.expect(!adapter.effortUpdates("openai/gpt-5.6-sol"));
+    try std.testing.expect(!adapter.effortUpdates("anthropic/claude-opus-5.5"));
+    try std.testing.expect(!adapter.effortUpdates("google/gemini-3-flash"));
 }
 
 test "host provider selects replay without changing canonical input" {
@@ -166,13 +192,13 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
     defer transport.close(opened.handle);
     if (opened.status != .ok) {
         const body = try readErrorBody(alloc, transport, opened.handle, request);
-        // Gateway reports the last provider it tried, so a provider's size
-        // rejection can arrive as a 400 from a later fallback.
-        const kind = failureKind(opened.status);
+        const kind = gateway_client.httpFailureKind(alloc, stream_provider.FailureKind.fromHttpStatus(opened.status), body);
         const size_rejected = kind == .invalid_request and vercel_failure_diagnostics.providerRejectedRequestSize(alloc, body);
         return .{ .failed = .{
             .kind = if (size_rejected) .request_too_large else kind,
-            .detail = try withoutCredential(alloc, body, request.credential.secret()),
+            .http_status = opened.status,
+            .detail = try chat_completions_protocol.redactOwnedErrorBody(alloc, body, request.credential.secret()),
+            .retry_after_seconds = opened.retry_after_seconds,
             .ownership = .owned,
         } };
     }
@@ -190,11 +216,12 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
         alloc,
         &reader.interface,
         &events,
-        EventBridge.content,
-        EventBridge.toolStart,
-        EventBridge.reasoning,
+        stream_provider.EventSink.onContentChunk,
+        stream_provider.EventSink.onToolStart,
+        stream_provider.EventSink.onReasoningChunk,
         request.cancel_flag,
         request.content_capture_limit,
+        .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
     ) catch |err| switch (err) {
         error.ReadFailed => return readFailure(&reader, request.cancel_flag),
         else => return err,
@@ -209,12 +236,9 @@ fn stream(raw: ?*anyopaque, alloc: Allocator, request: stream_provider.ModelRequ
 pub const OpenedPost = struct {
     handle: i32,
     status: std.http.Status,
+    retry_after_seconds: ?u64 = null,
 };
 
-/// Admits the request, sends one POST through the host and waits for its HTTP
-/// status. On success the caller owns `handle` and must close it with
-/// `transport.close`; on error the handle is already closed. Headers reach the
-/// host as a JSON list of `{name, value}` objects.
 pub fn openPost(
     alloc: Allocator,
     transport: Transport,
@@ -225,7 +249,7 @@ pub fn openPost(
 ) !OpenedPost {
     var headers_json: std.Io.Writer.Allocating = .init(alloc);
     defer headers_json.deinit();
-    try std.json.Stringify.value(headers, .{}, &headers_json.writer);
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
 
     try request.admission.admit();
     request.delivery.markPossiblySent();
@@ -244,40 +268,69 @@ pub fn openPost(
         try pulse(request.cooperative_pulse);
     }
     const http_status = httpStatus(status_code) orelse return error.HostStreamFailed;
-    return .{ .handle = handle, .status = http_status };
+    const retry_after: ?u64 = if (transport.retry_after_fn) |read| blk: {
+        const seconds = read(transport.context, handle);
+        break :blk if (seconds < 0) null else @intCast(seconds);
+    } else null;
+    return .{ .handle = handle, .status = http_status, .retry_after_seconds = retry_after };
 }
 
-/// `body` with the request's own key masked, as fx masks a configured
-/// provider's: the detail reaches the turn, its events and the saved session,
-/// so a server that quotes the key back must not put it there. Takes `body`;
-/// the caller owns the result.
-fn withoutCredential(alloc: Allocator, body: []u8, secret: ?[]const u8) Allocator.Error![]u8 {
-    const credential = secret orelse return body;
-    defer alloc.free(body);
-    return chat_completions_protocol.redact_error_detail(alloc, body, credential);
+pub const GetResponse = struct {
+    status: std.http.Status,
+    body: []u8,
+};
+
+pub fn getBounded(
+    alloc: Allocator,
+    transport: Transport,
+    url: []const u8,
+    headers: []const std.http.Header,
+    max_body_bytes: usize,
+    cancel_flag: *std.atomic.Value(bool),
+    deadline: ?std.Io.Clock.Timestamp,
+    cooperative_pulse: ?stream_provider.CooperativePulse,
+) !GetResponse {
+    var headers_json: std.Io.Writer.Allocating = .init(alloc);
+    defer headers_json.deinit();
+    try text_utils.writeJsonCompact(headers, &headers_json.writer);
+
+    if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+    const handle = try transport.open("GET", url, headers_json.writer.buffered(), "");
+    if (handle < 0) return error.HostStreamFailed;
+    defer transport.close(handle);
+
+    var status_code: u16 = 0;
+    while (true) {
+        if (cancel_flag.load(.seq_cst)) return error.Cancelled;
+        if (deadlineExpired(deadline)) return error.Timeout;
+        const status_result = transport.status(handle, &status_code);
+        if (status_result == 1) break;
+        if (status_result == -2) return error.Cancelled;
+        if (status_result < 0) return error.HostStreamFailed;
+        try pulse(cooperative_pulse);
+    }
+    const http_status = httpStatus(status_code) orelse return error.HostStreamFailed;
+    const body = try readBoundedBody(alloc, transport, handle, max_body_bytes, cancel_flag, deadline, cooperative_pulse);
+    return .{ .status = http_status, .body = body };
 }
 
-/// Reads a non-success response body, bounded. The caller owns the bytes.
 pub fn readErrorBody(
     alloc: Allocator,
     transport: Transport,
     handle: i32,
     request: stream_provider.ModelRequest,
 ) ![]u8 {
-    return readBody(alloc, transport, handle, request.cancel_flag, request.deadline, request.cooperative_pulse);
+    return readBody(alloc, transport, handle, max_error_body_bytes, request.cancel_flag, request.deadline, request.cooperative_pulse);
 }
 
 pub const ReadFailure = error{ Timeout, Cancelled, HostStreamFailed };
 
-/// Names why a `HostStreamReader` stopped with `error.ReadFailed`.
 pub fn readFailure(reader: *const HostStreamReader, cancel_flag: *std.atomic.Value(bool)) ReadFailure {
     if (reader.timed_out) return error.Timeout;
     if (cancel_flag.load(.seq_cst) or reader.aborted) return error.Cancelled;
     return error.HostStreamFailed;
 }
 
-/// Tells the host a response was consumed in full, once the completion is valid
-/// and uncancelled, so it may release the response before the stream closes.
 pub fn signalConsumed(
     transport: Transport,
     handle: i32,
@@ -387,14 +440,14 @@ test "host provider signals logical consumption only after valid uncancelled com
         .{ .body = "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n" },
         .{ .body = text ++ "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\"},\"code\":\"gateway_stream_timeout\"}\n\n" },
         .{ .body = "data: {\"type\":\"tool-call\",\"toolCallId\":\"\",\"toolName\":\"test_tool\",\"input\":{}}\n\n" ++
-            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n" },
+            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n", .expected_consumed = true },
         .{ .body = text ++ stop, .cancel_on_content = true },
         .{ .body = "upstream failure", .status = 500 },
         .{ .body = text ++ stop, .status = 0, .expected_error = error.HostStreamFailed },
         .{ .body = text ++ stop, .status = 1024, .expected_error = error.HostStreamFailed },
         .{ .body = text ++ stop, .status = 65535, .expected_error = error.HostStreamFailed },
         .{ .body = text, .read_error = -1, .expected_error = error.HostStreamFailed },
-        .{ .body = "data: {not-json}\n\n", .expected_error = error.InvalidGatewaySseEvent },
+        .{ .body = "data: {not-json}\n\n", .expected_error = error.MalformedGatewaySseEvent },
     };
     for (cases, 0..) |case, index| {
         var fake: FakeTransport = .{
@@ -456,39 +509,6 @@ fn buildRequest(
     return context.build_fn(alloc, request);
 }
 
-const EventBridge = struct {
-    fn sink(raw: *anyopaque) *stream_provider.EventSink {
-        return @ptrCast(@alignCast(raw));
-    }
-
-    fn content(raw: *anyopaque, chunk: []const u8) void {
-        sink(raw).emit(.{ .content_delta = chunk });
-    }
-
-    fn reasoning(raw: *anyopaque, chunk: []const u8) void {
-        sink(raw).emit(.{ .reasoning_delta = chunk });
-    }
-
-    fn toolStart(raw: *anyopaque, id: []const u8, name: []const u8, label: ?[]const u8, arguments_json: ?[]const u8) void {
-        sink(raw).emit(.{ .tool_started = .{ .id = id, .name = name, .label = label, .arguments_json = arguments_json } });
-    }
-};
-
-fn failureKind(status: std.http.Status) stream_provider.FailureKind {
-    return switch (status) {
-        .bad_request => .invalid_request,
-        .unauthorized => .unauthorized,
-        .forbidden => .forbidden,
-        .payload_too_large => .request_too_large,
-        .too_many_requests => .rate_limited,
-        .internal_server_error => .server_error,
-        .bad_gateway => .bad_gateway,
-        .service_unavailable => .unavailable,
-        .gateway_timeout => .gateway_timeout,
-        else => .provider_error,
-    };
-}
-
 fn pulse(value: ?stream_provider.CooperativePulse) !void {
     if (value) |callback| try callback.pulse();
 }
@@ -503,6 +523,22 @@ fn readBody(
     alloc: Allocator,
     transport: Transport,
     handle: i32,
+    max_bytes: usize,
+    cancel_flag: *std.atomic.Value(bool),
+    deadline: ?std.Io.Clock.Timestamp,
+    cooperative_pulse: ?stream_provider.CooperativePulse,
+) ![]u8 {
+    return readBoundedBody(alloc, transport, handle, max_bytes, cancel_flag, deadline, cooperative_pulse) catch |err| switch (err) {
+        error.ResponseTooLarge => error.HostStreamFailed,
+        else => |other| other,
+    };
+}
+
+fn readBoundedBody(
+    alloc: Allocator,
+    transport: Transport,
+    handle: i32,
+    max_bytes: usize,
     cancel_flag: *std.atomic.Value(bool),
     deadline: ?std.Io.Clock.Timestamp,
     cooperative_pulse: ?stream_provider.CooperativePulse,
@@ -522,14 +558,12 @@ fn readBody(
         if (count < 0) return error.HostStreamFailed;
         if (count == 0) break;
         const len: usize = @intCast(count);
-        if (len > max_error_body_bytes - out.items.len) return error.HostStreamFailed;
+        if (len > max_bytes - out.items.len) return error.ResponseTooLarge;
         try out.appendSlice(alloc, chunk[0..len]);
     }
     return out.toOwnedSlice(alloc);
 }
 
-/// Adapts one open host response into a `std.Io.Reader` that honors the
-/// request's cancellation, deadline and cooperative pulses.
 pub const HostStreamReader = struct {
     transport: Transport = undefined,
     handle: i32 = -1,
@@ -671,8 +705,148 @@ test "error response bodies are bounded" {
 
     try std.testing.expectError(
         error.HostStreamFailed,
-        readBody(std.testing.allocator, transport, 1, &cancel_flag, null, null),
+        readBody(std.testing.allocator, transport, 1, max_error_body_bytes, &cancel_flag, null, null),
     );
+}
+
+const ScriptedGet = struct {
+    pending_statuses: usize = 0,
+    status_result: i32 = 1,
+    not_ready_reads: usize = 0,
+    chunks: []const []const u8 = &.{},
+    chunk: usize = 0,
+    opens: usize = 0,
+    closes: usize = 0,
+    method: []const u8 = "",
+    headers_buf: [256]u8 = undefined,
+    headers: []const u8 = "",
+    body_len: usize = 0,
+
+    fn transport(self: *ScriptedGet) Transport {
+        return .{ .context = self, .open_fn = open, .status_fn = status, .next_fn = next, .close_fn = close };
+    }
+
+    fn open(raw: ?*anyopaque, method: []const u8, _: []const u8, headers: []const u8, body: []const u8) anyerror!i32 {
+        const self: *ScriptedGet = @ptrCast(@alignCast(raw.?));
+        self.opens += 1;
+        self.method = method;
+        @memcpy(self.headers_buf[0..headers.len], headers);
+        self.headers = self.headers_buf[0..headers.len];
+        self.body_len = body.len;
+        return 7;
+    }
+
+    fn status(raw: ?*anyopaque, _: i32, status_out: *u16) i32 {
+        const self: *ScriptedGet = @ptrCast(@alignCast(raw.?));
+        if (self.pending_statuses > 0) {
+            self.pending_statuses -= 1;
+            return 0;
+        }
+        status_out.* = 200;
+        return self.status_result;
+    }
+
+    fn next(raw: ?*anyopaque, _: i32, out: []u8) i32 {
+        const self: *ScriptedGet = @ptrCast(@alignCast(raw.?));
+        if (self.not_ready_reads > 0) {
+            self.not_ready_reads -= 1;
+            return -3;
+        }
+        if (self.chunk == self.chunks.len) return 0;
+        const bytes = self.chunks[self.chunk];
+        self.chunk += 1;
+        @memcpy(out[0..bytes.len], bytes);
+        return @intCast(bytes.len);
+    }
+
+    fn close(raw: ?*anyopaque, _: i32) void {
+        const self: *ScriptedGet = @ptrCast(@alignCast(raw.?));
+        self.closes += 1;
+    }
+};
+
+const CountingPulse = struct {
+    count: usize = 0,
+    cancel_flag: ?*std.atomic.Value(bool) = null,
+
+    fn run(raw: *anyopaque) anyerror!void {
+        const self: *CountingPulse = @ptrCast(@alignCast(raw));
+        self.count += 1;
+        if (self.cancel_flag) |flag| flag.store(true, .seq_cst);
+    }
+
+    fn callback(self: *CountingPulse) stream_provider.CooperativePulse {
+        return .{ .ctx = self, .run = run };
+    }
+};
+
+test "a host GET waits for its status and body while pulsing, then closes" {
+    var host: ScriptedGet = .{ .pending_statuses = 2, .not_ready_reads = 1, .chunks = &.{ "hello ", "world" } };
+    var pulses: CountingPulse = .{};
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    const response = try getBounded(
+        std.testing.allocator,
+        host.transport(),
+        "https://usage.example.test/v1/report",
+        &.{.{ .name = "authorization", .value = "Bearer test-key" }},
+        64,
+        &cancel_flag,
+        null,
+        pulses.callback(),
+    );
+    defer std.testing.allocator.free(response.body);
+
+    try std.testing.expectEqual(std.http.Status.ok, response.status);
+    try std.testing.expectEqualStrings("hello world", response.body);
+    try std.testing.expectEqualStrings("GET", host.method);
+    try std.testing.expectEqualStrings("[{\"name\":\"authorization\",\"value\":\"Bearer test-key\"}]", host.headers);
+    try std.testing.expectEqual(@as(usize, 0), host.body_len);
+    try std.testing.expectEqual(@as(usize, 3), pulses.count);
+    try std.testing.expectEqual(@as(usize, 1), host.closes);
+}
+
+test "a host GET stops on cancellation, on a failed status and at its deadline" {
+    const io = std.testing.io;
+    const Case = struct {
+        host: ScriptedGet,
+        cancelled_before: bool = false,
+        cancel_on_pulse: bool = false,
+        expired: bool = false,
+        expected: anyerror,
+    };
+    const cases = [_]Case{
+        .{ .host = .{}, .cancelled_before = true, .expected = error.Cancelled },
+        .{ .host = .{ .pending_statuses = 1 }, .cancel_on_pulse = true, .expected = error.Cancelled },
+        .{ .host = .{ .status_result = -1 }, .expected = error.HostStreamFailed },
+        .{ .host = .{ .status_result = -2 }, .expected = error.Cancelled },
+        .{ .host = .{ .pending_statuses = 1 }, .expired = true, .expected = error.Timeout },
+    };
+    for (cases) |case| {
+        var host = case.host;
+        var cancel_flag = std.atomic.Value(bool).init(case.cancelled_before);
+        var pulses: CountingPulse = .{ .cancel_flag = if (case.cancel_on_pulse) &cancel_flag else null };
+        const deadline: ?std.Io.Clock.Timestamp = if (case.expired) std.Io.Clock.Timestamp.now(io, .awake) else null;
+        try std.testing.expectError(case.expected, getBounded(
+            std.testing.allocator,
+            host.transport(),
+            "https://usage.example.test/v1/report",
+            &.{},
+            64,
+            &cancel_flag,
+            deadline,
+            pulses.callback(),
+        ));
+        try std.testing.expectEqual(host.opens, host.closes);
+        try std.testing.expectEqual(@as(usize, if (case.cancelled_before) 0 else 1), host.opens);
+    }
+}
+
+test "a host GET over its limit reports ResponseTooLarge" {
+    const url = "https://usage.example.test/v1/report";
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var bounded_host: ScriptedGet = .{ .chunks = &.{ "hello ", "world" } };
+    try std.testing.expectError(error.ResponseTooLarge, getBounded(std.testing.allocator, bounded_host.transport(), url, &.{}, 5, &cancel_flag, null, null));
+    try std.testing.expectEqual(bounded_host.opens, bounded_host.closes);
 }
 
 test "a key quoted in a gateway error never reaches the failure detail" {
@@ -713,7 +887,6 @@ test "a key quoted in a gateway error never reaches the failure detail" {
             .credential = .{ .direct = .{ .secret_bytes = key } },
             .expected = "{\"detail\":\"bad credential Bearer *****************\"}",
         },
-        // An escaped copy decodes to the key, so it is masked once decoded.
         .{
             .body = "{\"detail\":\"\\u0067w-key-0123456789\"}",
             .credential = .{ .direct = .{ .secret_bytes = key } },
@@ -724,7 +897,6 @@ test "a key quoted in a gateway error never reaches the failure detail" {
             .credential = .{ .direct = .{ .secret_bytes = key } },
             .expected = "rejected *****************",
         },
-        // A host-managed request carries no key here; the host masks its own.
         .{
             .body = "{\"detail\":\"bad credential Bearer " ++ key ++ "\"}",
             .credential = .host_managed,
@@ -853,4 +1025,78 @@ test "host stream reader throttles cooperative pulses" {
     try std.testing.expectEqual(@as(usize, 1), trace.calls);
     try reader.pulseIfDueAt(awake_timestamp(200));
     try std.testing.expectEqual(@as(usize, 2), trace.calls);
+}
+
+test "a host's Retry-After and status reach the failure, and a host without one leaves the wait to fx" {
+    const FakeTransport = struct {
+        retry_after: i32,
+        admitted: usize = 0,
+        cancel_flag: std.atomic.Value(bool) = .init(false),
+
+        fn build(_: Allocator, _: stream_provider.RequestData) ![]u8 {
+            return error.UnexpectedRequest;
+        }
+        fn open(_: ?*anyopaque, _: []const u8, _: []const u8, _: []const u8, _: []const u8) !i32 {
+            return 3;
+        }
+        fn status(_: ?*anyopaque, _: i32, status_out: *u16) i32 {
+            status_out.* = 529;
+            return 1;
+        }
+        fn next(_: ?*anyopaque, _: i32, out: []u8) i32 {
+            _ = out;
+            return 0;
+        }
+        fn close(_: ?*anyopaque, _: i32) void {}
+        fn retryAfter(raw: ?*anyopaque, _: i32) i32 {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            return self.retry_after;
+        }
+        fn emit(_: *anyopaque, _: stream_provider.Event) void {}
+        fn admit(raw: *anyopaque) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.admitted += 1;
+        }
+    };
+    const cases = [_]struct { retry_after: i32, callback: bool, expected: ?u64 }{
+        .{ .retry_after = 7, .callback = true, .expected = 7 },
+        .{ .retry_after = 0, .callback = true, .expected = 0 },
+        .{ .retry_after = std.math.maxInt(i32), .callback = true, .expected = std.math.maxInt(i32) },
+        .{ .retry_after = -1, .callback = true, .expected = null },
+        .{ .retry_after = 7, .callback = false, .expected = null },
+    };
+    for (cases) |case| {
+        var fake: FakeTransport = .{ .retry_after = case.retry_after };
+        var context = initContext(FakeTransport.build, .{ .fixed = "https://example.invalid" }, .{
+            .context = &fake,
+            .open_fn = FakeTransport.open,
+            .status_fn = FakeTransport.status,
+            .next_fn = FakeTransport.next,
+            .close_fn = FakeTransport.close,
+            .retry_after_fn = if (case.callback) FakeTransport.retryAfter else null,
+        });
+        var delivery: stream_provider.DeliveryCertainty = .init();
+        var attempt: stream_provider.AttemptEvidence = .{};
+        var result = try stream(&context, std.testing.allocator, .{
+            .credential = .host_managed,
+            .model = "fixture-model",
+            .retry_count = 0,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &attempt,
+            .events = .{ .context = &fake, .emit_fn = FakeTransport.emit },
+            .admission = .{ .context = &fake, .admit_fn = FakeTransport.admit },
+            .cancel_flag = &fake.cancel_flag,
+        });
+        defer result.deinit(std.testing.allocator);
+        const failure = result.failed;
+        try std.testing.expectEqual(stream_provider.FailureKind.server_error, failure.kind);
+        try std.testing.expectEqual(@as(?std.http.Status, @fromBackingInt(529)), failure.http_status);
+        try std.testing.expectEqual(case.expected, failure.retry_after_seconds);
+    }
 }

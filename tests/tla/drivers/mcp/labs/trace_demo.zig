@@ -1,17 +1,7 @@
-//! Bridge self-test program. Not product code.
-//!
-//! Runs the Selftest machine as a pure step function over events from the
-//! command line and writes a real trace through `mcp.trace`. With
-//! `--allow-late-delivery` it reproduces the planted bug from
-//! Selftest.tla, so the bridge must reject its trace.
-//!
-//! Usage: trace_demo <trace-path> [--allow-late-delivery] <event>...
-//! Events: response_received, cancel_requested
 
 const std = @import("std");
 const mcp = @import("mcp");
 
-/// Trace code is compiled in.
 pub const mcpv2_trace = true;
 
 const Status = enum { pending, done, cancelled };
@@ -22,7 +12,6 @@ const Machine = struct {
     status: Status = .pending,
     outcomes: i64 = 0,
 
-    /// Pure: returns the next state, or null when the event is not allowed.
     fn step(self: Machine, event: Event, allow_late_delivery: bool) ?Machine {
         return switch (event) {
             .response_received => switch (self.status) {

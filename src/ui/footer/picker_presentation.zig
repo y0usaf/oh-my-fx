@@ -6,11 +6,13 @@ const picker_state = @import("../../core/input/picker_state.zig");
 const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const display_width = @import("../../core/shared/display_width.zig");
 const list_window = @import("../../core/shared/list_window.zig");
+const text_utils = @import("../../core/shared/text_utils.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const ui_render = @import("../render.zig");
 const input_presentation = @import("input_presentation.zig");
 const row_text = @import("row_text.zig");
+const usage_presentation = @import("usage_presentation.zig");
 const vt_emulator = @import("../../core/terminal/engine.zig");
 
 const Allocator = std.mem.Allocator;
@@ -58,13 +60,16 @@ pub fn authPickerRowCount(view: auth_runtime.PickerView) u16 {
     if (view.stage == .sign_in) {
         return switch (view.sign_in_source) {
             .chatgpt_subscription => 4,
-            .grok_subscription => if (view.sign_in_code_visible) 7 else 5,
+            .grok_subscription, .google_subscription => if (view.sign_in_code_visible) 7 else 5,
             else => 7,
         };
     }
     if (view.stage == .api_key) return 4;
-    if (view.stage == .root and view.include_skip) return 18;
-    if (isSetupListStage(view.stage)) return @intCast(2 + @max(view.choiceCount(), 1));
+    if (view.stage == .root and view.include_skip) return 20;
+    if (isSetupListStage(view.stage)) {
+        const detail_count = view.selectedDetailLines().len;
+        return @intCast(2 + @max(view.choiceCount(), 1) + if (detail_count > 0) 1 + detail_count else 0);
+    }
     return @intCast(1 + @max(view.choiceCount(), 1));
 }
 
@@ -83,7 +88,7 @@ fn setupChoiceLabel(view: auth_runtime.PickerView, choice: auth_runtime.Choice) 
                 .switch_provider => "Model provider",
                 .change_team => "Vercel team",
                 .switch_credential => "Credential source",
-                .login, .chatgpt_login, .grok_login, .setup, .automatic => "",
+                .login, .chatgpt_login, .grok_login, .google_login, .gemini_api_key, .setup, .automatic => "",
             },
             .provider, .source, .team => "",
         },
@@ -92,6 +97,8 @@ fn setupChoiceLabel(view: auth_runtime.PickerView, choice: auth_runtime.Choice) 
                 .login => "Vercel account",
                 .chatgpt_login => "Codex subscription",
                 .grok_login => "Grok subscription",
+                .google_login => view.googlePlanLabel(),
+                .gemini_api_key => "Gemini API key",
                 .setup => "AI Gateway API key",
                 .connections, .change_team, .switch_credential, .switch_provider, .automatic => "",
             },
@@ -108,17 +115,12 @@ fn setupChoiceValue(view: auth_runtime.PickerView, choice: auth_runtime.Choice) 
             .action => |action| switch (action) {
                 .connections => if (view.available_sources.count() > 0) "connected" else "not connected",
                 .switch_provider => view.choiceLabel(.{ .provider = view.active_provider }),
-                .change_team => if (!view.fx_login_session_available)
-                    "sign in to manage"
-                else if (view.current_team != null)
-                    "selected"
-                else
-                    "choose a team",
+                .change_team => changeTeamSetupValue(view),
                 .switch_credential => if (view.active_source != null)
                     view.activeSourceLabel()
                 else
                     "not connected",
-                .login, .chatgpt_login, .grok_login, .setup, .automatic => "",
+                .login, .chatgpt_login, .grok_login, .google_login, .gemini_api_key, .setup, .automatic => "",
             },
             .provider, .source, .team => "",
         },
@@ -127,6 +129,8 @@ fn setupChoiceValue(view: auth_runtime.PickerView, choice: auth_runtime.Choice) 
                 .login => if (view.fx_login_session_available) "connected" else "not connected",
                 .chatgpt_login => if (view.available_sources.contains(.chatgpt_subscription)) "connected" else "not connected",
                 .grok_login => if (view.available_sources.contains(.grok_subscription)) "connected" else "not connected",
+                .google_login => if (view.available_sources.contains(.google_subscription)) "connected" else "not connected",
+                .gemini_api_key => if (view.available_sources.contains(.gemini_api_key)) "connected" else "not connected",
                 .setup => if (view.available_sources.contains(.stored_key))
                     "stored"
                 else if (view.available_sources.contains(.ai_gateway_api_key))
@@ -140,6 +144,12 @@ fn setupChoiceValue(view: auth_runtime.PickerView, choice: auth_runtime.Choice) 
         .provider, .change_team, .switch_credential => view.choiceDescription(choice),
         .sign_in, .api_key => "",
     };
+}
+
+fn changeTeamSetupValue(view: auth_runtime.PickerView) []const u8 {
+    if (view.team_list_loading) return auth_runtime.team_list_loading_label;
+    if (!view.fx_login_session_available) return "sign in to manage";
+    return if (view.current_team != null) "selected" else "choose a team";
 }
 
 fn detailValueColumn(width: u16) usize {
@@ -255,15 +265,41 @@ fn composeSetupPickerRow(
     if (row_index < choice_start) return .empty;
     if (view.choiceCount() == 0) return composeSetupEmptyRow(alloc, view, width);
 
+    const detail_lines = view.selectedDetailLines();
+    const detail_reserved: u16 = if (detail_lines.len > 0 and row_count >= choice_start + 2 + detail_lines.len)
+        @intCast(1 + detail_lines.len)
+    else
+        0;
+    if (detail_reserved > 0 and row_index >= row_count - detail_reserved) {
+        const detail_offset = row_index - (row_count - detail_reserved);
+        if (detail_offset == 0) return .empty;
+        return composeSetupDetailRow(alloc, detail_lines[detail_offset - 1], width);
+    }
+
     const window = pickerWindow(
         view.choiceCount(),
         view.selectedIndex(),
-        row_count - choice_start,
+        row_count - choice_start - detail_reserved,
     );
     const choice_index = window.start + row_index - choice_start;
     if (choice_index >= window.end) return .empty;
     const choice = view.choiceAt(choice_index) orelse return .empty;
     return composeSetupChoiceRow(alloc, view, choice, width);
+}
+
+fn composeSetupDetailRow(
+    alloc: Allocator,
+    detail: []const u8,
+    width: u16,
+) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    if (width <= 2) return row;
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row.appendSlice(alloc, "  ");
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, detail, @as(usize, width) - 2);
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
 }
 
 pub noinline fn composeAuthPickerRow(
@@ -292,7 +328,7 @@ pub noinline fn composeAuthPickerRow(
         );
     }
     if (view.stage == .api_key) {
-        return composeApiKeyPickerRow(alloc, view.api_key_mask_count, row_index, width);
+        return composeApiKeyPickerRow(alloc, view, row_index, width);
     }
     if (view.stage == .root and view.include_skip) {
         return composeOnboardingPickerRow(alloc, view, row_index, row_count, width);
@@ -314,9 +350,9 @@ fn signInProjectedRowIndex(
     if (source == .chatgpt_subscription) {
         return prioritizedRowIndex(4, &codex_priority, row_index, row_count);
     }
-    const grok_browser_priority = [_]u16{ 2, 3, 0, 4, 1 };
-    if (source == .grok_subscription and !manual_code_visible) {
-        return prioritizedRowIndex(5, &grok_browser_priority, row_index, row_count);
+    const browser_priority = [_]u16{ 2, 3, 0, 4, 1 };
+    if ((source == .grok_subscription or source == .google_subscription) and !manual_code_visible) {
+        return prioritizedRowIndex(5, &browser_priority, row_index, row_count);
     }
 
     const manual_code_priority = [_]u16{ 5, 4, 2, 0, 6, 3, 1 };
@@ -351,13 +387,13 @@ const onboarding_note = "   ⚠︎ Note: fx is experimental and defaults to auto
 const onboarding_note_link = onboarding_note ++ " \x1b]8;id=fx-onboarding;https://fx.sh/docs/stability\x1b\\\x1b[4mLearn more\x1b[24m\x1b]8;;\x1b\\";
 
 fn onboardingProjectedRowIndex(view: auth_runtime.PickerView, row_index: u16, row_count: u16) u16 {
-    if (row_count >= 18) return row_index;
+    if (row_count >= 20) return row_index;
 
     const selected_row: u16 = 8 + @as(u16, @intCast(view.selectedIndex()));
-    const priority = [_]u16{ selected_row, 11, 9, 10, 8, 15, 7, 12, 5, 0, 2, 3, 6, 13, 14, 1, 4, 16, 17 };
+    const priority = [_]u16{ selected_row, 13, 9, 10, 11, 12, 8, 17, 7, 14, 5, 0, 2, 3, 6, 15, 16, 1, 4, 18, 19 };
 
     var projected_index: u16 = 0;
-    for (0..18) |source_row| {
+    for (0..20) |source_row| {
         for (priority[0..@min(row_count, priority.len)]) |included_row| {
             if (source_row != included_row) continue;
             if (projected_index == row_index) return @intCast(source_row);
@@ -365,7 +401,7 @@ fn onboardingProjectedRowIndex(view: auth_runtime.PickerView, row_index: u16, ro
             break;
         }
     }
-    return 17;
+    return 19;
 }
 
 fn composeOnboardingPickerRow(
@@ -385,6 +421,8 @@ fn composeOnboardingPickerRow(
         9 => 1,
         10 => 2,
         11 => 3,
+        12 => 4,
+        13 => 5,
         else => null,
     };
     if (maybe_choice_index) |choice_index| {
@@ -409,18 +447,28 @@ fn composeOnboardingPickerRow(
         2 => "   fx can access AI models with an account, subscription, or API key.",
         3 => "   Choose a sign-in option below, or add your own API key.",
         4 => "",
-        5 => "   You can change this anytime with /setup.",
+        5 => "   You can change this anytime with /provider.",
         6 => "",
         7 => "   Get started",
-        12 => if (display_width.visibleWidthIgnoringAnsi(onboarding_note_link) <= width) onboarding_note_link else onboarding_note,
-        13, 14 => "",
-        15 => "   esc to set up later · explore all commands with /help",
-        16, 17 => "",
+        14 => if (display_width.visibleWidthIgnoringAnsi(onboarding_note_link) <= width) onboarding_note_link else onboarding_note,
+        15, 16 => "",
+        17 => "   esc to set up later · explore all commands with /help",
+        18, 19 => "",
         else => "",
     };
     try row_text.appendClipped(alloc, &row, label, width);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
+}
+
+fn vercelOpenLabel(buf: []u8, url: []const u8, width: u16) ?[]const u8 {
+    if (!text_utils.isLinkTarget(url)) return null;
+    const label = std.mem.print(
+        buf,
+        "   Open   \x1b]8;id=fx-vercel-auth;{s}\x1b\\\x1b[4mAuthorize with Vercel\x1b[24m\x1b]8;;\x1b\\",
+        .{url},
+    ) catch return null;
+    return if (display_width.visibleWidthIgnoringAnsi(label) <= width) label else null;
 }
 
 fn composeSignInPickerRow(
@@ -437,7 +485,9 @@ fn composeSignInPickerRow(
     if (width == 0) return row;
     const accepts_manual_code = snapshot.accepts_manual_code;
 
-    const subscription_source = source == .chatgpt_subscription or source == .grok_subscription;
+    const subscription_source = source == .chatgpt_subscription or
+        source == .grok_subscription or
+        source == .google_subscription;
     if (subscription_source and row_index == 0) {
         try row.appendSlice(alloc, ui_render.dim_style);
         const value_col = detailValueColumn(width);
@@ -455,7 +505,12 @@ fn composeSignInPickerRow(
         try row_text.appendSingleLineEllipsized(
             alloc,
             &row,
-            if (source == .chatgpt_subscription) "Sign in with Codex" else "Sign in with Grok",
+            switch (source) {
+                .chatgpt_subscription => "Sign in with Codex",
+                .grok_subscription => "Sign in with Grok",
+                .google_subscription => "Sign in with Google (AI Ultra)",
+                else => unreachable,
+            },
             value_col,
         );
         if (status_col < width) {
@@ -480,17 +535,24 @@ fn composeSignInPickerRow(
         if (remaining > 0) {
             try row.appendSlice(
                 alloc,
-                if (source == .chatgpt_subscription)
-                    "\x1b]8;id=fx-codex-auth;"
-                else
-                    "\x1b]8;id=fx-grok-auth;",
+                switch (source) {
+                    .chatgpt_subscription => "\x1b]8;id=fx-codex-auth;",
+                    .grok_subscription => "\x1b]8;id=fx-grok-auth;",
+                    .google_subscription => "\x1b]8;id=fx-google-auth;",
+                    else => unreachable,
+                },
             );
             try row.appendSlice(alloc, snapshot.verification_uri);
             try row.appendSlice(alloc, "\x1b\\\x1b[4m");
             try row_text.appendClipped(
                 alloc,
                 &row,
-                if (source == .chatgpt_subscription) "Authorize with Codex" else "Authorize with Grok",
+                switch (source) {
+                    .chatgpt_subscription => "Authorize with Codex",
+                    .grok_subscription => "Authorize with Grok",
+                    .google_subscription => "Continue with Google",
+                    else => unreachable,
+                },
                 remaining,
             );
             try row.appendSlice(alloc, "\x1b[24m\x1b]8;;\x1b\\");
@@ -499,13 +561,16 @@ fn composeSignInPickerRow(
         return row;
     }
 
-    if (source == .grok_subscription and !manual_code_visible) {
+    if ((source == .grok_subscription or source == .google_subscription) and !manual_code_visible) {
         try row.appendSlice(alloc, ui_render.dim_style);
         if (row_index == 3) {
             try row_text.appendClipped(
                 alloc,
                 &row,
-                "  Browser didn't return? press tab to enter a code",
+                if (source == .google_subscription)
+                    "  Browser didn't return? press tab to paste the callback URL"
+                else
+                    "  Browser didn't return? press tab to enter a code",
                 width,
             );
         }
@@ -521,18 +586,29 @@ fn composeSignInPickerRow(
         else
             ui_render.dim_style,
     );
-    if (source == .grok_subscription and manual_code_visible and row_index == 4) {
-        try row_text.appendClipped(alloc, &row, "  Paste the code shown by xAI", width);
+    if ((source == .grok_subscription or source == .google_subscription) and manual_code_visible and row_index == 4) {
+        try row_text.appendClipped(
+            alloc,
+            &row,
+            if (source == .google_subscription)
+                "  Paste the full callback URL from your browser"
+            else
+                "  Paste the code shown by xAI",
+            width,
+        );
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
-    if (source == .grok_subscription and manual_code_visible and row_index == 5) {
+    if ((source == .grok_subscription or source == .google_subscription) and manual_code_visible and row_index == 5) {
         const prefix = "  ┃ ";
         try row_text.appendClipped(alloc, &row, prefix, width);
         const used: u16 = @intCast(@min(display_width.visibleWidth(prefix), width));
         if (manual_code_mask_count == 0) {
             try row.appendSlice(alloc, ui_render.dim_style);
-            const placeholder = "Paste or type the code";
+            const placeholder = if (source == .google_subscription)
+                "Paste the full callback URL (http://127.0.0.1:...)"
+            else
+                "Paste or type the code";
             try row_text.appendClipped(alloc, &row, placeholder, width -| used);
         } else {
             const visible_mask_count = @min(manual_code_mask_count, width -| used);
@@ -541,7 +617,7 @@ fn composeSignInPickerRow(
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
-    if (source == .grok_subscription and manual_code_visible and row_index == 6) {
+    if ((source == .grok_subscription or source == .google_subscription) and manual_code_visible and row_index == 6) {
         try row.appendSlice(alloc, ui_render.reset_style);
         return row;
     }
@@ -551,10 +627,12 @@ fn composeSignInPickerRow(
             "   Sign in with Codex"
         else if (source == .grok_subscription)
             "   Sign in with Grok"
+        else if (source == .google_subscription)
+            "   Sign in with Google (AI Ultra)"
         else
             "   Sign in with Vercel",
         1, 4 => "",
-        2 => std.mem.print(
+        2 => if (snapshot.preparing) "" else vercelOpenLabel(&label_buf, snapshot.verification_uri, width) orelse std.mem.print(
             &label_buf,
             "   Open   {s}",
             .{snapshot.verification_uri},
@@ -562,6 +640,8 @@ fn composeSignInPickerRow(
             "   Open the Codex authorization page"
         else if (source == .grok_subscription)
             "   Open the Grok authorization page"
+        else if (source == .google_subscription)
+            "   Open the Google authorization page"
         else
             "   Open the Vercel device authorization page",
         3 => if (snapshot.user_code.len == 0)
@@ -572,7 +652,7 @@ fn composeSignInPickerRow(
                 "   Code   {s}",
                 .{snapshot.user_code},
             ) catch "   Code unavailable",
-        5 => switch (snapshot.state) {
+        5 => if (snapshot.preparing) "   Preparing sign-in…" else switch (snapshot.state) {
             .idle => "   Preparing sign-in…",
             .polling => "   Waiting for authorization…",
             .succeeded => "   Authorization complete",
@@ -592,7 +672,7 @@ fn composeSignInPickerRow(
 
 fn composeApiKeyPickerRow(
     alloc: Allocator,
-    mask_count: usize,
+    view: auth_runtime.PickerView,
     row_index: u16,
     width: u16,
 ) !std.ArrayList(u8) {
@@ -605,14 +685,22 @@ fn composeApiKeyPickerRow(
     else
         ui_render.dim_style);
     switch (row_index) {
-        0 => try row_text.appendClipped(alloc, &row, "   Paste your AI Gateway API key", width),
+        0 => try row_text.appendClipped(
+            alloc,
+            &row,
+            if (view.api_key_target == .google)
+                "   Paste your Gemini API key"
+            else
+                "   Paste your AI Gateway API key",
+            width,
+        ),
         1 => {
             try row_text.appendClipped(alloc, &row, "   ┃ ", width);
-            if (mask_count == 0) {
+            if (view.api_key_mask_count == 0) {
                 try row.appendSlice(alloc, ui_render.dim_style);
                 try row_text.appendClipped(alloc, &row, "Paste or type a key", width -| 5);
             } else {
-                for (0..@min(mask_count, width -| 5)) |_| try row.appendSlice(alloc, "•");
+                for (0..@min(view.api_key_mask_count, width -| 5)) |_| try row.appendSlice(alloc, "•");
             }
         },
         2 => try row_text.appendClipped(alloc, &row, "   enter saves · esc cancels", width),
@@ -621,7 +709,7 @@ fn composeApiKeyPickerRow(
             const label = std.mem.print(
                 &label_buf,
                 "   Saves to {s}",
-                .{credentials.stored_key_backend_label},
+                .{view.api_key_backend_label},
             ) catch "   Saves to configured credential store";
             try row_text.appendClipped(alloc, &row, label, width);
         },
@@ -638,13 +726,8 @@ pub fn activeListPickerReservedRows(terminal_rows: u16, input_extra: u16, banner
     return @min(input_presentation.max_model_picker_rows, available_rows);
 }
 
-/// The @ file picker grows past the list picker's six rows when the terminal
-/// has room, because the file a user wants is often just below row 6.
 const max_file_picker_rows: u16 = 10;
 
-/// The @ file picker keeps the list picker's height, and grows up to
-/// `max_file_picker_rows` while at least five transcript rows stay visible
-/// above it.
 pub fn filePickerReservedRows(terminal_rows: u16, input_extra: u16, banner_rows: u16) u16 {
     const fixed_rows: u16 = 5 +| input_extra +| banner_rows;
     const minimum_transcript_rows: u16 = 5;
@@ -652,8 +735,6 @@ pub fn filePickerReservedRows(terminal_rows: u16, input_extra: u16, banner_rows:
     return @max(activeListPickerReservedRows(terminal_rows, input_extra, banner_rows), grown);
 }
 
-/// File rows in a file picker of `picker_rows` rows; a status line, when
-/// shown, takes the first row.
 pub fn filePickerItemRows(picker_rows: u16, has_status: bool) u16 {
     return picker_rows -| @intFromBool(has_status and picker_rows > 1);
 }
@@ -663,7 +744,14 @@ pub fn authPickerReservedRows(view: auth_runtime.PickerView, terminal_rows: u16,
         const available_rows = terminal_rows -| (5 +| input_extra +| banner_rows);
         return @min(authPickerRowCount(view), @max(available_rows, 1));
     }
-    return @min(authPickerRowCount(view), activeListPickerReservedRows(terminal_rows, input_extra, banner_rows));
+    const list_budget = activeListPickerReservedRows(terminal_rows, input_extra, banner_rows);
+    const detail_len = view.selectedDetailLines().len;
+    if (detail_len > 0) {
+        const available_rows = terminal_rows -| (5 +| input_extra +| banner_rows);
+        const desired_budget = list_budget +| @as(u16, @intCast(1 + detail_len));
+        return @min(authPickerRowCount(view), @max(@min(desired_budget, available_rows), 1));
+    }
+    return @min(authPickerRowCount(view), list_budget);
 }
 
 pub const PickerWindow = list_window.Window;
@@ -797,10 +885,19 @@ pub noinline fn composePickerOptionRow(
     selected: bool,
     width: u16,
 ) !std.ArrayList(u8) {
-    return composePickerOptionRowAnnotated(alloc, kind, start_col, item, "", selected, width);
+    return composePickerOptionRowAnnotated(alloc, kind, start_col, item, "", 0, selected, width);
 }
 
 const picker_annotation_separator = " · ";
+
+pub fn annotatedLabelColumnWidth(items: []const []const u8, annotations: []const []const u8) usize {
+    var widest: usize = 0;
+    for (items, 0..) |item, i| {
+        if (i >= annotations.len or annotations[i].len == 0) continue;
+        widest = @max(widest, display_width.visibleWidth(item));
+    }
+    return widest;
+}
 
 pub noinline fn composePickerOptionRowAnnotated(
     alloc: Allocator,
@@ -808,6 +905,7 @@ pub noinline fn composePickerOptionRowAnnotated(
     start_col: u16,
     item: []const u8,
     annotation: []const u8,
+    label_column_width: usize,
     selected: bool,
     width: u16,
 ) !std.ArrayList(u8) {
@@ -816,30 +914,49 @@ pub noinline fn composePickerOptionRowAnnotated(
     if (width_usize == 0 or start_col == 0 or start_col > width) return row;
 
     if (start_col > 1) try row_text.appendAbsoluteColumn(alloc, &row, start_col);
-    // Model, provider, and model-catalog pickers signal selection by
-    // brightness alone, like the question panel; other pickers keep the filled row.
     const selected_style = switch (kind) {
-        .model_stage, .provider_stage, .models => ui_render.selected_completion_style,
-        .file, .slash, .skills, .help, .settings, .sessions, .fork, .mcp, .auth => ui_render.approval_button_inactive_style,
+        .model_stage, .copy_stage, .provider_stage, .models, .effort, .usage => ui_render.selected_completion_style,
+        .file, .slash, .skills, .help, .settings, .sessions, .fork, .agents, .mcp, .auth => ui_render.approval_button_inactive_style,
     };
     const base_style = if (selected) selected_style else ui_render.dim_style;
     const available = width_usize - @as(usize, start_col - 1);
+    const item_width = display_width.visibleWidth(item);
     const annotation_width = if (annotation.len == 0)
         0
     else
         display_width.visibleWidth(picker_annotation_separator) + display_width.visibleWidth(annotation);
+    const padded_label_width = @max(item_width, label_column_width);
     const show_annotation = annotation_width > 0 and
-        available >= display_width.visibleWidth(item) + annotation_width;
-    const label_width = if (show_annotation) available - annotation_width else available;
+        available >= padded_label_width + annotation_width;
+    const label_clip_width = if (show_annotation) item_width else available;
 
     try row.appendSlice(alloc, base_style);
-    try row_text.appendClipped(alloc, &row, item, @intCast(label_width));
+    try row_text.appendClipped(alloc, &row, item, @intCast(label_clip_width));
     if (show_annotation) {
+        try row.appendNTimes(alloc, ' ', padded_label_width - item_width);
         try row.appendSlice(alloc, ui_render.reset_style);
         try row.appendSlice(alloc, ui_render.dim_style);
         try row.appendSlice(alloc, picker_annotation_separator);
         try row.appendSlice(alloc, annotation);
     }
+    try row.appendSlice(alloc, ui_render.reset_style);
+    return row;
+}
+
+pub noinline fn composePickerDetailRow(
+    alloc: Allocator,
+    start_col: u16,
+    detail: []const u8,
+    width: u16,
+) !std.ArrayList(u8) {
+    var row: std.ArrayList(u8) = .empty;
+    errdefer row.deinit(alloc);
+    const width_usize: usize = width;
+    if (width_usize == 0 or start_col == 0 or start_col > width) return row;
+
+    if (start_col > 1) try row_text.appendAbsoluteColumn(alloc, &row, start_col);
+    try row.appendSlice(alloc, ui_render.dim_style);
+    try row_text.appendTerminalSafeSingleLine(alloc, &row, detail, width_usize - @as(usize, start_col - 1));
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
@@ -909,14 +1026,16 @@ pub fn composePickerStatusRowWithProvider(
             .effort => "no matching effort",
             .fast => "no matching mode",
         },
+        .copy_stage => if (failed) "copy targets changed or unavailable; edit to refresh" else "no matching copy targets",
         .provider_stage => switch (provider_stage) {
             .provider => "no matching providers",
             .method => "no matching sign-in methods",
-            .team => if (loading) "loading teams..." else if (failed) "unable to load teams" else "no matching teams",
+            .team => if (loading) auth_runtime.team_list_loading_label else if (failed) "unable to load teams" else "no matching teams",
             .key_source => "no matching key sources",
             .api_key => "",
         },
         .models => "no models available",
+        .effort => "no reasoning effort levels",
         .file => if (loading)
             "indexing files..."
         else if (failed)
@@ -929,7 +1048,9 @@ pub fn composePickerStatusRowWithProvider(
         .settings => "no matching settings",
         .sessions => "no matching sessions",
         .fork => "nothing to fork yet",
+        .agents => "no fx instances open",
         .mcp => "no MCP items available",
+        .usage => usage_presentation.no_matching_models_text,
         .auth => "authentication actions unavailable",
     };
 
@@ -1135,11 +1256,7 @@ pub fn prepareSlashMenu(
     };
     errdefer prepared.deinit(alloc);
 
-    if (command_specs.argCompletionAnchor(prefix) != 0 or
-        prefix.len == 0 or prefix[0] != '/' or skills.len == 0)
-    {
-        return prepared;
-    }
+    if (!slashMenuListsSkills(registry, prefix) or skills.len == 0) return prepared;
 
     try prepared.skill_matches.resize(alloc, skills.len);
     const written = skill_runtime.fillSkillMenuRangeAtQuery(
@@ -1155,9 +1272,15 @@ pub fn prepareSlashMenu(
 
 pub fn mixedSlashCompletionCount(registry: command_specs.SlashRegistry, prefix: []const u8, skills: []const skill_runtime.Skill) usize {
     const command_count = command_specs.slashCompletionCount(registry, prefix);
-    if (command_specs.argCompletionAnchor(prefix) != 0) return command_count;
-    if (prefix.len == 0 or prefix[0] != '/') return command_count;
+    if (!slashMenuListsSkills(registry, prefix)) return command_count;
     return command_count + skill_runtime.skillMenuFilterQueryCount(skills, .all, prefix[1..]);
+}
+
+fn slashMenuListsSkills(registry: command_specs.SlashRegistry, prefix: []const u8) bool {
+    if (prefix.len == 0 or prefix[0] != '/') return false;
+    if (command_specs.argCompletionAnchor(prefix) != 0) return false;
+    const command_end = std.mem.findAny(u8, prefix, " \t\r\n") orelse return true;
+    return registry.lookup(prefix[0..command_end]) == null;
 }
 
 pub fn mixedSlashCompletionIsSkill(registry: command_specs.SlashRegistry, prefix: []const u8, skills: []const skill_runtime.Skill, n: usize) bool {
@@ -1199,8 +1322,7 @@ pub fn mixedSlashCompletionCommandColumnWidth(
 fn mixedSlashCompletionEntry(registry: command_specs.SlashRegistry, prefix: []const u8, skills: []const skill_runtime.Skill, n: usize) ?MixedSlashCompletionEntry {
     const command_count = command_specs.slashCompletionCount(registry, prefix);
     if (n < command_count) return .{ .command = n };
-    if (command_specs.argCompletionAnchor(prefix) != 0) return null;
-    if (prefix.len == 0 or prefix[0] != '/') return null;
+    if (!slashMenuListsSkills(registry, prefix)) return null;
     const skill = skill_runtime.skillMenuSkillAtQuery(skills, .all, prefix[1..], n - command_count) orelse return null;
     return .{ .skill = skill };
 }
@@ -1282,7 +1404,7 @@ fn slashMenuRowContent(
         .skill => |skill| .{
             .label = skill.name,
             .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillSourceShortLabel(skill.source) else "",
+            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill) else "",
         },
     };
 }
@@ -1304,7 +1426,7 @@ fn preparedSlashMenuRowContent(
         .skill => |skill| .{
             .label = skill.name,
             .description = skill.description,
-            .metadata = if (include_metadata) skill_runtime.skillSourceShortLabel(skill.source) else "",
+            .metadata = if (include_metadata) skill_runtime.skillShortLabel(skill.*) else "",
         },
     };
 }
@@ -1380,8 +1502,6 @@ fn composeSlashMenuRow(
     errdefer row.deinit(alloc);
     if (width == 0) return row;
 
-    // Selection is signaled by brightness alone (like the model picker); no
-    // caret marker. The two-column indent stays fixed so rows stay aligned.
     try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
     try row.appendSlice(alloc, "  ");
 
@@ -1462,7 +1582,8 @@ pub fn composeSlashCompletionOptionRow(
     }
 
     if (description.len > 0 and before_label_width + visible < width_usize) {
-        try row.appendSlice(alloc, ui_render.dim_style);
+        const select_description = selected and command_specs.nthSlashCompletionSelectsDescription(registry, prefix, match_idx);
+        try row.appendSlice(alloc, if (select_description) ui_render.selected_completion_style else ui_render.dim_style);
         const desc_remaining: u16 = @intCast(width_usize - before_label_width - visible);
         try row_text.appendClipped(alloc, &row, description, desc_remaining);
         try row.appendSlice(alloc, ui_render.reset_style);
@@ -1516,7 +1637,7 @@ fn composeSkillCompletionOptionRow(
         try row.append(alloc, ' ');
     }
 
-    const source = skill_runtime.skillSourceShortLabel(skill.source);
+    const source = skill_runtime.skillShortLabel(skill);
     if (before_label_width + visible < width_usize) {
         try row.appendSlice(alloc, ui_render.dim_style);
         const desc_remaining: u16 = @intCast(width_usize - before_label_width - visible);
@@ -1575,7 +1696,6 @@ test "file picker grows to ten rows while five transcript rows stay visible" {
     try std.testing.expectEqual(@as(u16, 10), filePickerReservedRows(40, 0, 0));
     try std.testing.expectEqual(@as(u16, 10), filePickerReservedRows(24, 0, 0));
     try std.testing.expectEqual(@as(u16, 8), filePickerReservedRows(18, 0, 0));
-    // Short terminals keep the list picker's height.
     try std.testing.expectEqual(@as(u16, 6), filePickerReservedRows(16, 0, 0));
     try std.testing.expectEqual(@as(u16, 6), filePickerReservedRows(12, 0, 0));
     try std.testing.expectEqual(@as(u16, 1), filePickerReservedRows(6, 0, 0));
@@ -2139,6 +2259,99 @@ test "typed file picker tiny directory row retains kind identity" {
     try std.testing.expect(std.mem.find(u8, row.items, "/") != null);
 }
 
+fn stripEscapesForTest(alloc: Allocator, text: []const u8) !std.ArrayList(u8) {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var i: usize = 0;
+    while (i < text.len) {
+        if (text[i] == 0x1b) {
+            i = display_width.ansiSequenceEnd(text, i);
+            continue;
+        }
+        try out.append(alloc, text[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn separatorColumnForTest(text: []const u8) ?usize {
+    const index = std.mem.find(u8, text, picker_annotation_separator) orelse return null;
+    return display_width.visibleWidth(text[0..index]);
+}
+
+test "annotated picker rows align their separators to the widest labeled row" {
+    const alloc = std.testing.allocator;
+    const items = [_][]const u8{ "plan", "api-key" };
+    const annotations = [_][]const u8{ "Sign in with Google (AI Ultra)", "Gemini API key" };
+    const label_column = annotatedLabelColumnWidth(&items, &annotations);
+    try std.testing.expectEqual(@as(usize, 7), label_column);
+
+    var plan_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[0], annotations[0], label_column, false, 80);
+    defer plan_row.deinit(alloc);
+    var api_key_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[1], annotations[1], label_column, false, 80);
+    defer api_key_row.deinit(alloc);
+
+    var plan_text = try stripEscapesForTest(alloc, plan_row.items);
+    defer plan_text.deinit(alloc);
+    var api_key_text = try stripEscapesForTest(alloc, api_key_row.items);
+    defer api_key_text.deinit(alloc);
+
+    try std.testing.expectEqualStrings("plan    · Sign in with Google (AI Ultra)", plan_text.items);
+    try std.testing.expectEqualStrings("api-key · Gemini API key", api_key_text.items);
+    try std.testing.expectEqual(@as(?usize, 7), separatorColumnForTest(plan_text.items));
+    try std.testing.expectEqual(separatorColumnForTest(plan_text.items), separatorColumnForTest(api_key_text.items));
+}
+
+test "annotated picker separators align by visible width for wide labels" {
+    const alloc = std.testing.allocator;
+    const items = [_][]const u8{ "設定", "api-key" };
+    const annotations = [_][]const u8{ "Sign in", "Gemini API key" };
+    const label_column = annotatedLabelColumnWidth(&items, &annotations);
+    try std.testing.expectEqual(@as(usize, 7), label_column);
+
+    var wide_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[0], annotations[0], label_column, false, 80);
+    defer wide_row.deinit(alloc);
+    var ascii_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[1], annotations[1], label_column, false, 80);
+    defer ascii_row.deinit(alloc);
+
+    var wide_text = try stripEscapesForTest(alloc, wide_row.items);
+    defer wide_text.deinit(alloc);
+    var ascii_text = try stripEscapesForTest(alloc, ascii_row.items);
+    defer ascii_text.deinit(alloc);
+
+    try std.testing.expectEqualStrings("設定    · Sign in", wide_text.items);
+    try std.testing.expectEqualStrings("api-key · Gemini API key", ascii_text.items);
+    try std.testing.expectEqual(@as(?usize, 7), separatorColumnForTest(wide_text.items));
+    try std.testing.expectEqual(separatorColumnForTest(wide_text.items), separatorColumnForTest(ascii_text.items));
+}
+
+test "annotated picker row clips its label and drops the annotation when narrow" {
+    const alloc = std.testing.allocator;
+    const items = [_][]const u8{ "plan", "api-key" };
+    const annotations = [_][]const u8{ "Sign in with Google (AI Ultra)", "Gemini API key" };
+    const label_column = annotatedLabelColumnWidth(&items, &annotations);
+
+    var plan_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[0], annotations[0], label_column, false, 5);
+    defer plan_row.deinit(alloc);
+    var api_key_row = try composePickerOptionRowAnnotated(alloc, .provider_stage, 1, items[1], annotations[1], label_column, false, 5);
+    defer api_key_row.deinit(alloc);
+
+    var plan_text = try stripEscapesForTest(alloc, plan_row.items);
+    defer plan_text.deinit(alloc);
+    var api_key_text = try stripEscapesForTest(alloc, api_key_row.items);
+    defer api_key_text.deinit(alloc);
+
+    try std.testing.expectEqualStrings("plan", plan_text.items);
+    try std.testing.expectEqualStrings("api-k", api_key_text.items);
+    try std.testing.expectEqual(@as(?usize, null), separatorColumnForTest(api_key_text.items));
+}
+
+test "annotated picker label column ignores rows without an annotation" {
+    const items = [_][]const u8{ "a-very-long-unannotated-label", "plan", "api-key" };
+    const annotations = [_][]const u8{ "", "Sign in with Google (AI Ultra)", "" };
+    try std.testing.expectEqual(@as(usize, 4), annotatedLabelColumnWidth(&items, &annotations));
+}
+
 test "compose model picker rows render raw catalog model ids" {
     var codex = try composePickerOptionRow(std.testing.allocator, .model_stage, 1, "gpt-5.4", true, 80);
     defer codex.deinit(std.testing.allocator);
@@ -2157,6 +2370,17 @@ test "compose model picker status row aligns to active token" {
     try std.testing.expect(std.mem.find(u8, row.items, "no matching mode") != null);
 }
 
+test "model picker status row says loading over a failure while a retry runs" {
+    var loading = try composePickerStatusRow(std.testing.allocator, .model_stage, .model, true, true, 1, 60);
+    defer loading.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, loading.items, "loading models...") != null);
+    try std.testing.expect(std.mem.find(u8, loading.items, "unable to load models") == null);
+
+    var failed = try composePickerStatusRow(std.testing.allocator, .model_stage, .model, false, true, 1, 60);
+    defer failed.deinit(std.testing.allocator);
+    try std.testing.expect(std.mem.find(u8, failed.items, "unable to load models") != null);
+}
+
 test "auth onboarding composes the welcome copy and setup choices" {
     const alloc = std.testing.allocator;
     const view = auth_runtime.PickerView{
@@ -2167,7 +2391,7 @@ test "auth onboarding composes the welcome copy and setup choices" {
         .include_skip = true,
     };
 
-    try std.testing.expectEqual(@as(u16, 18), authPickerRowCount(view));
+    try std.testing.expectEqual(@as(u16, 20), authPickerRowCount(view));
     var screen: std.ArrayList(u8) = .empty;
     defer screen.deinit(alloc);
     for (0..authPickerRowCount(view)) |row_index| {
@@ -2179,10 +2403,11 @@ test "auth onboarding composes the welcome copy and setup choices" {
 
     try std.testing.expect(std.mem.find(u8, screen.items, "Welcome to fx") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "fx can access AI models with an account, subscription, or API key") != null);
-    try std.testing.expect(std.mem.find(u8, screen.items, "You can change this anytime with /setup.") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "You can change this anytime with /provider.") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "⚠︎ Note: fx is experimental and defaults to auto mode. \x1b]8;id=fx-onboarding;https://fx.sh/docs/stability\x1b\\\x1b[4mLearn more\x1b[24m\x1b]8;;\x1b\\") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Learn more: https://") == null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Sign in with Vercel") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Gemini API key") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Add an API key") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "esc to set up later · explore all commands with /help") != null);
 
@@ -2198,19 +2423,27 @@ test "auth onboarding composes the welcome copy and setup choices" {
     defer selected_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, selected_row.items, "› Sign in with Vercel") != null);
 
-    var chatgpt_row = try composeAuthPickerRow(alloc, view, 9, authPickerRowCount(view), 100);
+    var google_plan_row = try composeAuthPickerRow(alloc, view, 9, authPickerRowCount(view), 100);
+    defer google_plan_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, google_plan_row.items, "Sign in with Google (AI Ultra)") != null);
+
+    var gemini_row = try composeAuthPickerRow(alloc, view, 10, authPickerRowCount(view), 100);
+    defer gemini_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, gemini_row.items, "Gemini API key") != null);
+
+    var chatgpt_row = try composeAuthPickerRow(alloc, view, 11, authPickerRowCount(view), 100);
     defer chatgpt_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, chatgpt_row.items, "Sign in with Codex") != null);
 
-    var grok_row = try composeAuthPickerRow(alloc, view, 10, authPickerRowCount(view), 100);
+    var grok_row = try composeAuthPickerRow(alloc, view, 12, authPickerRowCount(view), 100);
     defer grok_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, grok_row.items, "Sign in with Grok") != null);
 
-    var unselected_row = try composeAuthPickerRow(alloc, view, 11, authPickerRowCount(view), 100);
+    var unselected_row = try composeAuthPickerRow(alloc, view, 13, authPickerRowCount(view), 100);
     defer unselected_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, unselected_row.items, "Add an API key") != null);
 
-    var narrow_note = try composeAuthPickerRow(alloc, view, 12, authPickerRowCount(view), 58);
+    var narrow_note = try composeAuthPickerRow(alloc, view, 14, authPickerRowCount(view), 58);
     defer narrow_note.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, narrow_note.items, "https://fx.sh/docs/stability") == null);
 
@@ -2224,7 +2457,7 @@ test "auth onboarding composes the welcome copy and setup choices" {
     }
     try std.testing.expect(std.mem.find(u8, compact_screen.items, "Sign in with Vercel") != null);
     try std.testing.expect(std.mem.find(u8, compact_screen.items, "Add an API key") != null);
-    try std.testing.expect(std.mem.find(u8, compact_screen.items, "Sign in with Codex") != null);
+    try std.testing.expect(std.mem.find(u8, compact_screen.items, "Sign in with Google (AI Ultra)") != null);
     try std.testing.expect(std.mem.find(u8, screen.items, "Sign in with Grok") != null);
 }
 
@@ -2328,6 +2561,38 @@ test "compact auth picker keeps the selected hub action visible" {
     try std.testing.expect(std.mem.find(u8, row.items, "Credential source") != null);
 }
 
+test "setup connections shows linked Google plan email, sign-out actions, and manage access link" {
+    const alloc = std.testing.allocator;
+    const view = auth_runtime.PickerView{
+        .active = true,
+        .available_sources = auth_runtime.SourceSet.initOne(.google_subscription),
+        .selected_choice = .{ .action = .google_login },
+        .active_source = .google_subscription,
+        .active_provider = .google,
+        .include_skip = false,
+        .stage = .connections,
+        .google_plan_label = "Google AI Ultra plan · dev@example.com",
+    };
+
+    const row_count = authPickerReservedRows(view, 30, 0, 0);
+    try std.testing.expectEqual(@as(u16, 10), row_count);
+
+    var screen: std.ArrayList(u8) = .empty;
+    defer screen.deinit(alloc);
+    for (0..row_count) |row_index| {
+        var row = try composeAuthPickerRow(alloc, view, @intCast(row_index), row_count, 100);
+        defer row.deinit(alloc);
+        try screen.appendSlice(alloc, row.items);
+        try screen.append(alloc, '\n');
+    }
+
+    try std.testing.expect(std.mem.find(u8, screen.items, "Google AI Ultra plan · dev@example.com") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "connected") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Sign out on this device: /logout google") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Disconnect Google Account: /logout google --disconnect") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Manage access: https://myaccount.google.com/connections") != null);
+}
+
 test "auth picker renders the staged switch and disabled team screens" {
     const alloc = std.testing.allocator;
 
@@ -2341,7 +2606,12 @@ test "auth picker renders the staged switch and disabled team screens" {
         .stage = .provider,
     };
     const provider_rows = authPickerRowCount(provider_view);
-    try std.testing.expectEqual(@as(u16, 5), provider_rows);
+    try std.testing.expectEqual(@as(u16, 6), provider_rows);
+    var google_row = try composeAuthPickerRow(alloc, provider_view, 3, provider_rows, 80);
+    defer google_row.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, google_row.items, "Google") != null);
+    try std.testing.expect(std.mem.find(u8, google_row.items, "Gemini API key") == null);
+    try std.testing.expect(std.mem.find(u8, google_row.items, "available") != null);
     var provider_header = try composeAuthPickerRow(alloc, provider_view, 0, provider_rows, 80);
     defer provider_header.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, provider_header.items, ui_render.dim_style));
@@ -2449,6 +2719,24 @@ test "api key stage renders only a bounded mask and the configured backend label
     defer backend.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, backend.items, "Saves to") != null);
     try std.testing.expect(std.mem.find(u8, backend.items, credentials.stored_key_backend_label) != null);
+
+    const google_view = auth_runtime.PickerView{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+        .stage = .api_key,
+        .api_key_mask_count = 4,
+        .api_key_target = .google,
+        .api_key_backend_label = "profile file",
+    };
+    var google_title = try composeAuthPickerRow(alloc, google_view, 0, 4, 80);
+    defer google_title.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, google_title.items, "Paste your Gemini API key") != null);
+    var google_backend = try composeAuthPickerRow(alloc, google_view, 3, 4, 80);
+    defer google_backend.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, google_backend.items, "Saves to profile file") != null);
 }
 
 test "api key field reads as a text field rather than a selectable row" {
@@ -2505,13 +2793,46 @@ test "sign-in stage renders the complete device authorization screen" {
     }
     for ([_][]const u8{
         "Sign in with Vercel",
-        "Open   https://vercel.test/verify",
+        "Open   \x1b]8;id=fx-vercel-auth;https://vercel.test/verify\x1b\\\x1b[4mAuthorize with Vercel\x1b[24m\x1b]8;;\x1b\\",
         "Code   TEST-CODE",
         "Waiting for authorization",
         "enter reopens browser · esc cancels",
     }) |expected| {
         try std.testing.expect(std.mem.find(u8, screen.items, expected) != null);
     }
+    try std.testing.expect(std.mem.find(u8, screen.items, "Open   https://") == null);
+
+    var narrow = try composeAuthPickerRow(alloc, view, 2, 7, 24);
+    defer narrow.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, narrow.items, "Open   https://") != null);
+    try std.testing.expect(std.mem.find(u8, narrow.items, "\x1b]8;") == null);
+}
+
+test "sign-in stage shows a preparing flow without an empty device link" {
+    const alloc = std.testing.allocator;
+    const view = auth_runtime.PickerView{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+        .stage = .sign_in,
+        .sign_in = .{ .state = .polling, .preparing = true },
+    };
+
+    var screen: std.ArrayList(u8) = .empty;
+    defer screen.deinit(alloc);
+    for (0..authPickerRowCount(view)) |row_index| {
+        var row = try composeAuthPickerRow(alloc, view, @intCast(row_index), 7, 100);
+        defer row.deinit(alloc);
+        try screen.appendSlice(alloc, row.items);
+        try screen.append(alloc, '\n');
+    }
+    try std.testing.expect(std.mem.find(u8, screen.items, "Sign in with Vercel") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Preparing sign-in…") != null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Waiting for authorization") == null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Open") == null);
+    try std.testing.expect(std.mem.find(u8, screen.items, "Code") == null);
 }
 
 test "Codex sign-in stage renders a bounded clickable authorization action" {
@@ -2700,6 +3021,7 @@ test "compact subscription browser sign-in prioritizes the authorization action"
     }{
         .{ .source = .chatgpt_subscription, .label = "Authorize with Codex" },
         .{ .source = .grok_subscription, .label = "Authorize with Grok" },
+        .{ .source = .google_subscription, .label = "Continue with Google" },
     };
 
     for (cases) |case| {
@@ -2714,7 +3036,7 @@ test "compact subscription browser sign-in prioritizes the authorization action"
             .sign_in = .{
                 .state = .polling,
                 .verification_uri = "https://issuer.test/authorize",
-                .accepts_manual_code = case.source == .grok_subscription,
+                .accepts_manual_code = case.source == .grok_subscription or case.source == .google_subscription,
             },
         };
 
@@ -2780,4 +3102,64 @@ test "partially visible auth picker shows a source window without duplicates" {
     var scrolled_selected = try composeAuthPickerRow(alloc, scrolled_view, 3, 4, 80);
     defer scrolled_selected.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, scrolled_selected.items, credentials.sourceLabel(.stored_key)) != null);
+}
+
+test "Google sign-in renders browser and manual callback URL entry modes" {
+    const alloc = std.testing.allocator;
+    const url = "https://accounts.google.com/o/oauth2/v2/auth?state=s1";
+    const browser_view = auth_runtime.PickerView{
+        .active = true,
+        .available_sources = .empty,
+        .selected_choice = null,
+        .active_source = null,
+        .include_skip = false,
+        .stage = .sign_in,
+        .sign_in_source = .google_subscription,
+        .sign_in = .{
+            .state = .polling,
+            .verification_uri = url,
+            .accepts_manual_code = true,
+        },
+        .sign_in_code_visible = false,
+    };
+
+    try std.testing.expectEqual(@as(u16, 5), authPickerRowCount(browser_view));
+    var browser_grid = try composeAuthPickerTestGrid(alloc, browser_view, 80);
+    defer browser_grid.deinit();
+
+    var row: std.ArrayList(u8) = .empty;
+    defer row.deinit(alloc);
+    const expected_browser = [_][]const u8{
+        "Sign in with Google (AI Ultra)                        Waiting for authorization…",
+        "",
+        "  Open   Continue with Google",
+        "  Browser didn't return? press tab to paste the callback URL",
+        "",
+    };
+    for (expected_browser, 1..) |expected, row_index| {
+        row.clearRetainingCapacity();
+        try browser_grid.rowTextTrimmed(@intCast(row_index), &row);
+        try std.testing.expectEqualStrings(expected, row.items);
+    }
+
+    var manual_view = browser_view;
+    manual_view.sign_in_code_visible = true;
+    try std.testing.expectEqual(@as(u16, 7), authPickerRowCount(manual_view));
+    var manual_grid = try composeAuthPickerTestGrid(alloc, manual_view, 80);
+    defer manual_grid.deinit();
+
+    const expected_manual = [_][]const u8{
+        "Sign in with Google (AI Ultra)                        Waiting for authorization…",
+        "",
+        "  Open   Continue with Google",
+        "",
+        "  Paste the full callback URL from your browser",
+        "  ┃ Paste the full callback URL (http://127.0.0.1:...)",
+        "",
+    };
+    for (expected_manual, 1..) |expected, row_index| {
+        row.clearRetainingCapacity();
+        try manual_grid.rowTextTrimmed(@intCast(row_index), &row);
+        try std.testing.expectEqualStrings(expected, row.items);
+    }
 }

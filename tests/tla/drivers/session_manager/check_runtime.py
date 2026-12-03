@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-"""Strict runtime-trace checking of real fx sessions against the session manager
-trace wrappers in tests/tla/session_manager/trace/: each log's turns, its
-children's work, a fork's copied lines (ForkLog), and the processes' wiring."""
 import argparse
 from datetime import datetime, timezone
 import importlib
@@ -174,8 +171,6 @@ def read_regular(path):
 def verify(request, report):
     ids = request.get('sessionIds', [])
     required = request.get('requiredModels', ['turns', 'wiring'])
-    # A run that saved no session, such as a refused /fork, is judged by its
-    # wiring alone.
     if request.get('version') != 1 or (not ids and required != ['wiring']) or len(ids) != len(set(ids)) or not all(isinstance(s, str) and VALID_ID.fullmatch(s) for s in ids):
         raise ValueError('version 1 and unique safe sessionIds required, nonempty unless only wiring is')
     if not required or not set(required) <= {'turns', 'children', 'fork', 'wiring'} or len(required) != len(set(required)):
@@ -210,8 +205,6 @@ def verify(request, report):
     if not jar.is_file():
         raise RuntimeError(f'missing {jar} (set TLA2TOOLS_JAR)')
     executor = RetainedTLC(report, java, jar)
-    # The archives expose generator functions with a module-local executor.
-    # Bind that callback only in this new, single-threaded CLI process.
     saved.run_tlc = executor.run
     wiring.run_tlc = executor.run
     children_checked = forks_checked = 0
@@ -230,9 +223,9 @@ def verify(request, report):
                     children_checked += 1
                     checks.append({'kind': 'children', 'sessionId': sid, **executor.last})
             if 'fork' in required and lines[0].get('forked_from'):
-                copied, source = saved.fork_target(saved.read_lines(snapshot / sid / 'log.jsonl', raw=True), str(snapshot))
-                executor.expected = len(copied)
-                saved.check_fork(copied, source)
+                target = saved.fork_target(saved.read_lines(snapshot / sid / 'log.jsonl', raw=True), str(snapshot))
+                executor.expected = len(target[0])
+                saved.check_fork(*target)
                 forks_checked += 1
                 checks.append({'kind': 'fork', 'sessionId': sid, **executor.last})
         except (saved.Unreadable, KeyError, TypeError, ValueError) as error:

@@ -4,6 +4,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -36,6 +37,10 @@ pub fn makePersistedToolResult(
     errdefer if (tool_image_handle) |handle| alloc.free(handle);
     const tool_images = if (memory) |info| if (tool_image_handle == null) try types.dupeToolImages(alloc, info.tool_images) else try alloc.alloc(types.ToolImage, 0) else try alloc.alloc(types.ToolImage, 0);
     errdefer types.freeToolImages(alloc, tool_images);
+    const opened_record = try types.dupeOpenedRecord(alloc, if (memory) |info| info.opened_record else null);
+    errdefer types.freeOpenedRecord(alloc, opened_record);
+    const display_output = if (memory) |info| if (info.display_output) |value| try alloc.dupe(u8, value) else null else null;
+    errdefer if (display_output) |value| alloc.free(value);
     var result: types.PersistedToolResult = .{
         .tool_images = tool_images,
         .tool_image_handle = tool_image_handle,
@@ -54,6 +59,9 @@ pub fn makePersistedToolResult(
         .command_output_replay = command_output_replay,
         .command_process_presentation = if (memory) |info| info.command_process_presentation else null,
         .terminal_action_presentation = if (memory) |info| info.terminal_action_presentation else null,
+        .subagent_started = if (memory) |info| info.subagent_started else false,
+        .opened_record = opened_record,
+        .display_output = display_output,
     };
     if (memory) |info| {
         if (info.committed_file_presentation) |presentation| {
@@ -136,11 +144,8 @@ pub fn dupeCompletedPersistedToolCalls(
     return copy.toOwnedSlice(alloc);
 }
 
-/// Display-only projection: masks secret-shaped spans and returns an owned
-/// copy. Persisted history must use verbatim copies instead.
 pub fn maskTextForDisplay(alloc: Allocator, text: []const u8) ![]u8 {
-    const masked = text_utils.maskSecrets(alloc, text) catch
-        return error.OutOfMemory;
+    const masked = try text_utils.maskSecrets(alloc, text);
     if (masked.ptr == text.ptr) return alloc.dupe(u8, text);
     return @constCast(masked);
 }
@@ -186,6 +191,10 @@ fn dupeCommittedFilePresentation(
     else
         null;
     errdefer if (content_handle) |handle| alloc.free(handle);
+    const review_lines = if (presentation.review_lines) |rows|
+        try types.dupeCommittedFilePresentationLines(alloc, rows)
+    else
+        null;
     return .{
         .path = path,
         .kind = presentation.kind,
@@ -197,6 +206,7 @@ fn dupeCommittedFilePresentation(
         .after_content = after_content,
         .lifecycle_id = lifecycle_id,
         .content_handle = content_handle,
+        .review_lines = review_lines,
     };
 }
 
@@ -210,7 +220,10 @@ pub fn appendFileEvidenceForTool(
     const action = fileEvidenceActionForTool(call.name);
     if (action == .unknown) return;
 
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch return;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, call.arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return;
     const object = parsed.value.object;
@@ -283,6 +296,10 @@ const ChatMessageAdapter = struct {
         return value.role == .user and value.permission_feedback;
     }
 
+    fn isContextNote(value: Message) bool {
+        return value.role == .system and value.context_note;
+    }
+
     fn toolCalls(value: Message) []const ToolCall {
         return value.tool_calls;
     }
@@ -301,6 +318,10 @@ const ChatMessageAdapter = struct {
 
     fn toolResultMemory(value: Message) ?types.ToolResultMemory {
         return value.tool_result_memory;
+    }
+
+    fn toolResultCreatedAtMs(value: Message) ?i64 {
+        return value.tool_result_created_at_ms;
     }
 
     fn content(value: Message) ?[]const u8 {
@@ -334,6 +355,10 @@ const MessageAdapter = struct {
         return value.role == .user and value.permission_feedback;
     }
 
+    fn isContextNote(_: Message) bool {
+        return false;
+    }
+
     fn toolCalls(value: Message) []const ToolCall {
         return value.tool_calls;
     }
@@ -352,6 +377,10 @@ const MessageAdapter = struct {
 
     fn toolResultMemory(value: Message) ?types.ToolResultMemory {
         return value.tool_result_memory;
+    }
+
+    fn toolResultCreatedAtMs(_: Message) ?i64 {
+        return null;
     }
 
     fn content(value: Message) ?[]const u8 {
@@ -411,15 +440,16 @@ fn buildNormalExecutionMemory(
 
         var j = i + 1;
         var last_result_index: ?usize = null;
-        while (j < messages.len and Adapter.isTool(messages[j])) : (j += 1) {
+        while (j < messages.len and (Adapter.isTool(messages[j]) or Adapter.isContextNote(messages[j]))) : (j += 1) {
             const result_msg = messages[j];
+            if (Adapter.isContextNote(result_msg)) continue;
             const tool_call_id = Adapter.toolCallId(result_msg) orelse continue;
             const call = findToolCallById(tool_calls, tool_call_id) orelse continue;
             const output = Adapter.content(result_msg) orelse "";
             const status = Adapter.toolResultStatus(result_msg) orelse
                 return error.MissingToolResultStatus;
             const result_memory = Adapter.toolResultMemory(result_msg);
-            const record = try makePersistedToolResult(
+            var record = try makePersistedToolResult(
                 alloc,
                 tool_call_id,
                 Adapter.toolName(result_msg) orelse call.name,
@@ -427,6 +457,9 @@ fn buildNormalExecutionMemory(
                 output,
                 result_memory,
             );
+            if (Adapter.toolResultCreatedAtMs(result_msg)) |stamp| {
+                if (stamp > 0) record.created_at_ms = stamp;
+            }
             var owns_record = true;
             errdefer if (owns_record) {
                 freeTransientPersistedToolResult(alloc, record);
@@ -444,7 +477,7 @@ fn buildNormalExecutionMemory(
             );
         }
 
-        while (j < messages.len and Adapter.isUser(messages[j])) : (j += 1) {
+        while (j < messages.len and (Adapter.isUser(messages[j]) or Adapter.isContextNote(messages[j]))) : (j += 1) {
             const feedback_msg = messages[j];
             if (!Adapter.isPermissionFeedback(feedback_msg)) continue;
             const text = Adapter.content(feedback_msg) orelse
@@ -526,7 +559,6 @@ pub fn freeTransientToolExecutionStep(
     types.freePersistedToolResults(alloc, step.tool_results);
 }
 
-/// Caller owns the copy. Never bind signed metadata to incomplete history.
 pub fn dupeUnchangedProviderReplay(
     alloc: Allocator,
     replay: ?types.ProviderReplay,
@@ -570,6 +602,8 @@ pub fn freeTransientPersistedToolResult(
     if (result.command_output_replay) |replay| {
         types.freeCommandOutputReplay(alloc, replay);
     }
+    types.freeOpenedRecord(alloc, result.opened_record);
+    if (result.display_output) |value| alloc.free(value);
 }
 
 fn appendPersistedPermissionFeedback(
@@ -625,15 +659,15 @@ const ArgumentRedactionPolicy = struct {
     web_fetch: bool = false,
 };
 
-/// Client-facing display projection of tool-call arguments (ACP replay).
-/// Persisted history keeps arguments verbatim; only display surfaces mask.
 pub fn redactToolArgumentsJson(
     alloc: Allocator,
     tool_name: []const u8,
     arguments_json: []const u8,
-) ![]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch {
-        return maskTextForDisplay(alloc, arguments_json);
+) Allocator.Error![]u8 {
+    if (json_depth.exceedsDepth(arguments_json, json_depth.stringify_max_depth)) return maskTextForDisplay(alloc, arguments_json);
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return maskTextForDisplay(alloc, arguments_json),
     };
     defer parsed.deinit();
 
@@ -642,8 +676,10 @@ pub fn redactToolArgumentsJson(
     };
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false);
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    writeRedactedJsonValue(alloc, &out.writer, parsed.value, policy, false) catch |err| switch (err) {
+        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
 }
 
 fn writeRedactedJsonValue(
@@ -654,7 +690,7 @@ fn writeRedactedJsonValue(
     redact_value: bool,
 ) !void {
     if (redact_value) {
-        try std.json.Stringify.value("[REDACTED]", .{}, writer);
+        try text_utils.writeJsonCompact("[REDACTED]", writer);
         return;
     }
 
@@ -666,7 +702,7 @@ fn writeRedactedJsonValue(
             while (iter.next()) |entry| {
                 if (!first) try writer.writeByte(',');
                 first = false;
-                try std.json.Stringify.value(entry.key_ptr.*, .{}, writer);
+                try text_utils.writeJsonCompact(entry.key_ptr.*, writer);
                 try writer.writeByte(':');
                 if (policy.web_fetch and
                     std.mem.eql(u8, entry.key_ptr.*, "url") and
@@ -699,7 +735,7 @@ fn writeRedactedJsonValue(
             try writer.writeByte(']');
         },
         .string => |text| try writeMaskedJsonString(alloc, writer, text),
-        else => try std.json.Stringify.value(value, .{}, writer),
+        else => try text_utils.writeJsonCompact(value, writer),
     }
 }
 
@@ -708,9 +744,9 @@ fn writeMaskedJsonString(
     writer: *std.Io.Writer,
     text: []const u8,
 ) !void {
-    const masked = text_utils.maskSecrets(alloc, text) catch return error.OutOfMemory;
+    const masked = try text_utils.maskSecrets(alloc, text);
     defer if (masked.ptr != text.ptr) alloc.free(@constCast(masked));
-    try std.json.Stringify.value(masked, .{}, writer);
+    try text_utils.writeJsonCompact(masked, writer);
 }
 
 fn shouldRedactArgumentValue(key: []const u8) bool {
@@ -802,7 +838,7 @@ fn non_empty_string_field(object: std.json.ObjectMap, name: []const u8) ?[]const
     return value.string;
 }
 
-fn isMutationFileAction(action: types.FileEvidenceAction) bool {
+pub fn isMutationFileAction(action: types.FileEvidenceAction) bool {
     return switch (action) {
         .write, .edit => true,
         else => false,
@@ -810,9 +846,7 @@ fn isMutationFileAction(action: types.FileEvidenceAction) bool {
 }
 
 fn durableIdentifier(alloc: Allocator, value: []const u8) ![]u8 {
-    const masked = text_utils.maskSecrets(alloc, value) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-    };
+    const masked = try text_utils.maskSecrets(alloc, value);
     if (masked.ptr == value.ptr) return alloc.dupe(u8, value);
     defer alloc.free(@constCast(masked));
 
@@ -1003,6 +1037,151 @@ test "redactToolArgumentsJson redacts credential keys without hiding benign meta
     );
 }
 
+test "FXC-2231: redactToolArgumentsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+    const arguments_json =
+        \\{"url":"https://user:secret@example.com/path?token=abc","token":"secret-value-123456","count":7}
+    ;
+    const Sweep = struct {
+        fn run(alloc: Allocator, raw: []const u8) !void {
+            const redacted = try redactToolArgumentsJson(alloc, "web_fetch", raw);
+            defer alloc.free(redacted);
+            try std.testing.expect(std.mem.find(u8, redacted, "secret-value-123456") == null);
+            try std.testing.expect(std.mem.find(u8, redacted, "[REDACTED]") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{arguments_json});
+
+    const SingleFail = struct {
+        backing: Allocator,
+        alloc_index: usize = 0,
+        fail_index: usize,
+        failed: bool = false,
+
+        fn allocator(self: *@This()) Allocator {
+            return .{
+                .ptr = self,
+                .vtable = &.{
+                    .alloc = allocFn,
+                    .resize = resizeFn,
+                    .remap = remapFn,
+                    .free = freeFn,
+                },
+            };
+        }
+
+        fn allocFn(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.alloc_index;
+            self.alloc_index += 1;
+            if (idx == self.fail_index) {
+                self.failed = true;
+                return null;
+            }
+            return self.backing.rawAlloc(len, alignment, ra);
+        }
+
+        fn resizeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawResize(memory, alignment, new_len, ra);
+        }
+
+        fn remapFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return self.backing.rawRemap(memory, alignment, new_len, ra);
+        }
+
+        fn freeFn(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.backing.rawFree(memory, alignment, ra);
+        }
+    };
+
+    var count_probe = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = std.math.maxInt(usize) };
+    try Sweep.run(count_probe.allocator(), arguments_json);
+    for (0..count_probe.alloc_index) |fail_idx| {
+        var single = SingleFail{ .backing = testing_allocator.no_resize, .fail_index = fail_idx };
+        if (Sweep.run(single.allocator(), arguments_json)) |_| {
+            return error.SwallowedOutOfMemoryError;
+        } else |err| switch (err) {
+            error.OutOfMemory => try std.testing.expect(single.failed),
+            else => return err,
+        }
+    }
+
+    const malformed = try redactToolArgumentsJson(std.testing.allocator, "web_fetch", "{not json");
+    defer std.testing.allocator.free(malformed);
+    try std.testing.expectEqualStrings("{not json", malformed);
+}
+
+test "redactToolArgumentsJson masks arguments deeper than fx writes as text, without walking them" {
+    const alloc = std.testing.allocator;
+    const depth = json_depth.stringify_max_depth + 1;
+    const deep = text_utils.repeat("[ ", depth) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth);
+    const redacted = try redactToolArgumentsJson(alloc, "shell", deep);
+    defer alloc.free(redacted);
+    const want = try maskTextForDisplay(alloc, deep);
+    defer alloc.free(want);
+    try std.testing.expectEqualStrings(want, redacted);
+    try std.testing.expect(std.mem.find(u8, redacted, "FAKEVALUE55555") == null);
+    const shallow = text_utils.repeat("[ ", depth - 1) ++ "\"API_KEY=FAKEVALUE55555\"" ++ text_utils.repeat(" ]", depth - 1);
+    const walked = try redactToolArgumentsJson(alloc, "shell", shallow);
+    defer alloc.free(walked);
+    try std.testing.expect(std.mem.find(u8, walked, " ") == null);
+}
+
+fn fuzzRedactToolArguments(_: void, smith: *std.testing.Smith) !void {
+    var input_buf: [1024]u8 = undefined;
+    const input = input_buf[0..smith.slice(&input_buf)];
+    var storage: [256 * 1024]u8 = undefined;
+    var fba: std.heap.FixedBufferAllocator = .init(&storage);
+    const alloc = fba.allocator();
+    const tool_name = if (input.len > 0 and input[0] & 1 == 1) "web_fetch" else "shell";
+    const redacted = redactToolArgumentsJson(alloc, tool_name, input) catch return;
+    if (json_depth.exceedsDepth(input, json_depth.stringify_max_depth)) return;
+    if (!(std.json.validate(alloc, input) catch return)) return;
+    try std.testing.expect(std.json.validate(alloc, redacted) catch return);
+}
+
+test "redactToolArgumentsJson keeps fuzzed arguments valid JSON" {
+    try std.testing.fuzz({}, fuzzRedactToolArguments, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "{\"action\":\"run\",\"command\":\"echo ok\\nAPI_KEY=\\\"FAKEVALUE11111\\\" ./deploy.sh\"}",
+            "{\"command\":\"send 925 \\\"(for example API_KEY=\\\\\\\"...\\\\\\\") now\\\" | tail -1;\"}",
+            "{\"url\":\"https://user:pass@example.com/?token=abc\",\"token\":\"ghp_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}",
+            "[[[[\"password=hunter2\"]]]]",
+        }) ++ @import("fuzz_corpus").tool_arguments_redaction.*),
+    });
+}
+
+test "FXC-2296: appendFileEvidenceForTool returns OutOfMemory on parse OOM and keeps malformed JSON empty" {
+    const call = ToolCall{
+        .id = "c1",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"notes.txt\"}",
+    };
+    const Sweep = struct {
+        fn run(alloc: Allocator, tc: ToolCall) !void {
+            var files: std.ArrayList(types.FileEvidence) = .empty;
+            defer {
+                for (files.items) |file| freeTransientFileEvidence(alloc, file);
+                files.deinit(alloc);
+            }
+            try appendFileEvidenceForTool(alloc, &files, tc, .success, null);
+            try std.testing.expectEqual(@as(usize, 1), files.items.len);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{call});
+
+    var bad_files: std.ArrayList(types.FileEvidence) = .empty;
+    defer bad_files.deinit(std.testing.allocator);
+    try appendFileEvidenceForTool(std.testing.allocator, &bad_files, .{
+        .id = "c2",
+        .name = "read_file",
+        .arguments_json = "{bad json",
+    }, .success, null);
+    try std.testing.expectEqual(@as(usize, 0), bad_files.items.len);
+}
+
 test "durable execution memory pseudonymizes sensitive call ids consistently" {
     const alloc = std.testing.allocator;
     const secret_id = "sk-abcdefghijklmnop";
@@ -1101,6 +1280,63 @@ test "durable execution memory preserves committed file presentation verbatim an
     try std.testing.expectEqualStrings("notes.txt", memory.files[0].path);
     try std.testing.expectEqual(types.FileEvidenceAction.write, memory.files[0].action);
     try std.testing.expectEqualStrings(result.tool_call_id, memory.files[0].tool_call_id);
+}
+
+test "durable execution memory keeps a committed edit's captured review rows" {
+    const alloc = std.testing.allocator;
+    const call_id = "call_edit_rows";
+    const preview_lines = [_]types.CommittedFilePresentationLine{
+        .{ .kind = .deletion, .old_line = 9, .text = "old" },
+        .{ .kind = .addition, .new_line = 9, .text = "new" },
+    };
+    const review_rows = [_]types.CommittedFilePresentationLine{
+        .{ .kind = .elision, .text = "8 unchanged lines ⋯" },
+        .{ .kind = .deletion, .old_line = 9, .text = "old" },
+        .{ .kind = .addition, .new_line = 9, .text = "new" },
+    };
+    const calls = [_]ToolCall{.{
+        .id = call_id,
+        .name = "edit_file",
+        .arguments_json = "{\"path\":\"lock.yaml\",\"old_string\":\"old\",\"new_string\":\"new\"}",
+    }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .assistant, .tool_calls = calls[0..] },
+        .{
+            .role = .tool,
+            .content = "edited lock.yaml",
+            .tool_call_id = call_id,
+            .tool_name = "edit_file",
+            .tool_result_status = .success,
+            .tool_result_memory = .{
+                .committed_file_presentation = .{
+                    .path = "lock.yaml",
+                    .kind = .edited,
+                    .lines = &preview_lines,
+                    .additions = 1,
+                    .deletions = 1,
+                    .truncated = false,
+                    .lifecycle_id = .{ .turn_id = 2, .call_id = call_id },
+                    .review_lines = &review_rows,
+                },
+            },
+        },
+    };
+
+    const memory = try buildNormalChatExecutionMemory(alloc, &messages);
+    defer types.freeExecutionMemory(alloc, memory);
+    const presentation = memory.tool_steps[0].tool_results[0].committed_file_presentation orelse
+        return error.TestExpectedPresentation;
+
+    const rows = presentation.review_lines orelse return error.TestExpectedReviewRows;
+    try std.testing.expectEqual(review_rows.len, rows.len);
+    for (review_rows, rows) |expected, actual| {
+        try std.testing.expectEqual(expected.kind, actual.kind);
+        try std.testing.expectEqual(expected.old_line, actual.old_line);
+        try std.testing.expectEqual(expected.new_line, actual.new_line);
+        try std.testing.expectEqualStrings(expected.text, actual.text);
+    }
+    try std.testing.expect(presentation.after_content == null);
+    try std.testing.expectEqualStrings(call_id, presentation.lifecycle_id.?.call_id);
 }
 
 test "file evidence does not parse unknown tool arguments" {

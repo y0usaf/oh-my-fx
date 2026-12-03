@@ -1,10 +1,3 @@
-/**
- * Deterministic UI observer runner.
- *
- * This is an inspection tool, not a golden test suite. It launches the
- * freshly built fx binary in tmux, arms one observer checkpoint, releases one
- * fixture transition, and saves terminal plus replay artifacts for review.
- */
 import { execFileSync } from "node:child_process";
 import {
   copyFileSync,
@@ -27,6 +20,7 @@ import {
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  shellQuote,
 } from "./tmux-helpers";
 import { readTapeFrames } from "./render-lab/tape";
 
@@ -586,7 +580,7 @@ async function setupScenario(
       ]);
       checkpoint = "cancelled";
       activityKind = "none";
-      contains = "■";
+      contains = "▪";
       trigger = async () => {
         gate.release();
         await session.waitForText("Apply this change?", TIMEOUT_MS);
@@ -594,14 +588,14 @@ async function setupScenario(
       };
       expected = (record) =>
         hasActivityKind(record, "none") &&
-        recordContains(record, "■") &&
+        recordContains(record, "▪") &&
         recordContains(record, "Cancelled");
       break;
     }
   }
 
   const session = await TmuxSession.create({
-    cmd: FX_BIN,
+    cmd: shellQuote(FX_BIN),
     cwd: fixture.workspace,
     env: gatewayEnv(fixture, gateway, artifactDir),
     width: size.width,

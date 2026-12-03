@@ -1,11 +1,12 @@
 const std = @import("std");
+const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const types = @import("../shared/types.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 
 const Allocator = std.mem.Allocator;
-const max_pending: usize = 64;
+pub const max_pending: usize = 64;
 
 pub const Error = error{
     OutOfMemory,
@@ -68,6 +69,8 @@ const Binding = struct {
     root_id: []u8,
     work_id: []u8,
     request: permission_request.OwnedPermissionRequest,
+    call: types.ToolCall,
+    noted: bool = false,
     worker: WorkerRoute,
     worker_request_id: u64,
 
@@ -77,6 +80,7 @@ const Binding = struct {
         alloc.free(self.root_id);
         alloc.free(self.work_id);
         self.request.deinit(alloc);
+        freeCall(alloc, &self.call);
         self.* = undefined;
     }
 };
@@ -85,14 +89,41 @@ pub const PendingRequest = struct {
     request_id: []u8,
     child_id: []u8,
     request: permission_request.OwnedPermissionRequest,
+    call: types.ToolCall,
 
     pub fn deinit(self: *PendingRequest, alloc: Allocator) void {
         alloc.free(self.request_id);
         alloc.free(self.child_id);
         self.request.deinit(alloc);
+        freeCall(alloc, &self.call);
         self.* = undefined;
     }
 };
+
+fn dupeCall(alloc: Allocator, call: types.ToolCall) Allocator.Error!types.ToolCall {
+    const id = try alloc.dupe(u8, call.id);
+    errdefer alloc.free(id);
+    const name = try alloc.dupe(u8, call.name);
+    errdefer alloc.free(name);
+    const arguments_json = try alloc.dupe(u8, call.arguments_json);
+    errdefer alloc.free(arguments_json);
+    return .{
+        .id = id,
+        .name = name,
+        .arguments_json = arguments_json,
+        .argument_integrity = call.argument_integrity,
+        .argument_diagnostic = call.argument_diagnostic,
+        .final_identity = call.final_identity,
+        .provenance = call.provenance,
+    };
+}
+
+fn freeCall(alloc: Allocator, call: *types.ToolCall) void {
+    alloc.free(call.id);
+    alloc.free(call.name);
+    alloc.free(call.arguments_json);
+    call.* = undefined;
+}
 
 pub const Registry = struct {
     alloc: Allocator,
@@ -117,24 +148,86 @@ pub const Registry = struct {
         if (self.closed) return error.RegistryClosed;
         for (self.bindings.items) |*binding| {
             if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
-            const request_id = try alloc.dupe(u8, binding.request_id);
-            errdefer alloc.free(request_id);
-            const child_id = try alloc.dupe(u8, binding.child_id);
-            errdefer alloc.free(child_id);
-            const request = permission_request.OwnedPermissionRequest.dupe(
-                alloc,
-                binding.request.view(),
-            ) catch |err| return switch (err) {
-                error.OutOfMemory => error.OutOfMemory,
-                else => error.CommitFailed,
-            };
-            return .{
-                .request_id = request_id,
-                .child_id = child_id,
-                .request = request,
-            };
+            return try dupePendingRequestLocked(alloc, binding);
         }
         return null;
+    }
+
+    pub fn notedRequestIds(
+        self: *Registry,
+        alloc: Allocator,
+        root_id: []const u8,
+    ) Error![][]u8 {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        var ids: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (ids.items) |id| alloc.free(id);
+            ids.deinit(alloc);
+        }
+        for (self.bindings.items) |*binding| {
+            if (!binding.noted) continue;
+            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
+            try ids.append(alloc, try alloc.dupe(u8, binding.request_id));
+        }
+        return try ids.toOwnedSlice(alloc);
+    }
+
+    pub fn pendingNotedById(
+        self: *Registry,
+        alloc: Allocator,
+        root_id: []const u8,
+        request_id: []const u8,
+    ) Error!?PendingRequest {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        const index = self.find(request_id) orelse return null;
+        const binding = &self.bindings.items[index];
+        if (!binding.noted or !std.mem.eql(u8, binding.root_id, root_id)) return null;
+        return try dupePendingRequestLocked(alloc, binding);
+    }
+
+    pub fn firstPendingForChild(
+        self: *Registry,
+        alloc: Allocator,
+        child_id: []const u8,
+    ) Error!?PendingRequest {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        if (self.closed) return error.RegistryClosed;
+        for (self.bindings.items) |*binding| {
+            if (!std.mem.eql(u8, binding.child_id, child_id)) continue;
+            return try dupePendingRequestLocked(alloc, binding);
+        }
+        return null;
+    }
+
+    fn dupePendingRequestLocked(alloc: Allocator, binding: *const Binding) Error!PendingRequest {
+        const request_id = try alloc.dupe(u8, binding.request_id);
+        errdefer alloc.free(request_id);
+        const child_id = try alloc.dupe(u8, binding.child_id);
+        errdefer alloc.free(child_id);
+        const request = permission_request.OwnedPermissionRequest.dupe(
+            alloc,
+            binding.request.view(),
+        ) catch |err| return switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.CommitFailed,
+        };
+        errdefer {
+            var owned = request;
+            owned.deinit(alloc);
+        }
+        var call = try dupeCall(alloc, binding.call);
+        errdefer freeCall(alloc, &call);
+        return .{
+            .request_id = request_id,
+            .child_id = child_id,
+            .request = request,
+            .call = call,
+        };
     }
 
     pub fn registerTool(
@@ -144,6 +237,7 @@ pub const Registry = struct {
         root_id: []const u8,
         work_id: []const u8,
         request: permission_request.PermissionRequest,
+        call: types.ToolCall,
         _: []const types.PermissionGrant,
         worker: WorkerRoute,
         _: i64,
@@ -184,12 +278,18 @@ pub const Registry = struct {
         errdefer self.alloc.free(owned_root_id);
         const owned_work_id = try self.alloc.dupe(u8, work_id);
         errdefer self.alloc.free(owned_work_id);
+        const owned_call = try dupeCall(self.alloc, call);
+        errdefer {
+            var value = owned_call;
+            freeCall(self.alloc, &value);
+        }
         try self.bindings.append(self.alloc, .{
             .request_id = owned_request_id,
             .child_id = owned_child_id,
             .root_id = owned_root_id,
             .work_id = owned_work_id,
             .request = owned_request,
+            .call = owned_call,
             .worker = worker,
             .worker_request_id = request.id,
         });
@@ -225,14 +325,25 @@ pub const Registry = struct {
             self.mutex.unlock(io_mod.getIo());
             return error.WrongChild;
         }
+        return self.resolveIndexLocked(index, decision, owned_feedback, &feedback_owned);
+    }
+
+    fn resolveIndexLocked(
+        self: *Registry,
+        index: usize,
+        decision: types.ToolPermissionDecision,
+        owned_feedback: ?[]u8,
+        feedback_owned: *bool,
+    ) Error!ResolveResult {
+        const binding = &self.bindings.items[index];
         if (!binding.worker.pin()) {
             var removed = self.bindings.orderedRemove(index);
             self.pending_revision +|= 1;
             self.mutex.unlock(io_mod.getIo());
             defer removed.deinit(self.alloc);
-            if (feedback_owned) {
+            if (feedback_owned.*) {
                 self.alloc.free(owned_feedback.?);
-                feedback_owned = false;
+                feedback_owned.* = false;
             }
             return .rejected;
         }
@@ -251,7 +362,7 @@ pub const Registry = struct {
             ),
             .{ .context = self, .commit_fn = commitNoop },
         ) catch |err| {
-            feedback_owned = false;
+            feedback_owned.* = false;
             removed.worker.cancel();
             return switch (err) {
                 error.OutOfMemory => error.OutOfMemory,
@@ -259,28 +370,181 @@ pub const Registry = struct {
                 error.PermissionCommitFailed => error.CommitFailed,
             };
         };
-        feedback_owned = false;
+        feedback_owned.* = false;
         if (submission != .accepted) return .rejected;
         return .accepted;
+    }
+
+    pub fn markNoted(self: *Registry, request_id: []const u8) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        const index = self.find(request_id) orelse return;
+        self.bindings.items[index].noted = true;
+    }
+
+    pub fn withdraw(self: *Registry, request_id: []const u8) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        const index = self.find(request_id) orelse {
+            self.mutex.unlock(io_mod.getIo());
+            return;
+        };
+        var removed = self.bindings.orderedRemove(index);
+        self.pending_revision +|= 1;
+        self.mutex.unlock(io_mod.getIo());
+        removed.deinit(self.alloc);
+    }
+
+    pub fn allPendingNoted(self: *Registry, root_id: []const u8) bool {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        var found = false;
+        for (self.bindings.items) |binding| {
+            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
+            if (!binding.noted) return false;
+            found = true;
+        }
+        return found;
+    }
+
+    pub const RefusedCounts = struct { accepted: usize = 0, gone: usize = 0 };
+
+    pub fn refuseNoted(self: *Registry, root_id: []const u8, feedback: []const u8) RefusedCounts {
+        var counts: RefusedCounts = .{};
+        while (true) {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            if (self.closed) {
+                self.mutex.unlock(io_mod.getIo());
+                break;
+            }
+            const index = self.firstNotedIndexLocked(root_id) orelse {
+                self.mutex.unlock(io_mod.getIo());
+                break;
+            };
+            const remaining = self.bindings.items.len;
+            const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
+                self.mutex.unlock(io_mod.getIo());
+                debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} left={d} err={s}", .{ root_id, counts.accepted, counts.gone, remaining, @errorName(err) });
+                break;
+            };
+            var feedback_owned = true;
+            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
+                debug_trace.logf("subagent", "approval refusals stopped root={s} refused={d} gone={d} err={s}", .{ root_id, counts.accepted, counts.gone, @errorName(err) });
+                break;
+            };
+            switch (outcome) {
+                .accepted => counts.accepted += 1,
+                .rejected => counts.gone += 1,
+            }
+        }
+        return counts;
+    }
+
+    pub fn refuseChild(self: *Registry, child_id: []const u8, feedback: []const u8) RefusedCounts {
+        var counts: RefusedCounts = .{};
+        var ids: [192]u8 = undefined;
+        var ids_len: usize = 0;
+        while (true) {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            if (self.closed) {
+                self.mutex.unlock(io_mod.getIo());
+                break;
+            }
+            const index = self.firstIndexForChildLocked(child_id) orelse {
+                self.mutex.unlock(io_mod.getIo());
+                break;
+            };
+            const id = self.bindings.items[index].request_id;
+            if (ids_len + 1 + id.len <= ids.len) {
+                if (ids_len > 0) {
+                    ids[ids_len] = ',';
+                    ids_len += 1;
+                }
+                @memcpy(ids[ids_len..][0..id.len], id);
+                ids_len += id.len;
+            }
+            const owned_feedback = self.alloc.dupe(u8, feedback) catch |err| {
+                self.mutex.unlock(io_mod.getIo());
+                debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={s}", .{ child_id, counts.accepted, counts.gone, @errorName(err) });
+                break;
+            };
+            var feedback_owned = true;
+            const outcome = self.resolveIndexLocked(index, .deny, owned_feedback, &feedback_owned) catch |err| {
+                debug_trace.logf("subagent", "approval refusals stopped child={s} refused={d} gone={d} err={s}", .{ child_id, counts.accepted, counts.gone, @errorName(err) });
+                break;
+            };
+            switch (outcome) {
+                .accepted => counts.accepted += 1,
+                .rejected => counts.gone += 1,
+            }
+        }
+        if (counts.accepted > 0 or counts.gone > 0) {
+            debug_trace.logf("subagent", "approval requests refused child={s} refused={d} gone={d} ids={s}", .{ child_id, counts.accepted, counts.gone, ids[0..ids_len] });
+        }
+        return counts;
+    }
+
+    fn firstIndexForChildLocked(self: *Registry, child_id: []const u8) ?usize {
+        for (self.bindings.items, 0..) |binding, index| {
+            if (std.mem.eql(u8, binding.child_id, child_id)) return index;
+        }
+        return null;
+    }
+
+    fn firstNotedIndexLocked(self: *Registry, root_id: []const u8) ?usize {
+        for (self.bindings.items, 0..) |binding, index| {
+            if (!binding.noted) continue;
+            if (!std.mem.eql(u8, binding.root_id, root_id)) continue;
+            return index;
+        }
+        return null;
+    }
+
+    pub fn withdrawChild(self: *Registry, child_id: []const u8) usize {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        var removed: usize = 0;
+        var index = self.bindings.items.len;
+        while (index > 0) {
+            index -= 1;
+            if (!std.mem.eql(u8, self.bindings.items[index].child_id, child_id)) continue;
+            var binding = self.bindings.items[index];
+            _ = self.bindings.orderedRemove(index);
+            binding.deinit(self.alloc);
+            removed += 1;
+        }
+        if (removed > 0) {
+            self.pending_revision +|= 1;
+            debug_trace.logf("subagent", "approval requests withdrawn child={s} count={d} reason=answered_on_screen", .{ child_id, removed });
+        }
+        self.mutex.unlock(io_mod.getIo());
+        return removed;
     }
 
     pub fn invalidateChild(
         self: *Registry,
         child_id: []const u8,
     ) Error!usize {
-        self.mutex.lockUncancelable(io_mod.getIo());
-        defer self.mutex.unlock(io_mod.getIo());
+        var cancelled: [max_pending]WorkerRoute = undefined;
+        var cancelled_len: usize = 0;
         var changed: usize = 0;
-        var index = self.bindings.items.len;
-        while (index > 0) {
-            index -= 1;
-            if (!std.mem.eql(u8, self.bindings.items[index].child_id, child_id)) continue;
-            var removed = self.bindings.orderedRemove(index);
-            removed.worker.cancel();
-            removed.deinit(self.alloc);
-            changed += 1;
+        {
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            var index = self.bindings.items.len;
+            while (index > 0) {
+                index -= 1;
+                if (!std.mem.eql(u8, self.bindings.items[index].child_id, child_id)) continue;
+                var removed = self.bindings.orderedRemove(index);
+                cancelled[cancelled_len] = removed.worker;
+                cancelled_len += 1;
+                removed.deinit(self.alloc);
+                changed += 1;
+            }
+            if (changed > 0) self.pending_revision +|= 1;
         }
-        if (changed > 0) self.pending_revision +|= 1;
+        if (changed > 0) {
+            debug_trace.logf("subagent", "approval requests dropped child={s} count={d} reason=child_invalidated", .{ child_id, changed });
+        }
+        for (cancelled[0..cancelled_len]) |route| route.cancel();
         return changed;
     }
 
@@ -355,4 +619,127 @@ test "approval identity is deterministic" {
         stableApprovalId("child", "work", prepared),
         stableApprovalId("child", "work", prepared),
     );
+}
+
+test "firstPendingForChild finds only that child's waiting request" {
+    const alloc = std.testing.allocator;
+    var registry = Registry{ .alloc = alloc };
+    defer registry.deinit();
+    const Worker = struct {
+        fn submit(
+            _: *anyopaque,
+            _: u64,
+            _: permission_request.OwnedPermissionResponse,
+            _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            return .accepted;
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn release(_: *anyopaque) void {}
+    };
+    var context: u8 = 0;
+    const route = WorkerRoute{
+        .context = &context,
+        .submit_fn = Worker.submit,
+        .cancel_fn = Worker.cancel,
+        .pin_fn = Worker.pin,
+        .release_fn = Worker.release,
+    };
+    try registry.registerTool("request-a", "child-a", "root", "work", .{ .id = 1, .label = "run a" }, .{ .id = "call-a", .name = "shell", .arguments_json = "{\"command\":\"ls a\"}" }, &.{}, route, 1);
+    try registry.registerTool("request-b", "child-b", "root", "work", .{ .id = 2, .label = "run b" }, .{ .id = "call-b", .name = "shell", .arguments_json = "{\"command\":\"ls b\"}" }, &.{}, route, 2);
+
+    var pending = (try registry.firstPendingForChild(alloc, "child-b")) orelse return error.TestUnexpectedResult;
+    defer pending.deinit(alloc);
+    try std.testing.expectEqualStrings("request-b", pending.request_id);
+    try std.testing.expectEqualStrings("child-b", pending.child_id);
+    try std.testing.expectEqualStrings("run b", pending.request.view().label);
+    try std.testing.expectEqualStrings("call-b", pending.call.id);
+    try std.testing.expectEqualStrings("shell", pending.call.name);
+    try std.testing.expectEqualStrings("{\"command\":\"ls b\"}", pending.call.arguments_json);
+    try std.testing.expect((try registry.firstPendingForChild(alloc, "child-c")) == null);
+}
+
+test "a request counts as noted only after its note, and the fallback refuses only noted ones" {
+    const alloc = std.testing.allocator;
+    var registry = Registry{ .alloc = alloc };
+    defer registry.deinit();
+    const Recorder = struct {
+        decision: ?types.ToolPermissionDecision = null,
+        feedback_buf: [256]u8 = undefined,
+        feedback_len: usize = 0,
+
+        fn submit(
+            raw: *anyopaque,
+            _: u64,
+            response: permission_request.OwnedPermissionResponse,
+            _: ?worker_runtime.WorkerRuntime.PermissionCommit,
+        ) worker_runtime.WorkerRuntime.PermissionCommitError!worker_runtime.PermissionSubmissionResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            var owned = response;
+            defer owned.deinit();
+            self.decision = owned.decision;
+            self.feedback_len = 0;
+            if (owned.feedback) |feedback| {
+                const length = @min(feedback.len, self.feedback_buf.len);
+                @memcpy(self.feedback_buf[0..length], feedback[0..length]);
+                self.feedback_len = length;
+            }
+            return .accepted;
+        }
+
+        fn cancel(_: *anyopaque) void {}
+
+        fn pin(_: *anyopaque) bool {
+            return true;
+        }
+
+        fn release(_: *anyopaque) void {}
+
+        fn route(self: *@This()) WorkerRoute {
+            return .{
+                .context = self,
+                .submit_fn = submit,
+                .cancel_fn = cancel,
+                .pin_fn = pin,
+                .release_fn = release,
+            };
+        }
+
+        fn feedbackText(self: *const @This()) []const u8 {
+            return self.feedback_buf[0..self.feedback_len];
+        }
+    };
+    var first: Recorder = .{};
+    var second: Recorder = .{};
+    try registry.registerTool("request-a", "child-a", "root", "work", .{ .id = 1, .label = "run a" }, .{ .id = "call-a", .name = "shell", .arguments_json = "{}" }, &.{}, first.route(), 1);
+    try registry.registerTool("request-b", "child-b", "root", "work", .{ .id = 2, .label = "run b" }, .{ .id = "call-b", .name = "shell", .arguments_json = "{}" }, &.{}, second.route(), 2);
+
+    try std.testing.expect(!registry.allPendingNoted("root"));
+    registry.markNoted("request-a");
+    try std.testing.expect(!registry.allPendingNoted("root"));
+    try std.testing.expect(!registry.allPendingNoted("other"));
+    registry.markNoted("request-missing");
+
+    const first_refused = registry.refuseNoted("root", "main did not answer");
+    try std.testing.expectEqual(@as(usize, 1), first_refused.accepted);
+    try std.testing.expectEqual(@as(usize, 0), first_refused.gone);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), first.decision);
+    try std.testing.expectEqualStrings("main did not answer", first.feedbackText());
+    try std.testing.expect(second.decision == null);
+    var pending = (try registry.firstPendingForChild(alloc, "child-b")) orelse return error.TestUnexpectedResult;
+    pending.deinit(alloc);
+
+    registry.markNoted("request-b");
+    try std.testing.expect(registry.allPendingNoted("root"));
+    const second_refused = registry.refuseNoted("root", "again");
+    try std.testing.expectEqual(@as(usize, 1), second_refused.accepted);
+    try std.testing.expectEqual(@as(?types.ToolPermissionDecision, .deny), second.decision);
+    try std.testing.expectEqualStrings("again", second.feedbackText());
+    try std.testing.expect(!registry.allPendingNoted("root"));
 }

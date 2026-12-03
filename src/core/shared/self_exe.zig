@@ -7,8 +7,6 @@ const Allocator = std.mem.Allocator;
 
 const linux_self_exe = "/proc/self/exe";
 
-/// Returns an owned path that re-execs this process. Linux uses
-/// `/proc/self/exe` so replacing the on-disk binary does not break later spawns.
 pub fn pathForReexec(alloc: Allocator) ![]u8 {
     if (try testProductExe(alloc)) |path| return path;
     return productionPathForReexec(alloc);
@@ -19,8 +17,6 @@ fn productionPathForReexec(alloc: Allocator) ![]u8 {
     return std.process.executablePathAlloc(io_mod.getIo(), alloc);
 }
 
-/// Returns an owned path another process can use to launch fx. Linux prefers
-/// the on-disk path, falling back to `/proc/<pid>/exe` after replacement.
 pub fn pathForPeerReexec(alloc: Allocator) ![]u8 {
     if (try testProductExe(alloc)) |path| return path;
     return productionPathForPeerReexec(alloc);
@@ -68,8 +64,16 @@ fn sameFile(left: []const u8, right: []const u8) !bool {
     return left_stat.inode == right_stat.inode;
 }
 
-/// Returns an owned absolute path to the installed fx binary that
-/// `zig build test` launches, or null outside tests.
+pub fn requireInstalledForTest() !void {
+    if (comptime !builtin.is_test) return;
+    const path = @import("test_paths").product_exe;
+    var file = std.Io.Dir.cwd().openFile(io_mod.getIo(), path, .{}) catch |err| {
+        std.debug.print("build fx first: run `zig build` (no fx binary at {s}: {s})\n", .{ path, @errorName(err) });
+        return err;
+    };
+    file.close(io_mod.getIo());
+}
+
 fn testProductExe(alloc: Allocator) !?[]u8 {
     if (comptime !builtin.is_test) return null;
     return try io_mod.realpathAlloc(alloc, @import("test_paths").product_exe);
@@ -79,7 +83,6 @@ test "linux re-exec paths name the live inode, not the replaced on-disk file" {
     if (builtin.target.os.tag != .linux) return;
     const alloc = std.testing.allocator;
 
-    // Bypass the test override to cover the Linux production branch.
     const same_process = try productionPathForReexec(alloc);
     defer alloc.free(same_process);
     try std.testing.expectEqualStrings(linux_self_exe, same_process);
@@ -107,7 +110,6 @@ test "peer re-exec path prefers a name that outlives this process" {
     const alloc = std.testing.allocator;
     const path = try productionPathForPeerReexec(alloc);
     defer alloc.free(path);
-    // Fall back to procfs only after the durable on-disk name disappears.
     if (std.mem.startsWith(u8, path, "/proc/")) {
         const resolved = std.process.executablePathAlloc(io_mod.getIo(), alloc) catch return;
         defer alloc.free(resolved);
@@ -137,6 +139,5 @@ test "on-disk probe rejects a replaced binary so the peer path falls back" {
     try std.Io.Dir.cwd().deleteFile(io_mod.getIo(), victim);
     try std.testing.expect(!onDiskPathIsExecutable(victim));
 
-    // Peer paths must be absolute.
     try std.testing.expect(!onDiskPathIsExecutable("fx"));
 }

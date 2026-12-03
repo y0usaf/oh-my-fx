@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Summarize hyperfine results into benchmark-action format and print a table."""
 
 import json
 import glob

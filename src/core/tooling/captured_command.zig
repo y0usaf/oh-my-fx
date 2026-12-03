@@ -2,9 +2,6 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-/// Classifies command-shaped tool calls that use captured execution rather
-/// than a durable terminal session. Historical `run_command` records remain
-/// presentation-compatible even though that tool is no longer executable.
 pub fn isToolCall(
     alloc: Allocator,
     tool_name: []const u8,

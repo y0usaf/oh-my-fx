@@ -5,12 +5,12 @@ const host = @import("../core/hosts/host.zig");
 const display_width = @import("../core/shared/display_width.zig");
 const text_utils = @import("../core/shared/text_utils.zig");
 const types = @import("../core/shared/types.zig");
-const image_attachments = @import("../core/images/image_attachments.zig");
 const assistant_presentation = @import("../core/agent/assistant_presentation.zig");
 const theme_detection = @import("terminal/theme_detection.zig");
 const theme_protocol = @import("terminal/theme_protocol.zig");
 const shared_theme = @import("../core/shared/theme.zig");
 const visual_layout = @import("input/visual_layout.zig");
+const output_contracts = @import("../core/output/output_contracts.zig");
 const update_target = @import("../core/upgrade/update_target.zig");
 
 pub const TerminalRgb = user_message_card.Rgb;
@@ -20,7 +20,7 @@ pub const ask_activity_label = "⏺ Asking";
 
 const user_message_card = @import("assistant/user_message_card.zig");
 
-pub const welcome_message_reserved_rows: u16 = 11;
+pub const welcome_message_reserved_rows: u16 = 2;
 
 pub var is_light: bool = false;
 pub var divider_style: []const u8 = shared_theme.fx_dark.divider_style;
@@ -34,6 +34,7 @@ pub var dim_style: []const u8 = shared_theme.fx_dark.dim_style;
 pub var warning_style: []const u8 = shared_theme.fx_dark.warning_style;
 pub var green_style: []const u8 = shared_theme.fx_dark.green_style;
 pub var red_style: []const u8 = shared_theme.fx_dark.red_style;
+pub var failure_style: []const u8 = shared_theme.fx_dark.dim_style;
 pub var diff_added_style: []const u8 = shared_theme.fx_dark.diff_added_style;
 pub var diff_removed_style: []const u8 = shared_theme.fx_dark.diff_removed_style;
 pub var diff_added_marker_style: []const u8 = "";
@@ -41,7 +42,6 @@ pub var diff_removed_marker_style: []const u8 = "";
 pub var approval_button_active_style: []const u8 = shared_theme.fx_dark.approval_button_active_style;
 pub var approval_button_inactive_style: []const u8 = shared_theme.fx_dark.approval_button_inactive_style;
 pub var selected_completion_style: []const u8 = shared_theme.fx_dark.selected_completion_style;
-// Statusbar permissions "auto": a step brighter than the statusline gray.
 pub var permission_auto_style: []const u8 = shared_theme.fx_dark.permission_auto_style;
 var active_terminal_background: ?TerminalRgb = null;
 
@@ -51,15 +51,28 @@ pub fn setTruecolorSupport(enabled: bool) void {
     truecolor_enabled = enabled;
 }
 
-// A configured light|dark pin (FX_THEME or the settings "theme" key) locks the
-// variant. Custom themes keep the live monitor so terminal mode flips
-// re-resolve the theme pair without a restart.
 pub fn themeInputLocked() bool {
     return explicitThemeOverride() != null or shared_theme.variantPinned();
 }
 
 pub fn truecolorIsEnabled() bool {
     return truecolor_enabled;
+}
+
+fn failureStyle(theme: shared_theme.Theme, named: bool) []const u8 {
+    const base = shared_theme.builtin(theme.light);
+    if (named and !std.mem.eql(u8, theme.red_style, base.red_style)) return theme.red_style;
+    return theme.dim_style;
+}
+
+test "a failure is dim under fx's themes and red under a named theme that sets red" {
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.dim_style, failureStyle(shared_theme.fx_dark, false));
+    try std.testing.expectEqualStrings(shared_theme.fx_light.dim_style, failureStyle(shared_theme.fx_light, false));
+    try std.testing.expectEqualStrings(shared_theme.fx_dark.dim_style, failureStyle(shared_theme.fx_dark, true));
+    var named = shared_theme.fx_dark;
+    named.red_style = "\x1b[38;2;227;70;113m";
+    try std.testing.expectEqualStrings("\x1b[38;2;227;70;113m", failureStyle(named, true));
+    try std.testing.expectEqualStrings(named.dim_style, failureStyle(named, false));
 }
 
 pub fn initTheme(light: bool, terminal_bg: ?TerminalRgb) void {
@@ -82,6 +95,7 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     warning_style = theme.warning_style;
     green_style = theme.green_style;
     red_style = theme.red_style;
+    failure_style = failureStyle(theme, shared_theme.sourceName() != null);
     diff_added_style = theme.diff_added_style;
     diff_removed_style = theme.diff_removed_style;
     approval_button_active_style = theme.approval_button_active_style;
@@ -89,8 +103,6 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
     selected_completion_style = theme.selected_completion_style;
     permission_auto_style = theme.permission_auto_style;
 
-    // Terminal-following defaults keep diff markers monochrome. An explicit
-    // light/dark pin or named theme enables its green/red marker colors.
     const theme_selected = shared_theme.variantPinned() or shared_theme.sourceName() != null;
     if (!theme_selected) {
         diff_added_marker_style = "";
@@ -103,7 +115,19 @@ pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?TerminalRgb) void {
         diff_removed_marker_style = theme.diff_removed_marker_fallback;
     }
 
-    user_message_card.applyTheme(theme, terminal_bg);
+    user_message_card.applyTheme(theme, terminal_bg, truecolor_enabled);
+}
+
+pub fn activeTerminalBackground() ?TerminalRgb {
+    return active_terminal_background;
+}
+
+pub fn setMessageBackground(enabled: bool) void {
+    user_message_card.setFillEnabled(enabled);
+}
+
+pub fn messageBackgroundEnabled() bool {
+    return user_message_card.fillEnabled();
 }
 
 pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
@@ -113,7 +137,6 @@ pub fn themeNeedsUpdate(light: bool, terminal_bg: ?TerminalRgb) bool {
     return current.r != background.r or current.g != background.g or current.b != background.b;
 }
 
-// Explicit theme overrides skip OSC 11, leaving `rgb` null for fallback shading.
 pub const explicitThemeOverride = theme_detection.explicitThemeOverride;
 pub const explicitThemeName = theme_detection.explicitThemeName;
 pub const detectTheme = theme_detection.detectTheme;
@@ -155,10 +178,6 @@ pub fn buildInputLineForRow(input: []const u8, cursor: usize, line_index: usize,
 
 const build_channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
 const welcome_build_label_bytes: usize = 96;
-const dev_revision_bytes: usize = 7;
-
-/// Dev builds ship on every merged PR, so the version alone cannot identify the
-/// binary: the header carries the commit and a brighter `[dev]` tag.
 fn writeBuildLabel(
     out: []u8,
     channel: update_target.Channel,
@@ -166,15 +185,51 @@ fn writeBuildLabel(
     revision: []const u8,
 ) ![]const u8 {
     if (channel != .dev) return std.mem.print(out, "v{s}", .{version_text});
-    if (revision.len < dev_revision_bytes or std.mem.eql(u8, revision, "unknown")) {
-        return std.mem.print(out, "v{s} {s}[dev]{s}", .{ version_text, hint_style, dim_style });
+    if (update_target.displayRevision(revision)) |display| {
+        return std.mem.print(out, "v{s}-{s} {s}[dev]{s}", .{
+            version_text,
+            display,
+            hint_style,
+            dim_style,
+        });
     }
-    return std.mem.print(out, "v{s}-{s} {s}[dev]{s}", .{
-        version_text,
-        revision[0..dev_revision_bytes],
-        hint_style,
-        dim_style,
-    });
+    return std.mem.print(out, "v{s} {s}[dev]{s}", .{ version_text, hint_style, dim_style });
+}
+
+pub const AskHeader = struct {
+    model: []const u8 = "",
+    effort: []const u8 = "",
+    fast_mode: bool = false,
+    ultrafast_mode: bool = false,
+};
+
+pub fn askHeaderMessage(alloc: std.mem.Allocator, header: AskHeader) ![]u8 {
+    var label_buf: [output_contracts.plain_build_label_bytes]u8 = undefined;
+    const build_label = try output_contracts.writePlainBuildLabel(
+        &label_buf,
+        build_channel,
+        build_options.app_version,
+        build_options.git_commit,
+    );
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try out.writer.print(
+        "{s}𝒇x{s} {s}{s}{s}{s}",
+        .{ subtitle_style, reset_style, hint_style, build_label, reset_style, dim_style },
+    );
+    if (header.model.len > 0) {
+        try out.writer.print(" · {f}", .{text_utils.terminalSafe(header.model)});
+        if (header.effort.len > 0) {
+            try out.writer.print(" · {f}", .{text_utils.terminalSafe(header.effort)});
+        }
+        if (header.ultrafast_mode) {
+            try out.writer.writeAll(" · ultrafast");
+        } else if (header.fast_mode) {
+            try out.writer.writeAll(" · fast");
+        }
+    }
+    try out.writer.writeAll(" · fx ask --help" ++ reset_style ++ "\n\n");
+    return out.toOwnedSlice();
 }
 
 pub fn welcomeMessage(alloc: std.mem.Allocator) ![]u8 {
@@ -198,13 +253,12 @@ pub const StatuslineItems = struct {
     context_used: u64 = 0,
     context_total: ?u32 = null,
     session_title: ?[]const u8 = null,
+    monitor_count: usize = 0,
 };
 
-/// Cell budget for the session title segment. The title is capped at 8 words
-/// upstream, so this only bounds pathological single-word titles.
 const max_session_title_cells: usize = 32;
 
-fn compactModelLabel(model: []const u8, out: []u8) []const u8 {
+pub fn compactModelLabel(model: []const u8, out: []u8) []const u8 {
     var start: usize = 0;
     for (model, 0..) |byte, i| {
         if (byte == '/') start = i + 1;
@@ -319,8 +373,6 @@ fn composeWorkspaceIdentity(
         var end: usize = 0;
         if (statusline.git_branch) |branch| {
             if (branch.len > 0) {
-                // Below seven cells, showing fragments of both values is less
-                // useful than retaining the working-directory tail alone.
                 if (width_budget >= 7) {
                     const branch_width = display_width.visibleWidth(branch);
                     const max_branch_width = width_budget - 4;
@@ -399,6 +451,10 @@ fn appendSessionStatusSegments(
     } else if (fast_indicator_active) {
         appendStatusSegment(out, end, "⚡︎");
     }
+    if (statusline.monitor_count > 0) {
+        var monitor_buf: [32]u8 = undefined;
+        appendStatusSegment(out, end, monitorCountLabel(statusline.monitor_count, &monitor_buf));
+    }
     if (statusline.session_title) |title| {
         appendStatusSegment(out, end, display_width.prefixByWidth(title, max_session_title_cells));
     }
@@ -416,6 +472,10 @@ fn appendSessionStatusSegments(
         }
     }
     appendWorkspaceIdentity(out, end, status_limit, statusline);
+}
+
+fn monitorCountLabel(count: usize, out: []u8) []const u8 {
+    return std.mem.print(out, "{d} {s}", .{ count, if (count == 1) "monitor" else "monitors" }) catch "";
 }
 
 pub const subagent_status_width: u16 = 200;
@@ -461,10 +521,7 @@ pub fn buildHintLine(
         appendStatusSegment(out, &end, permission_label);
     }
     appendSessionStatusSegments(out, &end, status_limit, model, effort, model_supports_effort, fast_indicator_active, statusline);
-
-    const width_usize: usize = width;
-    if (width_usize == 0) return "";
-    return display_width.prefixByWidthIgnoringAnsi(out[0..end], width_usize);
+    return out[0..end];
 }
 
 pub fn buildInputLine(input: []const u8, cursor: usize, width: u16, out: []u8) InputLineView {
@@ -669,9 +726,6 @@ test "render width zero emits no row bytes and first cursor column" {
     try std.testing.expectEqual(@as(u16, 1), view.cursor_col);
 }
 
-/// Writes the title to the same file the transcript renders to, so a host
-/// that redirects its output keeps the escape sequence out of the real
-/// stdout. `out` must outlive every call.
 pub fn terminalTitleFor(out: *const std.Io.File) host.TerminalTitle {
     return .{
         .context = @constCast(out),
@@ -742,8 +796,6 @@ test "terminal title writes the label to the caller's output file" {
     var sink = try tmp.dir.createFile(std.testing.io, "terminal-title.log", .{});
     defer sink.close(io_mod.getIo());
 
-    // A host that redirects its output keeps the escape sequence off the
-    // real stdout, which the Zig test runner owns as its protocol channel.
     terminalTitleFor(&sink).set("fx v" ++ build_options.app_version ++ " | fx");
 
     var written_file = try tmp.dir.openFile(io_mod.getIo(), "terminal-title.log", .{});
@@ -790,21 +842,11 @@ test "terminal title clear restores a predictable empty state" {
     try std.testing.expectEqualStrings("\x1b]2;\x07", written);
 }
 
-pub fn formatResumeHandoff(
-    buffer: []u8,
-    session_id: []const u8,
-    terminal_cols: u16,
-    sessions_v2: bool,
-) ![]const u8 {
-    const label = "Continue session with:";
-    // A v2 session resumes only with the flag that saved it.
-    const command = if (sessions_v2) "fx --sessions-v2 --resume " else "fx --resume ";
-    const single_row_width = label.len + 1 + command.len + session_id.len;
-    const separator = if (single_row_width <= terminal_cols) " " else "\n  ";
+pub fn formatResumeHandoff(buffer: []u8, session_id: []const u8) ![]const u8 {
     return std.mem.print(
         buffer,
-        "{s}{s}{s}{s}{s}{s}\n",
-        .{ dim_style, label, separator, command, session_id, reset_style },
+        "{s}Resume this session with:\nfx --resume {s}{s}\n",
+        .{ dim_style, session_id, reset_style },
     );
 }
 
@@ -825,8 +867,6 @@ test "diff markers are monochrome by default and colored for selected themes" {
     try std.testing.expectEqualStrings("", diff_added_marker_style);
     try std.testing.expectEqualStrings("", diff_removed_marker_style);
 
-    // Explicit builtin pins are configured themes even though they use the
-    // same palette as the terminal-following default.
     shared_theme.setSource(null, true);
     initTheme(false, null);
     try std.testing.expectEqualStrings(shared_theme.fx_dark.diff_added_marker_truecolor, diff_added_marker_style);
@@ -836,8 +876,6 @@ test "diff markers are monochrome by default and colored for selected themes" {
     try std.testing.expectEqualStrings(shared_theme.fx_light.diff_added_marker_fallback, diff_added_marker_style);
     try std.testing.expectEqualStrings(shared_theme.fx_light.diff_removed_marker_fallback, diff_removed_marker_style);
 
-    // A named theme remains explicitly selected when its file is missing and
-    // startup falls back to the builtin variant.
     shared_theme.setSource("missing-light", false);
     initTheme(true, null);
     try std.testing.expectEqualStrings(shared_theme.fx_light.diff_added_marker_fallback, diff_added_marker_style);
@@ -861,30 +899,15 @@ test "initTheme sets light mode styles" {
     try std.testing.expectEqualStrings("\x1b[1;38;5;255m", subtitle_style);
 }
 
-test "resume handoff uses one row only when the full instruction fits" {
+test "resume handoff puts the command alone on the line under its label" {
     initTheme(false, null);
     defer initTheme(false, null);
 
-    const single_row = "Continue session with: fx --resume session-123";
-    var exact_buffer: [128]u8 = undefined;
-    const exact = try formatResumeHandoff(&exact_buffer, "session-123", single_row.len, false);
+    var buffer: [128]u8 = undefined;
+    const message = try formatResumeHandoff(&buffer, "session-123");
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;245mContinue session with: fx --resume session-123\x1b[0m\n",
-        exact,
-    );
-
-    var narrow_buffer: [128]u8 = undefined;
-    const narrow = try formatResumeHandoff(&narrow_buffer, "session-123", single_row.len - 1, false);
-    try std.testing.expectEqualStrings(
-        "\x1b[38;5;245mContinue session with:\n  fx --resume session-123\x1b[0m\n",
-        narrow,
-    );
-
-    var v2_buffer: [128]u8 = undefined;
-    const v2 = try formatResumeHandoff(&v2_buffer, "session-123", 80, true);
-    try std.testing.expectEqualStrings(
-        "\x1b[38;5;245mContinue session with: fx --sessions-v2 --resume session-123\x1b[0m\n",
-        v2,
+        "\x1b[38;5;245mResume this session with:\nfx --resume session-123\x1b[0m\n",
+        message,
     );
 }
 
@@ -893,9 +916,9 @@ test "resume handoff follows the active muted theme shade" {
     defer initTheme(false, null);
 
     var buffer: [128]u8 = undefined;
-    const message = try formatResumeHandoff(&buffer, "session-123", 80, false);
+    const message = try formatResumeHandoff(&buffer, "session-123");
     try std.testing.expectEqualStrings(
-        "\x1b[38;5;247mContinue session with: fx --resume session-123\x1b[0m\n",
+        "\x1b[38;5;247mResume this session with:\nfx --resume session-123\x1b[0m\n",
         message,
     );
 }
@@ -992,6 +1015,82 @@ test "dev build label drops an unresolved revision" {
     try std.testing.expectEqualStrings(expected, label);
 }
 
+test "askHeaderMessage shows white version and muted model settings" {
+    initTheme(false, null);
+    const alloc = std.testing.allocator;
+
+    var label_buf: [output_contracts.plain_build_label_bytes]u8 = undefined;
+    const build_label = try output_contracts.writePlainBuildLabel(
+        &label_buf,
+        build_channel,
+        build_options.app_version,
+        build_options.git_commit,
+    );
+
+    const fast = try askHeaderMessage(alloc, .{
+        .model = "anthropic/claude-sonnet-5.5",
+        .effort = "high",
+        .fast_mode = true,
+    });
+    defer alloc.free(fast);
+    const expected_fast = try alloc.print(
+        "{s}𝒇x{s} {s}{s}{s}{s} · anthropic/claude-sonnet-5.5 · high · fast · fx ask --help{s}\n\n",
+        .{ subtitle_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
+    );
+    defer alloc.free(expected_fast);
+    try std.testing.expectEqualStrings(expected_fast, fast);
+    try std.testing.expect(std.mem.find(u8, fast, "Run /help for commands") == null);
+
+    const ultrafast = try askHeaderMessage(alloc, .{
+        .model = "openai/gpt-6-astra",
+        .fast_mode = true,
+        .ultrafast_mode = true,
+    });
+    defer alloc.free(ultrafast);
+    try std.testing.expect(std.mem.find(u8, ultrafast, " · openai/gpt-6-astra · ultrafast · fx ask --help") != null);
+    try std.testing.expect(std.mem.find(u8, ultrafast, " · fast") == null);
+}
+
+test "askHeaderMessage shows help hint without empty model separator" {
+    initTheme(false, null);
+    const alloc = std.testing.allocator;
+
+    var label_buf: [output_contracts.plain_build_label_bytes]u8 = undefined;
+    const build_label = try output_contracts.writePlainBuildLabel(
+        &label_buf,
+        build_channel,
+        build_options.app_version,
+        build_options.git_commit,
+    );
+    const message = try askHeaderMessage(alloc, .{});
+    defer alloc.free(message);
+    const expected = try alloc.print(
+        "{s}𝒇x{s} {s}{s}{s}{s} · fx ask --help{s}\n\n",
+        .{ subtitle_style, reset_style, hint_style, build_label, reset_style, dim_style, reset_style },
+    );
+    defer alloc.free(expected);
+
+    try std.testing.expectEqualStrings(expected, message);
+    try std.testing.expect(std.mem.find(u8, message, " ·  · ") == null);
+    try std.testing.expect(std.mem.find(u8, message, "Run /help for commands") == null);
+}
+
+test "askHeaderMessage sanitizes escape sequences in model and effort" {
+    initTheme(false, null);
+    const alloc = std.testing.allocator;
+
+    const message = try askHeaderMessage(alloc, .{
+        .model = "evil/\x1b[31mred\x1b]0;title\x07",
+        .effort = "hi\x1b[2Jgh",
+    });
+    defer alloc.free(message);
+
+    try std.testing.expect(std.mem.find(u8, message, "\x1b[31m") == null);
+    try std.testing.expect(std.mem.find(u8, message, "\x1b]0;") == null);
+    try std.testing.expect(std.mem.find(u8, message, "\x1b[2J") == null);
+    try std.testing.expect(std.mem.find(u8, message, "evil/") != null);
+}
+
 test "buildHintLine does not advertise queue or alternate steering shortcuts" {
     var buf: [128]u8 = undefined;
     const line = buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{}, 120, &buf);
@@ -1050,10 +1149,6 @@ test "buildHintLine uses one vivid yellow lightning marker for Ultrafast in both
             }
             try std.testing.expectEqual(@as(usize, 1), markers);
             try std.testing.expect(grid.current_style.fg.eql(.{ .indexed = if (light) 241 else 245 }));
-            for (0..32) |width| {
-                const clipped = buildHintLine(false, true, "openai/gpt-6-astra", .auto, false, types.ReasoningEffort.literal("xhigh"), true, .{ .ultrafast_indicator_active = true }, @intCast(width), &buf);
-                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(clipped) <= width);
-            }
         }
     }
 }
@@ -1101,6 +1196,22 @@ test "buildHintLine clips an overlong session title on a character boundary" {
     const title = line["ask · gpt-5 · ".len..];
     try std.testing.expect(std.unicode.utf8ValidateSlice(title));
     try std.testing.expectEqual(@as(usize, 32), display_width.visibleWidth(title));
+}
+
+test "buildHintLine counts the running monitors, and shows none when no monitor runs" {
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings(
+        "ask · gpt-5 · 1 monitor",
+        buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{ .monitor_count = 1 }, 80, &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "ask · gpt-5 · 3 monitors · fix the build",
+        buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{ .monitor_count = 3, .session_title = "fix the build" }, 80, &buf),
+    );
+    try std.testing.expectEqualStrings(
+        "ask · gpt-5",
+        buildHintLine(false, true, "openai/gpt-5", .ask, false, .auto, false, .{ .monitor_count = 0 }, 80, &buf),
+    );
 }
 
 test "buildHintLine omits the session segment when no title is cached" {
@@ -1228,7 +1339,7 @@ test "buildHintLine renders full access with subdued permission styling" {
     try std.testing.expectEqualStrings(expected, line);
 }
 
-test "buildHintLine clips styled auto mode by visible width" {
+test "buildHintLine fits styled auto mode by visible width" {
     initTheme(false, null);
     defer initTheme(false, null);
 

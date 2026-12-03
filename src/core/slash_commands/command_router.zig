@@ -8,6 +8,9 @@ pub const ParsedCommand = union(enum) {
     quit,
     clear_screen,
     new_session,
+    launch_instance: []const u8,
+    close_instance,
+    show_agents,
     reset_session,
     resume_session,
     rename_session: []const u8,
@@ -20,36 +23,96 @@ pub const ParsedCommand = union(enum) {
     image: []const u8,
     images: []const u8,
     model: []const u8,
+    effort: []const u8,
     permissions: []const u8,
     allowlist: []const u8,
     stats,
     usage,
     undo,
     mcp: []const u8,
+    hook: []const u8,
+    trust,
+    mods: []const u8,
     skills: []const u8,
-    copy,
+    copy: []const u8,
     feedback,
     trace,
     compact,
     settings: []const u8,
-    alias: []const u8,
     credits,
     paste,
-    fast,
+    fast: []const u8,
     ultrafast: []const u8,
     statusline: []const u8,
     notifications: []const u8,
     workspace: []const u8,
     shell: []const u8,
+    sandbox: []const u8,
     version,
     unknown,
 };
+
+pub const ChordCommandRoute = enum { run_now, open_catalog, preview, refuse };
+
+pub fn chordCommandRoute(parsed: ParsedCommand) ChordCommandRoute {
+    return switch (parsed) {
+        .fast, .version, .status, .stats, .usage, .help => .run_now,
+        .effort => |level| if (blankArgs(level)) .preview else .run_now,
+        .ultrafast => |rest| if (ultrafastReadOrToggle(rest)) .run_now else .preview,
+        .model => |query| if (blankArgs(query)) .open_catalog else .preview,
+        .credits, .statusline, .notifications => .preview,
+        else => .refuse,
+    };
+}
+
+fn blankArgs(rest: []const u8) bool {
+    return std.mem.trim(u8, rest, " \t").len == 0;
+}
+
+fn ultrafastReadOrToggle(rest: []const u8) bool {
+    const arg = std.mem.trim(u8, rest, " \t");
+    return std.ascii.eqlIgnoreCase(arg, "") or std.ascii.eqlIgnoreCase(arg, "status") or
+        std.ascii.eqlIgnoreCase(arg, "on") or std.ascii.eqlIgnoreCase(arg, "off");
+}
+
+test "chord commands: read-only and reversible run now, the rest waits" {
+    try std.testing.expectEqual(ChordCommandRoute.run_now, chordCommandRoute(.status));
+    try std.testing.expectEqual(ChordCommandRoute.run_now, chordCommandRoute(.stats));
+    try std.testing.expectEqual(ChordCommandRoute.run_now, chordCommandRoute(.usage));
+    try std.testing.expectEqual(ChordCommandRoute.run_now, chordCommandRoute(.help));
+    try std.testing.expectEqual(ChordCommandRoute.run_now, chordCommandRoute(.version));
+    try std.testing.expectEqual(ChordCommandRoute.run_now, chordCommandRoute(.{ .fast = "" }));
+    try std.testing.expectEqual(ChordCommandRoute.run_now, chordCommandRoute(.{ .effort = "low" }));
+    try std.testing.expectEqual(ChordCommandRoute.run_now, chordCommandRoute(.{ .ultrafast = "status" }));
+    try std.testing.expectEqual(ChordCommandRoute.preview, chordCommandRoute(.{ .effort = "  " }));
+    try std.testing.expectEqual(ChordCommandRoute.preview, chordCommandRoute(.{ .ultrafast = "always" }));
+}
+
+test "chord /model with no argument reuses the native catalog, not a typed command" {
+    try std.testing.expectEqual(ChordCommandRoute.open_catalog, chordCommandRoute(.{ .model = "" }));
+    try std.testing.expectEqual(ChordCommandRoute.preview, chordCommandRoute(.{ .model = "gpt-5" }));
+}
+
+test "sensitive and unknown commands cannot run or become a draft from a shortcut" {
+    const refused = [_]ParsedCommand{
+        .{ .permissions = "ask" }, .{ .allowlist = "view" },   .{ .settings = "" },
+        .{ .shell = "" },          .{ .launch_instance = "" }, .{ .workspace = "" },
+        .{ .mcp = "" },            .{ .skills = "" },          .login,
+        .provider,                 .quit,                      .reset_session,
+        .unknown,
+    };
+    for (refused) |parsed| try std.testing.expectEqual(ChordCommandRoute.refuse, chordCommandRoute(parsed));
+    try std.testing.expectEqual(ChordCommandRoute.preview, chordCommandRoute(.credits));
+}
 
 pub const CommandHandlers = struct {
     ctx: *anyopaque,
     quit: *const fn (ctx: *anyopaque) anyerror!void,
     clear_screen: *const fn (ctx: *anyopaque) anyerror!void,
     new_session: *const fn (ctx: *anyopaque) anyerror!void,
+    launch_instance: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    close_instance: *const fn (ctx: *anyopaque) anyerror!void,
+    show_agents: *const fn (ctx: *anyopaque) anyerror!void,
     reset_session: *const fn (ctx: *anyopaque) anyerror!void,
     resume_session: *const fn (ctx: *anyopaque) anyerror!void,
     fork_session: *const fn (ctx: *anyopaque) anyerror!void,
@@ -61,28 +124,32 @@ pub const CommandHandlers = struct {
     attach_image: *const fn (ctx: *anyopaque, path: []const u8) anyerror!void,
     manage_images: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_model: *const fn (ctx: *anyopaque, query: []const u8) anyerror!void,
+    handle_effort: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_permissions: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_allowlist: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     show_stats: *const fn (ctx: *anyopaque) anyerror!void,
     show_usage: *const fn (ctx: *anyopaque) anyerror!void,
     undo_last: *const fn (ctx: *anyopaque) anyerror!void,
     handle_mcp: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_hook: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    trust: *const fn (ctx: *anyopaque) anyerror!void,
+    handle_mods: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_skills: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
-    copy_last: *const fn (ctx: *anyopaque) anyerror!void,
+    copy_last: *const fn (ctx: *anyopaque, target: []const u8) anyerror!void,
     submit_feedback: *const fn (ctx: *anyopaque) anyerror!void,
     create_trace: *const fn (ctx: *anyopaque) anyerror!void,
     compact_history: *const fn (ctx: *anyopaque) anyerror!void,
     handle_settings: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
-    handle_alias: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     show_credits: *const fn (ctx: *anyopaque) anyerror!void,
     paste_clipboard: *const fn (ctx: *anyopaque) anyerror!void,
-    toggle_fast: *const fn (ctx: *anyopaque) anyerror!void,
+    handle_fast: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_ultrafast: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_statusline: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     rename_session: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_notifications: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_workspace: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     handle_shell: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
+    handle_sandbox: *const fn (ctx: *anyopaque, rest: []const u8) anyerror!void,
     show_version: *const fn (ctx: *anyopaque) anyerror!void,
     unknown: *const fn (ctx: *anyopaque, cmd: []const u8) anyerror!void,
 };
@@ -96,6 +163,9 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .quit => .quit,
         .clear_screen => .clear_screen,
         .new_session => .new_session,
+        .launch_instance => .{ .launch_instance = payload },
+        .close_instance => .close_instance,
+        .show_agents => .show_agents,
         .reset_session => .reset_session,
         .resume_session => .resume_session,
         .rename_session => .{ .rename_session = payload },
@@ -108,27 +178,31 @@ fn parsedCommand(kind: SlashKind, payload: []const u8) ParsedCommand {
         .images => .{ .images = payload },
         .image => .{ .image = payload },
         .model => .{ .model = payload },
+        .effort => .{ .effort = payload },
         .permissions => .{ .permissions = payload },
         .allowlist => .{ .allowlist = payload },
         .stats => .stats,
         .usage => .usage,
         .undo => .undo,
         .mcp => .{ .mcp = payload },
+        .hook => .{ .hook = payload },
+        .trust => .trust,
+        .mods => .{ .mods = payload },
         .skills => .{ .skills = payload },
-        .copy => .copy,
+        .copy => .{ .copy = payload },
         .feedback => .feedback,
         .trace => .trace,
         .compact => .compact,
         .settings => .{ .settings = payload },
-        .alias => .{ .alias = payload },
         .credits => .credits,
         .paste => .paste,
-        .fast => .fast,
+        .fast => .{ .fast = payload },
         .ultrafast => .{ .ultrafast = payload },
         .statusline => .{ .statusline = payload },
         .notifications => .{ .notifications = payload },
         .workspace => .{ .workspace = payload },
         .shell => .{ .shell = payload },
+        .sandbox => .{ .sandbox = payload },
         .version => .version,
     };
 }
@@ -146,11 +220,20 @@ pub fn parse(registry: SlashRegistry, cmd: []const u8) ParsedCommand {
     return .unknown;
 }
 
+pub fn removedSlashNotice(cmd: []const u8) ?[]const u8 {
+    const end = std.mem.findScalar(u8, cmd, ' ') orelse cmd.len;
+    if (std.mem.eql(u8, cmd[0..end], "/setup")) return "/setup was removed; use /provider";
+    return null;
+}
+
 pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []const u8) !void {
     switch (parse(registry, cmd)) {
         .quit => try handlers.quit(handlers.ctx),
         .clear_screen => try handlers.clear_screen(handlers.ctx),
         .new_session => try handlers.new_session(handlers.ctx),
+        .launch_instance => |rest| try handlers.launch_instance(handlers.ctx, rest),
+        .close_instance => try handlers.close_instance(handlers.ctx),
+        .show_agents => try handlers.show_agents(handlers.ctx),
         .reset_session => try handlers.reset_session(handlers.ctx),
         .resume_session => try handlers.resume_session(handlers.ctx),
         .rename_session => |rest| try handlers.rename_session(handlers.ctx, rest),
@@ -163,27 +246,31 @@ pub fn route(registry: SlashRegistry, handlers: *const CommandHandlers, cmd: []c
         .image => |path| try handlers.attach_image(handlers.ctx, path),
         .images => |rest| try handlers.manage_images(handlers.ctx, rest),
         .model => |query| try handlers.handle_model(handlers.ctx, query),
+        .effort => |rest| try handlers.handle_effort(handlers.ctx, rest),
         .permissions => |rest| try handlers.handle_permissions(handlers.ctx, rest),
         .allowlist => |rest| try handlers.handle_allowlist(handlers.ctx, rest),
         .stats => try handlers.show_stats(handlers.ctx),
         .usage => try handlers.show_usage(handlers.ctx),
         .undo => try handlers.undo_last(handlers.ctx),
         .mcp => |rest| try handlers.handle_mcp(handlers.ctx, rest),
+        .hook => |rest| try handlers.handle_hook(handlers.ctx, rest),
+        .trust => try handlers.trust(handlers.ctx),
+        .mods => |rest| try handlers.handle_mods(handlers.ctx, rest),
         .skills => |rest| try handlers.handle_skills(handlers.ctx, rest),
-        .copy => try handlers.copy_last(handlers.ctx),
+        .copy => |target| try handlers.copy_last(handlers.ctx, target),
         .feedback => try handlers.submit_feedback(handlers.ctx),
         .trace => try handlers.create_trace(handlers.ctx),
         .compact => try handlers.compact_history(handlers.ctx),
         .settings => |rest| try handlers.handle_settings(handlers.ctx, rest),
-        .alias => |rest| try handlers.handle_alias(handlers.ctx, rest),
         .credits => try handlers.show_credits(handlers.ctx),
         .paste => try handlers.paste_clipboard(handlers.ctx),
-        .fast => try handlers.toggle_fast(handlers.ctx),
+        .fast => |rest| try handlers.handle_fast(handlers.ctx, rest),
         .ultrafast => |rest| try handlers.handle_ultrafast(handlers.ctx, rest),
         .statusline => |rest| try handlers.handle_statusline(handlers.ctx, rest),
         .notifications => |rest| try handlers.handle_notifications(handlers.ctx, rest),
         .workspace => |rest| try handlers.handle_workspace(handlers.ctx, rest),
         .shell => |rest| try handlers.handle_shell(handlers.ctx, rest),
+        .sandbox => |rest| try handlers.handle_sandbox(handlers.ctx, rest),
         .version => try handlers.show_version(handlers.ctx),
         .unknown => try handlers.unknown(handlers.ctx, cmd),
     }
@@ -264,6 +351,7 @@ test "parse rejects removed slash commands" {
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/history"));
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/rules"));
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/background"));
+    try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/alias build zig build"));
 }
 
 test "parse extracts image commands" {
@@ -281,6 +369,17 @@ test "parse extracts image commands" {
     }
 }
 
+test "parse routes hook and its alias to the hook command" {
+    switch (parse(testSlashRegistry(), "/hook")) {
+        .hook => |rest| try std.testing.expectEqualStrings("", rest),
+        else => return error.TestExpectedEqual,
+    }
+    switch (parse(testSlashRegistry(), "/hooks trust lint")) {
+        .hook => |rest| try std.testing.expectEqualStrings("trust lint", rest),
+        else => return error.TestExpectedEqual,
+    }
+}
+
 test "parse extracts mcp command payload" {
     switch (parse(testSlashRegistry(), "/mcp add everything npx -y @modelcontextprotocol/server-everything")) {
         .mcp => |rest| try std.testing.expectEqualStrings("add everything npx -y @modelcontextprotocol/server-everything", rest),
@@ -289,15 +388,24 @@ test "parse extracts mcp command payload" {
 }
 
 test "parse recognizes exact no-payload commands" {
-    try std.testing.expectEqual(ParsedCommand.copy, parse(testSlashRegistry(), "/copy"));
     try std.testing.expectEqual(ParsedCommand.feedback, parse(testSlashRegistry(), "/feedback"));
     try std.testing.expectEqual(ParsedCommand.trace, parse(testSlashRegistry(), "/trace"));
     try std.testing.expectEqual(ParsedCommand.compact, parse(testSlashRegistry(), "/compact"));
     try std.testing.expectEqual(ParsedCommand.credits, parse(testSlashRegistry(), "/credits"));
     try std.testing.expectEqual(ParsedCommand.credits, parse(testSlashRegistry(), "/balance"));
     try std.testing.expectEqual(ParsedCommand.paste, parse(testSlashRegistry(), "/paste"));
-    try std.testing.expectEqual(ParsedCommand.fast, parse(testSlashRegistry(), "/fast"));
     try std.testing.expectEqual(ParsedCommand.version, parse(testSlashRegistry(), "/version"));
+}
+
+test "parse extracts fast command payload" {
+    switch (parse(testSlashRegistry(), "/fast")) {
+        .fast => |rest| try std.testing.expectEqualStrings("", rest),
+        else => return error.TestExpectedEqual,
+    }
+    switch (parse(testSlashRegistry(), "/fast off")) {
+        .fast => |rest| try std.testing.expectEqualStrings("off", rest),
+        else => return error.TestExpectedEqual,
+    }
 }
 
 test "parse extracts ultrafast command payload" {
@@ -316,19 +424,12 @@ test "parse extracts settings command payload" {
         .settings => |rest| try std.testing.expectEqualStrings("", rest),
         else => return error.TestExpectedEqual,
     }
-    switch (parse(testSlashRegistry(), "/settings startup-scrollback")) {
-        .settings => |rest| try std.testing.expectEqualStrings("startup-scrollback", rest),
+    switch (parse(testSlashRegistry(), "/settings foo")) {
+        .settings => |rest| try std.testing.expectEqualStrings("foo", rest),
         else => return error.TestExpectedEqual,
     }
-    switch (parse(testSlashRegistry(), "/settings startup-scrollback off")) {
-        .settings => |rest| try std.testing.expectEqualStrings("startup-scrollback off", rest),
-        else => return error.TestExpectedEqual,
-    }
-}
-
-test "parse extracts alias payload" {
-    switch (parse(testSlashRegistry(), "/alias build zig build")) {
-        .alias => |rest| try std.testing.expectEqualStrings("build zig build", rest),
+    switch (parse(testSlashRegistry(), "/settings foo bar")) {
+        .settings => |rest| try std.testing.expectEqualStrings("foo bar", rest),
         else => return error.TestExpectedEqual,
     }
 }
@@ -341,7 +442,6 @@ test "parse treats unknown and malformed command inputs as unknown" {
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/tasks"));
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/subagents"));
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "hello"));
-    try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/copy extra"));
     try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), " /model claude-opus"));
 }
 
@@ -350,7 +450,6 @@ test "parse tolerates trailing whitespace on exact-match commands" {
     try std.testing.expectEqual(ParsedCommand.quit, parse(testSlashRegistry(), "/quit  "));
     try std.testing.expectEqual(ParsedCommand.quit, parse(testSlashRegistry(), "/exit \t"));
     try std.testing.expectEqual(ParsedCommand.help, parse(testSlashRegistry(), "/help "));
-    try std.testing.expectEqual(ParsedCommand.copy, parse(testSlashRegistry(), "/copy "));
     try std.testing.expectEqual(ParsedCommand.clear_screen, parse(testSlashRegistry(), "/clear\t"));
 }
 
@@ -434,8 +533,9 @@ fn recordShell(ctx: *anyopaque, value: []const u8) anyerror!void {
     testContext(ctx).payload = value;
 }
 
-fn recordCopy(ctx: *anyopaque) anyerror!void {
+fn recordCopy(ctx: *anyopaque, value: []const u8) anyerror!void {
     testContext(ctx).called = "copy";
+    testContext(ctx).payload = value;
 }
 
 fn recordResumeSession(ctx: *anyopaque) anyerror!void {
@@ -487,6 +587,9 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .quit = unexpectedNoPayload,
         .clear_screen = unexpectedNoPayload,
         .new_session = unexpectedNoPayload,
+        .launch_instance = unexpectedPayload,
+        .close_instance = unexpectedNoPayload,
+        .show_agents = unexpectedNoPayload,
         .reset_session = unexpectedNoPayload,
         .resume_session = unexpectedNoPayload,
         .fork_session = unexpectedNoPayload,
@@ -498,28 +601,32 @@ fn testHandlers(ctx: *TestContext) CommandHandlers {
         .attach_image = unexpectedPayload,
         .manage_images = unexpectedPayload,
         .handle_model = unexpectedPayload,
+        .handle_effort = unexpectedPayload,
         .handle_permissions = unexpectedPayload,
         .handle_allowlist = unexpectedPayload,
         .show_stats = unexpectedNoPayload,
         .show_usage = unexpectedNoPayload,
         .undo_last = unexpectedNoPayload,
         .handle_mcp = unexpectedPayload,
+        .handle_hook = unexpectedPayload,
+        .trust = unexpectedNoPayload,
+        .handle_mods = unexpectedPayload,
         .handle_skills = unexpectedPayload,
-        .copy_last = unexpectedNoPayload,
+        .copy_last = unexpectedPayload,
         .submit_feedback = unexpectedNoPayload,
         .create_trace = unexpectedNoPayload,
         .compact_history = unexpectedNoPayload,
         .handle_settings = unexpectedPayload,
-        .handle_alias = unexpectedPayload,
         .show_credits = unexpectedNoPayload,
         .paste_clipboard = unexpectedNoPayload,
-        .toggle_fast = unexpectedNoPayload,
+        .handle_fast = unexpectedPayload,
         .handle_ultrafast = unexpectedPayload,
         .handle_statusline = unexpectedPayload,
         .rename_session = unexpectedPayload,
         .handle_notifications = unexpectedPayload,
         .handle_workspace = unexpectedPayload,
         .handle_shell = unexpectedPayload,
+        .handle_sandbox = unexpectedPayload,
         .show_version = unexpectedNoPayload,
         .unknown = unexpectedPayload,
     };
@@ -536,15 +643,71 @@ test "route passes shell payload" {
     try std.testing.expectEqualStrings("reload", ctx.payload);
 }
 
-test "route calls expected no-payload handler" {
+fn recordSandbox(ctx: *anyopaque, value: []const u8) anyerror!void {
+    const test_context = testContext(ctx);
+    test_context.called = "sandbox";
+    test_context.payload = value;
+}
+
+test "route passes sandbox setup payload" {
     var ctx: TestContext = .{};
     var handlers = testHandlers(&ctx);
-    handlers.copy_last = recordCopy;
+    handlers.handle_sandbox = recordSandbox;
 
-    try route(testSlashRegistry(), &handlers, "/copy");
+    try route(testSlashRegistry(), &handlers, "/sandbox setup");
 
-    try std.testing.expectEqualStrings("copy", ctx.called);
+    try std.testing.expectEqualStrings("sandbox", ctx.called);
+    try std.testing.expectEqualStrings("setup", ctx.payload);
+}
+
+test "route passes an empty sandbox payload when no word follows" {
+    var ctx: TestContext = .{};
+    var handlers = testHandlers(&ctx);
+    handlers.handle_sandbox = recordSandbox;
+
+    try route(testSlashRegistry(), &handlers, "/sandbox");
+
+    try std.testing.expectEqualStrings("sandbox", ctx.called);
     try std.testing.expectEqualStrings("", ctx.payload);
+}
+
+test "route passes an unknown sandbox word to the handler for its usage notice" {
+    var ctx: TestContext = .{};
+    var handlers = testHandlers(&ctx);
+    handlers.handle_sandbox = recordSandbox;
+
+    try route(testSlashRegistry(), &handlers, "/sandbox other");
+
+    try std.testing.expectEqualStrings("sandbox", ctx.called);
+    try std.testing.expectEqualStrings("other", ctx.payload);
+}
+
+test "removed /setup names /provider, and other commands get no removed notice" {
+    try std.testing.expectEqualStrings("/setup was removed; use /provider", removedSlashNotice("/setup").?);
+    try std.testing.expectEqualStrings("/setup was removed; use /provider", removedSlashNotice("/setup extra").?);
+    try std.testing.expect(removedSlashNotice("/provider") == null);
+    try std.testing.expect(removedSlashNotice("/setupx") == null);
+}
+
+test "copy parses and routes its target" {
+    for ([_]struct { cmd: []const u8, target: []const u8 }{
+        .{ .cmd = "/copy", .target = "" },
+        .{ .cmd = "/copy \t", .target = "" },
+        .{ .cmd = "/copy all", .target = "all" },
+        .{ .cmd = "/copy  code_example \t", .target = "code_example" },
+    }) |case| {
+        switch (parse(testSlashRegistry(), case.cmd)) {
+            .copy => |target| try std.testing.expectEqualStrings(case.target, target),
+            else => return error.TestExpectedEqual,
+        }
+        var ctx: TestContext = .{};
+        var handlers = testHandlers(&ctx);
+        handlers.copy_last = recordCopy;
+        try route(testSlashRegistry(), &handlers, case.cmd);
+        try std.testing.expectEqualStrings("copy", ctx.called);
+        try std.testing.expectEqualStrings(case.target, ctx.payload);
+    }
+    try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/copycat"));
 }
 
 test "route calls interactive resume handler" {
@@ -596,12 +759,12 @@ test "route forwards settings payload" {
     var ctx: TestContext = .{};
     var handlers = testHandlers(&ctx);
     handlers.handle_settings = recordSettings;
-    const cmd = "/settings startup-scrollback off";
+    const cmd = "/settings foo bar";
 
     try route(testSlashRegistry(), &handlers, cmd);
 
     try std.testing.expectEqualStrings("settings", ctx.called);
-    try std.testing.expectEqualStrings("startup-scrollback off", ctx.payload);
+    try std.testing.expectEqualStrings("foo bar", ctx.payload);
 }
 
 test "route forwards notifications payload" {
@@ -635,4 +798,21 @@ test "route propagates callback errors" {
     handlers.show_status = failStatus;
 
     try std.testing.expectError(error.TestRouteFailure, route(testSlashRegistry(), &handlers, "/status"));
+}
+
+test "parse recognizes /trust without arguments and routes to trust handler" {
+    try std.testing.expectEqual(ParsedCommand.trust, parse(testSlashRegistry(), "/trust"));
+    try std.testing.expectEqual(ParsedCommand.trust, parse(testSlashRegistry(), "/trust "));
+    try std.testing.expectEqual(ParsedCommand.unknown, parse(testSlashRegistry(), "/trust extra"));
+
+    var ctx: TestContext = .{};
+    var handlers = testHandlers(&ctx);
+    handlers.trust = struct {
+        fn record(raw: *anyopaque) anyerror!void {
+            testContext(raw).called = "trust";
+        }
+    }.record;
+
+    try route(testSlashRegistry(), &handlers, "/trust");
+    try std.testing.expectEqualStrings("trust", ctx.called);
 }

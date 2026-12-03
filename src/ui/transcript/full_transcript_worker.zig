@@ -154,7 +154,6 @@ pub const Source = struct {
 pub const InstalledSource = struct {
     request: full_transcript_page.Request,
     range: full_transcript_page.SourceRange,
-    // Stored projection segments borrow the snapshot's result and handle bytes.
     details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
     capability: ?session_child_store.SessionChildCapability = null,
 
@@ -265,12 +264,13 @@ pub const Task = struct {
             self,
             Task.cancelled,
         );
-        const measurement = full_transcript_screen.measureProjectionInterruptible(
+        const measurement = full_transcript_screen.measureProjectionForPageCacheInterruptible(
             alloc,
             &projection,
             if (self.source.capability) |*capability| capability else null,
             self.source.request.cols,
             &checkpoint,
+            self.source.presentation.bookmark_command_line,
         ) catch |err| {
             self.failure = err;
             self.done.store(true, .release);
@@ -336,6 +336,7 @@ pub fn cloneCommandBlockForPageSnapshot(
         .total_lines = source.total_lines,
         .retained_text_bytes = source.retained_text_bytes,
         .retention_overflow = source.retention_overflow,
+        .tail_trimmed = source.tail_trimmed,
         .overflow_line_index = source.overflow_line_index,
     };
     errdefer clone.deinit(alloc);
@@ -425,7 +426,6 @@ test "installed projection retains saved output and fallback after source dispos
     try std.testing.expect(std.mem.find(u8, rendered, "SAVED_TAIL") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "Full saved result unavailable.") == null);
 
-    // A newly built view must still have a readable preview if the file disappears.
     try result_store.deleteManaged(&installed.capability.?, installed.details.items[0].result_handle.?);
     var missing = try full_transcript_screen.buildProjection(
         alloc,

@@ -7,8 +7,6 @@ const list_window = @import("../shared/list_window.zig");
 pub const capacity = 32;
 pub const Status = enum { loading, ready, empty, unavailable, stale };
 
-/// All paths and spans have independent owned storage. Moving Rows does not
-/// invalidate its slices; no result borrows an index generation or producer stack.
 pub const Rows = struct {
     results: []file_index.SearchResult,
     paths: []u8,
@@ -72,8 +70,6 @@ pub const Receipt = struct {
     revision: u64,
     selected: ?usize,
     window_start: usize,
-    /// File rows the frame painted. The render runtime sets it from the
-    /// committed frame.
     visible_rows: u16 = list_window.default_max_picker_rows,
 };
 
@@ -103,8 +99,6 @@ pub const State = struct {
     refresh_requested: bool = false,
     trusted: bool = false,
     selection_missing: bool = false,
-    /// File rows the last acknowledged frame painted; navigation scrolls the
-    /// window the user sees.
     visible_rows: u16 = list_window.default_max_picker_rows,
     prepared: ?Snapshot = null,
     presented: ?Snapshot = null,
@@ -142,8 +136,6 @@ pub const State = struct {
         self.trusted = false;
     }
 
-    /// Reconciles owned binding state without I/O. Oversized queries cannot acquire
-    /// results; their bounded prefix is retained only to avoid repeated failures.
     pub fn reconcile(self: *State, query: ?file_picker_path.Query, scope_epoch: u64, indexed: bool) bool {
         const q = query orelse {
             if (!self.active) return false;
@@ -177,8 +169,6 @@ pub const State = struct {
         self.lookup_len = if (lookup) |bytes| bytes.len else null;
         if (lookup) |bytes| @memcpy(self.lookup_query[0..bytes.len], bytes);
         if (same_lookup and !self.lookup_dirty) {
-            // Reuse bytes for another occurrence, never its old presentation
-            // authority. Ownership moves into the unacknowledged slot.
             if (self.prepared == null) {
                 self.prepared = self.presented;
                 self.presented = null;
@@ -199,8 +189,6 @@ pub const State = struct {
         return self.active and (self.lookup_dirty or self.source == null or !std.meta.eql(self.source.?, source));
     }
 
-    /// Takes ownership of rows. A producer may stage data but cannot acknowledge
-    /// presentation. Replacing prepared output never changes acceptance authority.
     pub fn stage(self: *State, alloc: std.mem.Allocator, source: file_index.ReadableRevision, status: Status, rows: ?Rows) void {
         if (self.prepared) |*old| old.deinit(alloc);
         self.prepared = .{ .id = self.next_revision, .episode = self.episode, .status = status, .rows = rows };
@@ -276,7 +264,6 @@ pub const State = struct {
         };
     }
 
-    /// No-fail acknowledgement of the exact captured, visibly committed rowset.
     pub fn acknowledge(self: *State, alloc: std.mem.Allocator, receipt: Receipt, index: *usize, window: *usize) void {
         if (!self.active or receipt.episode != self.episode) return;
         if (self.prepared) |ready| {
@@ -335,7 +322,6 @@ test "file picker navigation scrolls within the rows the last frame painted" {
     state.acknowledge(alloc, receipt, &index, &window);
     for (0..7) |_| state.navigate(&index, &window, 1);
     try std.testing.expectEqual(@as(usize, 2), window);
-    // Moving back up keeps the window until the selection reaches its top.
     for (0..5) |_| state.navigate(&index, &window, -1);
     try std.testing.expectEqual(@as(usize, 2), window);
     state.navigate(&index, &window, -1);

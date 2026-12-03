@@ -3,13 +3,16 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const approval_decision = @import("../../core/permissions/approval_decision.zig");
 const paste_blocks = @import("../../core/input/pasted_blocks.zig");
+const paste_framing = @import("../../core/input/paste_framing.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const native_clear_probe_runtime = @import("native_clear_probe.zig");
 const image_attachments = @import("../../core/images/image_attachments.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const types = @import("../../core/shared/types.zig");
+const clipboard_protocol = @import("../terminal/clipboard_protocol.zig");
 const cursor_probe = @import("../terminal/cursor_probe.zig");
+const mode_rearm = @import("../terminal/mode_rearm.zig");
 const theme_monitor = @import("../terminal/theme_monitor.zig");
 const gesture_state = @import("../../core/input/gesture_state.zig");
 const horizontal_navigation = @import("../../core/input/horizontal_navigation.zig");
@@ -19,7 +22,6 @@ const composer_insertion = @import("../../core/input/composer_insertion.zig");
 const kill_ring = @import("../../core/input/kill_ring.zig");
 const entity_spans = @import("../../core/shared/entity_spans.zig");
 const input_action = @import("../../core/input/input_action.zig");
-const vertical_navigation = @import("../../core/input/vertical_navigation.zig");
 const visual_layout = @import("visual_layout.zig");
 const escape_parser = @import("escape_parser.zig");
 const shortcuts = @import("shortcuts.zig");
@@ -61,7 +63,7 @@ pub const shortcutFromControlByte = shortcuts.fromControlByte;
 pub fn approvalActionFromByte(byte: u8) ?approval_decision.Action {
     return switch (byte) {
         3 => .deny,
-        '\r', '\n' => .submit,
+        '\r' => .submit,
         '\t' => .tab,
         0x7F, 0x08 => .backspace,
         '1'...'3' => .{ .number = byte - '1' },
@@ -107,6 +109,13 @@ fn approvalActionFromRawByte(byte: u8) ?approval_decision.Action {
     return approvalActionFromByte(byte);
 }
 
+fn withTerminalInputEnrichment(
+    ingress: input_action.TerminalInputIngress,
+    context: input_action.TerminalDecodeContext,
+) input_action.TerminalInputIngress {
+    return withQuestionInput(withApprovalInput(ingress), context.question_freeform_selected);
+}
+
 fn withApprovalInput(
     ingress: input_action.TerminalInputIngress,
 ) input_action.TerminalInputIngress {
@@ -138,7 +147,7 @@ fn questionActionFromByte(
 ) ?question_prompt.Action {
     return switch (byte) {
         3 => .cancel,
-        '\r', '\n' => .submit,
+        '\r' => .submit,
         '\t' => .next_entry,
         0x7F, 0x08 => if (freeform_selected) .backspace else null,
         '1'...'9' => if (freeform_selected)
@@ -267,6 +276,8 @@ test "question bytes translate to typed prompt actions" {
         question_prompt.Action.submit,
         questionActionFromByte('\r', false).?,
     );
+    try std.testing.expectEqual(@as(?question_prompt.Action, null), questionActionFromByte('\n', false));
+    try std.testing.expectEqual(@as(?question_prompt.Action, null), questionActionFromByte('\n', true));
     try std.testing.expectEqual(
         question_prompt.Action.next_entry,
         questionActionFromByte('\t', false).?,
@@ -376,6 +387,7 @@ test "terminal reply ownership precedes active paste transport" {
 test "approval bytes translate to typed decision actions" {
     try std.testing.expectEqual(approval_decision.Action.deny, approvalActionFromByte(3).?);
     try std.testing.expectEqual(approval_decision.Action.submit, approvalActionFromByte('\r').?);
+    try std.testing.expectEqual(@as(?approval_decision.Action, null), approvalActionFromByte('\n'));
     try std.testing.expectEqual(approval_decision.Action.tab, approvalActionFromByte('\t').?);
     try std.testing.expectEqual(approval_decision.Action.backspace, approvalActionFromByte(0x7F).?);
     try std.testing.expectEqual(
@@ -579,9 +591,27 @@ pub const DeferredSessionInput = union(enum) {
     delivery_epoch,
 };
 
+pub const PendingClipboardTextTarget = struct {
+    owner: paste_framing.Owner,
+    buffer_limit: usize,
+    max_input_len: usize,
+};
+
+pub const PendingClipboardRead = union(enum) {
+    none,
+    ctrl_v_image,
+    paste_event_image,
+    paste_event_text: PendingClipboardTextTarget,
+};
+
 pub const Runtime = struct {
     terminal_cursor_probe: cursor_probe.Parser = .{},
     terminal_theme_monitor: theme_monitor.Monitor = .{},
+    bracketed_paste_rearm: mode_rearm.Schedule = .{},
+    paste_events_enabled: bool = true,
+    paste_events_seen: bool = false,
+    pending_clipboard_read: PendingClipboardRead = .none,
+    terminal_clipboard_reader: clipboard_protocol.Reader = .{},
     deferred_terminal_input_source: ?DeferredTerminalInputSource = null,
     deferred_session_input: std.ArrayList(DeferredSessionInput) = .empty,
     deferred_session_input_index: usize = 0,
@@ -589,11 +619,16 @@ pub const Runtime = struct {
     native_clear_probe: native_clear_probe_runtime.Runtime = .{},
     terminal_action_decoder: terminal_action_decoder.Decoder = .{},
 
+    pub fn pasteEventsProven(self: *const Runtime) bool {
+        return self.paste_events_seen and self.paste_events_enabled;
+    }
+
     pub fn deinit(self: *Runtime, alloc: Allocator) void {
         const dropped = self.discardDeferredSessionInput();
         if (dropped > 0) debug_trace.logf("input", "deferred session input dropped bytes={d} reason=shutdown", .{dropped});
         self.deferred_session_input.deinit(alloc);
         self.native_clear_probe.deinit(alloc);
+        self.terminal_clipboard_reader.deinit(alloc);
     }
 
     pub fn hasDeferredSessionInput(self: *const Runtime) bool {
@@ -667,10 +702,20 @@ pub const Runtime = struct {
         context: input_action.TerminalDecodeContext,
     ) input_action.TerminalInputIngress {
         if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
-        return withQuestionInput(
-            withApprovalInput(self.terminal_action_decoder.feed(byte, context)),
-            context.question_freeform_selected,
-        );
+        return withTerminalInputEnrichment(self.terminal_action_decoder.feed(byte, context), context);
+    }
+
+    pub fn decodeReplayedTerminalByte(
+        self: *Runtime,
+        byte: u8,
+        context: input_action.TerminalDecodeContext,
+    ) input_action.TerminalInputIngress {
+        if (context.paste_active) return terminal_action_decoder.pasteByteIngress(byte);
+        return withTerminalInputEnrichment(self.terminal_action_decoder.feedReplay(byte, context), context);
+    }
+
+    pub fn terminalActionFlushDue(self: *const Runtime, now_ms: i64, timeout_ms: i64) bool {
+        return self.terminal_action_decoder.flushDue(now_ms, timeout_ms);
     }
 
     pub fn flushTerminalAction(
@@ -715,6 +760,53 @@ pub const Runtime = struct {
         };
     }
 };
+
+fn feedRuntimeSequence(
+    runtime: *Runtime,
+    bytes: []const u8,
+    context: input_action.TerminalDecodeContext,
+) input_action.TerminalInputIngress {
+    var ingress = input_action.TerminalInputIngress{};
+    for (bytes) |byte| ingress = runtime.decodeTerminalByte(byte, context);
+    return ingress;
+}
+
+test "replayed bytes keep live enrichment and event, and name no chord" {
+    var runtime: Runtime = .{};
+    defer runtime.deinit(std.testing.allocator);
+    const context: input_action.TerminalDecodeContext = .{
+        .now_ms = 1,
+        .paste_active = false,
+        .cancel_pending = false,
+        .question_freeform_selected = true,
+    };
+
+    for ([_]u8{ '\r', 0x7f, 'x', '1' }) |byte| {
+        const live = runtime.decodeTerminalByte(byte, context);
+        const replay = runtime.decodeReplayedTerminalByte(byte, context);
+        try std.testing.expectEqualDeep(live.event, replay.event);
+        try std.testing.expect(replay.chord == null);
+    }
+
+    for ([_]u8{ 3, 6, 11 }) |byte| {
+        const live = runtime.decodeTerminalByte(byte, context);
+        const replay = runtime.decodeReplayedTerminalByte(byte, context);
+        try std.testing.expectEqualDeep(live.event, replay.event);
+        try std.testing.expect(live.chord != null);
+        try std.testing.expect(replay.chord == null);
+    }
+
+    const near_miss = feedRuntimeSequence(&runtime, "\x1b[102;13u", context);
+    try std.testing.expectEqual(input_action.Action{ .remapped_byte = 6 }, near_miss.event.?.action.action);
+    const near_chord = near_miss.chord.?;
+    try std.testing.expect(near_chord.ctrl and near_chord.super);
+    try std.testing.expectEqual(@as(u8, 'f'), near_chord.key.char);
+    const direct = runtime.decodeTerminalByte(6, context);
+    const replayed = runtime.decodeReplayedTerminalByte(6, context);
+    try std.testing.expectEqualDeep(direct.event, replayed.event);
+    try std.testing.expect(direct.chord != null);
+    try std.testing.expect(replayed.chord == null);
+}
 
 test "deferred session input preserves delivery epochs and enforces a byte limit" {
     var runtime: Runtime = .{};
@@ -2125,18 +2217,14 @@ test "input escape parser recognizes unmodified kitty Escape" {
     try expectEscapeAction("[27;1:1u", .escape);
     try expectEscapeAction("[27;1:2u", .escape);
     try expectEscapeAction("[27;1:3u", .ignore);
-    // Ghostty with Num Lock active sends modifier 128 (bit 7).
     try expectEscapeAction("[27;129u", .escape);
     try expectEscapeAction("[27;129:1u", .escape);
-    // Caps Lock (bit 6) should also be ignored.
     try expectEscapeAction("[27;65u", .escape);
     try expectEscapeAction("[27;65:1u", .escape);
 }
 
 test "input escape parser resolves unmodified kitty Backspace to a delete byte" {
-    // Plain Backspace under the Kitty protocol is single-parameter ESC[127u.
     try expectEscapeAction("[127u", .{ .remapped_byte = 127 });
-    // Modifier param is bitmask+1: ;1 = none, ;3 = Alt, ;9 = Super.
     try expectEscapeAction("[127;1u", .{ .remapped_byte = 127 });
     try expectEscapeAction("[127;3u", .delete_word_left);
     try expectEscapeAction("[127;9u", .delete_to_line_start);
@@ -2146,8 +2234,24 @@ test "input escape parser resolves unmodified kitty Backspace to a delete byte" 
     try expectEscapeAction("[9;1u", .{ .remapped_byte = '\t' });
 }
 
+test "input escape parser maps Ctrl+Backspace to word deletion" {
+    const reports = [_][]const u8{
+        "[127;5u",
+        "[127;6u",
+        "[127;69u",
+        "[127;133u",
+        "[127;5:1u",
+        "[127;5:2u",
+        "[27;5;127~",
+    };
+    for (reports) |report| {
+        try expectEscapeAction(report, .delete_word_left);
+    }
+    try expectEscapeAction("[127;5:3u", .ignore);
+    try expectEscapeAction("[127;13u", .delete_to_line_start);
+}
+
 test "input escape parser resolves unmapped single-parameter CSI u to ignore" {
-    // A null result would leave the leading ESC's pending-cancel armed.
     try expectEscapeAction("[49u", .ignore);
     try expectEscapeAction("[111u", .ignore);
 }
@@ -2161,11 +2265,9 @@ test "input escape parser preserves modified arrow intent" {
 }
 
 test "input escape parser maps kitty keypad keys to their main-row characters" {
-    // Kitty reports keypad keys as dedicated codes: KP_0..KP_9 = 57399-57408.
     try expectEscapeAction("[57399u", .{ .remapped_byte = '0' });
     try expectEscapeAction("[57408u", .{ .remapped_byte = '9' });
     try expectEscapeAction("[57400;1u", .{ .remapped_byte = '1' });
-    // Num Lock (bit 7) is a lock state, not a modifier.
     try expectEscapeAction("[57400;129u", .{ .remapped_byte = '1' });
     try expectEscapeAction("[57409u", .{ .remapped_byte = '.' });
     try expectEscapeAction("[57410u", .{ .remapped_byte = '/' });
@@ -2173,8 +2275,6 @@ test "input escape parser maps kitty keypad keys to their main-row characters" {
     try expectEscapeAction("[57412u", .{ .remapped_byte = '-' });
     try expectEscapeAction("[57413u", .{ .remapped_byte = '+' });
     try expectEscapeAction("[57415u", .{ .remapped_byte = '=' });
-    // Shift keeps the character; the main row has no text for the other
-    // modifiers, and Hyper/Meta must not start typing digits either.
     try expectEscapeAction("[57412;2u", .{ .remapped_byte = '-' });
     try expectEscapeAction("[57410;3u", .ignore);
     try expectEscapeAction("[57410;5u", .ignore);
@@ -2211,21 +2311,16 @@ test "input escape parser keeps keypad Enter, navigation, and Delete contracts" 
     try expectEscapeAction("[3;5~", .delete_word_right);
     try expectEscapeAction("[57426;9u", .delete_to_line_end);
     try expectEscapeAction("[3;9~", .delete_to_line_end);
-    // Keypad keys with no main-row equivalent stay unmapped.
     try expectEscapeAction("[57416u", .ignore);
     try expectEscapeAction("[57425u", .ignore);
     try expectEscapeAction("[57427u", .ignore);
 }
 
 test "input escape parser resolves keypad keys reported with an event type" {
-    // Ghostty can append the Kitty event type as a colon-qualified modifier.
     try expectEscapeAction("[57412;1:1u", .{ .remapped_byte = '-' });
     try expectEscapeAction("[57412;1:2u", .{ .remapped_byte = '-' });
     try expectEscapeAction("[57412;1:3u", .ignore);
-    // A multi-digit event type stays non-actionable instead of collapsing to
-    // its last digit.
     try expectEscapeAction("[57412;1:12u", .ignore);
-    // A colon-qualified report with no event type is not a press.
     try expectEscapeAction("[57412;1:0u", .ignore);
     try expectEscapeAction("[57414;1:0u", .ignore);
     try expectEscapeAction("[57410;1:1u", .{ .remapped_byte = '/' });
@@ -2234,7 +2329,6 @@ test "input escape parser resolves keypad keys reported with an event type" {
 }
 
 test "input escape parser decodes application-keypad SS3 keys" {
-    // A terminal left in keypad application mode reports `ESC O <byte>`.
     try expectEscapeAction("Op", .{ .remapped_byte = '0' });
     try expectEscapeAction("Oq", .{ .remapped_byte = '1' });
     try expectEscapeAction("Ox", .{ .remapped_byte = '8' });
@@ -2247,14 +2341,12 @@ test "input escape parser decodes application-keypad SS3 keys" {
     try expectEscapeAction("Oo", .{ .remapped_byte = '/' });
     try expectEscapeAction("OM", .{ .remapped_byte = '\r' });
     try expectEscapeAction("OX", .{ .remapped_byte = '=' });
-    // Arrows, Home, and End keep their existing SS3 mapping.
     try expectEscapeAction("OA", .cursor_up);
     try expectEscapeAction("OB", .cursor_down);
     try expectEscapeAction("OC", .cursor_right);
     try expectEscapeAction("OD", .cursor_left);
     try expectEscapeAction("OH", .home);
     try expectEscapeAction("OF", .end);
-    // F1-F4 and the keypad bytes with no main-row equivalent stay unmapped.
     try expectEscapeAction("OP", .ignore);
     try expectEscapeAction("OQ", .ignore);
     try expectEscapeAction("OR", .ignore);
@@ -2277,7 +2369,7 @@ test "input escape parser preserves double escape meta behavior" {
     var param: u16 = 0;
     var param2: u16 = 0;
     try std.testing.expectEqual(@as(?InputEscapeAction, null), consumeInputEscapeByte(&stage, &param, &param2, 0x1b));
-    stage = 0; // timeout/reset between escape sequences clears Meta intent
+    stage = 0;
     stage = 1;
     try std.testing.expectEqual(@as(?InputEscapeAction, null), consumeInputEscapeByte(&stage, &param, &param2, '['));
     try std.testing.expectEqual(@as(?InputEscapeAction, .cursor_up), consumeInputEscapeByte(&stage, &param, &param2, 'A'));
@@ -2287,6 +2379,31 @@ test "input escape parser handles alt+d as delete_word_right" {
     try expectEscapeAction("d", .{ .composer_shortcut = .delete_word_right });
     try expectEscapeAction("[100;3u", .delete_word_right);
     try expectEscapeAction("[27;3;100~", .delete_word_right);
+}
+
+test "input escape parser keeps Alt+m and Ctrl+digit events unchanged; their chords are named by the decoder" {
+    try expectEscapeAction("m", .ignore);
+    try expectEscapeAction("[109;3u", .ignore);
+    try expectEscapeAction("[27;3;109~", .ignore);
+    inline for (1..10) |slot| {
+        const digit = '0' + slot;
+        try expectEscapeAction(std.fmt.comptimePrint("[{d};5u", .{digit}), .ignore);
+        try expectEscapeAction(std.fmt.comptimePrint("[27;5;{d}~", .{digit}), .ignore);
+    }
+    try expectEscapeAction("[57400;5u", .ignore);
+}
+
+test "input escape parser keeps near-miss and ambiguous Alt+m and Ctrl+digit unassigned" {
+    try expectEscapeAction("\x1bm", .ignore);
+    try expectEscapeAction("[109;4u", .ignore);
+    try expectEscapeAction("[109;7u", .{ .remapped_byte = 13 });
+    try expectEscapeAction("[48;5u", .ignore);
+    try expectEscapeAction("[49;6u", .ignore);
+    try expectEscapeAction("[109;3:3u", .ignore);
+    try expectEscapeAction("[49;5:3u", .ignore);
+    try expectEscapeAction("\x1b[49;5u", .ignore);
+    try expectEscapeAction("\x1b[27;5;49~", .ignore);
+    try expectEscapeAction("\x1b[109;3u", .ignore);
 }
 
 test "input escape parser handles kitty alt+b and alt+f as word navigation" {
@@ -2922,7 +3039,6 @@ test "input escape parser handles shift+tab sequences" {
 }
 
 test "input escape parser handles modifyOtherKeys shift+enter sequence" {
-    // ESC[27;2;13~ — modifyOtherKeys format for Shift+Enter
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -3094,7 +3210,6 @@ test "input escape parser rearms on fresh escape after incomplete sequence" {
 }
 
 test "input escape parser handles ctrl+c csi u sequence" {
-    // ESC[99;5u — Kitty protocol for Ctrl+C (keycode 99='c', modifier 5=ctrl+1)
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -3113,7 +3228,6 @@ test "input escape parser handles ctrl+c csi u sequence" {
 }
 
 test "input escape parser handles ctrl+v csi u sequence" {
-    // ESC[118;5u — Kitty protocol for Ctrl+V (keycode 118='v', modifier 5=ctrl+1)
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -3148,6 +3262,19 @@ test "input escape parser admits raw ctrl+p control byte" {
     try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(14));
 }
 
+test "input escape parser admits ctrl+t, raw or reported as a key, as the effort cycle" {
+    try std.testing.expectEqual(@as(?InputEscapeAction, .cycle_effort), controlByteFeatureAction(20));
+    try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(19));
+    try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(21));
+    try expectEscapeAction("[116;5u", .{ .remapped_byte = 20 });
+}
+
+test "input escape parser admits ctrl+x, raw or reported as a key, as the agent list" {
+    try std.testing.expectEqual(@as(?InputEscapeAction, .open_agent_list), controlByteFeatureAction(24));
+    try std.testing.expectEqual(@as(?InputEscapeAction, null), controlByteFeatureAction(25));
+    try expectEscapeAction("[120;5u", .{ .remapped_byte = 24 });
+}
+
 test "input escape parser handles ctrl+o csi u sequence" {
     var stage: u8 = 1;
     var param: u16 = 0;
@@ -3171,7 +3298,6 @@ test "input escape parser ignores meta o" {
 }
 
 test "input escape parser rejects ctrl meta o csi u sequence" {
-    // ESC[111;7u is Ctrl+Meta+O. It must not reach the Ctrl-O action.
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -3182,7 +3308,6 @@ test "input escape parser rejects ctrl meta o csi u sequence" {
 }
 
 test "input escape parser handles modifyOtherKeys ctrl o" {
-    // ESC[27;5;111~ is modifyOtherKeys Ctrl+O.
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -3559,7 +3684,6 @@ test "input escape parser handles ESC f as word_right" {
 }
 
 test "input escape parser handles alt+arrow as word jump" {
-    // ESC[1;3D — Alt+Left
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -3570,7 +3694,6 @@ test "input escape parser handles alt+arrow as word jump" {
     try std.testing.expectEqual(@as(?InputEscapeAction, moveEscape(.word_left, false)), consumeInputEscapeByte(&stage, &param, &param2, 'D'));
     try std.testing.expectEqual(@as(u8, 0), stage);
 
-    // ESC[1;3C — Alt+Right
     stage = 1;
     param = 0;
     param2 = 0;
@@ -3586,7 +3709,6 @@ test "input escape parser handles double-ESC as meta prefix for arrows" {
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
-    // ESC ESC [ A — Option+Up on terminals that send Meta as ESC prefix
     try std.testing.expectEqual(@as(?InputEscapeAction, null), consumeInputEscapeByte(&stage, &param, &param2, 0x1b));
     try std.testing.expectEqual(@as(?InputEscapeAction, null), consumeInputEscapeByte(&stage, &param, &param2, '['));
     try std.testing.expectEqual(@as(?InputEscapeAction, moveEscape(.paragraph_up, false)), consumeInputEscapeByte(&stage, &param, &param2, 'A'));
@@ -3620,7 +3742,6 @@ test "input escape parser handles ESC 0x08 as delete_word_left" {
 }
 
 test "input escape parser handles alt+delete as delete_word_right" {
-    // ESC[3;3~ — Alt+Forward-Delete
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -3853,7 +3974,6 @@ test "deleteWordRight removes the next word from input" {
 }
 
 test "input escape parser handles alt+backspace (kitty) as delete_word_left" {
-    // ESC[127;3u — Kitty protocol for Alt+Backspace (keycode 127, modifier 3=alt+1)
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -3868,7 +3988,6 @@ test "input escape parser handles alt+backspace (kitty) as delete_word_left" {
 }
 
 test "input escape parser handles cmd+backspace as delete_to_line_start" {
-    // ESC[127;9u — Kitty protocol for Cmd+Backspace (keycode 127, modifier 9=super+1)
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -3883,7 +4002,6 @@ test "input escape parser handles cmd+backspace as delete_to_line_start" {
 }
 
 test "input escape parser handles cmd+fn+delete as delete_to_line_end" {
-    // ESC[3;9~ — CSI for Cmd+Forward-Delete (keycode 3, modifier 9=super+1)
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -4323,7 +4441,7 @@ test "line deletion boundary no-ops preserve the kill ring" {
     try runtime.insertionState().insertSlice(std.testing.allocator, "alpha\nbeta", .preserve);
     try runtime.kill_ring.text.appendSlice(std.testing.allocator, "existing kill");
 
-    runtime.edit_state.cursor = "alpha\n".len;
+    runtime.edit_state.cursor = 0;
     try std.testing.expect(!try runtime.killRingState(null).delete(
         std.testing.allocator,
         .line_start,
@@ -4356,6 +4474,31 @@ test "deleteToLineEnd at non-final eol joins the next logical line" {
     try std.testing.expectEqualStrings("alpha\nbetagamma", runtime.edit_state.input.items);
     try std.testing.expectEqual(@as(usize, "alpha\nbeta".len), runtime.edit_state.cursor);
     try std.testing.expectEqualStrings("\n", runtime.kill_ring.text.items);
+}
+
+test "deleteToLineStart at non-first line start joins and keeps adjacent entities" {
+    const alloc = std.testing.allocator;
+    var runtime = InputRuntime{};
+    defer runtime.deinit(alloc);
+    var images: ImageBlocks = .empty;
+    defer deinitImageBlocksForTest(&images, alloc);
+
+    try runtime.edit_state.input.appendSlice(alloc, "[Pasted text #7, 1 line]\n[Image #8]");
+    try appendPastedBlockForTest(&runtime, alloc, 7, "pasted");
+    try appendImageBlockForTest(&runtime, &images, alloc, 8);
+    runtime.edit_state.cursor = "[Pasted text #7, 1 line]\n".len;
+
+    try std.testing.expect(try runtime.killRingState(&images).delete(alloc, .line_start));
+    try std.testing.expectEqualStrings("[Pasted text #7, 1 line][Image #8]", runtime.edit_state.input.items);
+    try std.testing.expectEqual(@as(usize, "[Pasted text #7, 1 line]".len), runtime.edit_state.cursor);
+    try std.testing.expectEqualStrings("\n", runtime.kill_ring.text.items);
+    try std.testing.expectEqual(@as(usize, 1), runtime.entities.pasted_blocks.items.len);
+    try std.testing.expectEqual(@as(usize, 1), images.items.len);
+    try std.testing.expectEqual(@as(usize, 1), runtime.entities.image_tokens.items.len);
+    try std.testing.expectEqual(
+        @as(usize, "[Pasted text #7, 1 line]".len),
+        runtime.entities.image_tokens.items[0].span.raw_start,
+    );
 }
 
 test "line deletion preserves newline ownership and utf8 outside the range" {
@@ -4400,7 +4543,7 @@ test "line deletion no-op preserves input state and metadata" {
 
     try primeComposerHistoryDraftForTest(&runtime, alloc, "draft");
     try runtime.textReplacementState().replace(alloc, "alpha\n[Pasted text #7, 1 line]\n[Image #8]");
-    runtime.edit_state.cursor = "alpha\n".len;
+    runtime.edit_state.cursor = 0;
     try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
     try appendPastedBlockForTest(&runtime, alloc, 7, "pasted");
     try appendImageBlockForTest(&runtime, &images, alloc, 8);
@@ -4422,26 +4565,31 @@ test "line deletion no-op preserves input state and metadata" {
     try std.testing.expectEqualStrings("draft", runtime.composer_history.draftText().?);
 }
 
-test "line deletion no-ops on empty logical lines and clamps an oversized cursor" {
+test "line deletion on empty logical lines stops only at input boundaries and clamps an oversized cursor" {
     const alloc = std.testing.allocator;
-    const cases = [_]struct {
-        input: []const u8,
-        cursor: usize,
-    }{
-        .{ .input = "", .cursor = 0 },
-        .{ .input = "alpha\n", .cursor = "alpha\n".len },
-    };
 
-    for (cases) |case| {
+    {
         var runtime = InputRuntime{};
         defer runtime.deinit(alloc);
-        try runtime.edit_state.input.appendSlice(alloc, case.input);
         try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
-        runtime.edit_state.cursor = case.cursor;
         try std.testing.expect(!try runtime.killRingState(null).delete(alloc, .line_start));
         try std.testing.expect(!try runtime.killRingState(null).delete(alloc, .line_end));
-        try std.testing.expectEqualStrings(case.input, runtime.edit_state.input.items);
+        try std.testing.expectEqualStrings("", runtime.edit_state.input.items);
         try std.testing.expectEqualStrings("existing kill", runtime.kill_ring.text.items);
+    }
+
+    {
+        var runtime = InputRuntime{};
+        defer runtime.deinit(alloc);
+        try runtime.edit_state.input.appendSlice(alloc, "alpha\n");
+        try runtime.kill_ring.text.appendSlice(alloc, "existing kill");
+        runtime.edit_state.cursor = "alpha\n".len;
+        try std.testing.expect(!try runtime.killRingState(null).delete(alloc, .line_end));
+        try std.testing.expectEqualStrings("existing kill", runtime.kill_ring.text.items);
+        try std.testing.expect(try runtime.killRingState(null).delete(alloc, .line_start));
+        try std.testing.expectEqualStrings("alpha", runtime.edit_state.input.items);
+        try std.testing.expectEqual(@as(usize, "alpha".len), runtime.edit_state.cursor);
+        try std.testing.expectEqualStrings("\n", runtime.kill_ring.text.items);
     }
 
     var runtime = InputRuntime{};
@@ -4807,7 +4955,6 @@ test "composer insertion inserts at cursor and advances" {
 }
 
 test "input escape parser handles cmd+arrow as home/end" {
-    // ESC[1;9D — Cmd+Left (modifier 9=super+1)
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -4818,7 +4965,6 @@ test "input escape parser handles cmd+arrow as home/end" {
     try std.testing.expectEqual(@as(?InputEscapeAction, moveEscape(.line_start, false)), consumeInputEscapeByte(&stage, &param, &param2, 'D'));
     try std.testing.expectEqual(@as(u8, 0), stage);
 
-    // ESC[1;9C — Cmd+Right
     stage = 1;
     param = 0;
     param2 = 0;
@@ -4829,7 +4975,6 @@ test "input escape parser handles cmd+arrow as home/end" {
     try std.testing.expectEqual(@as(?InputEscapeAction, moveEscape(.line_end, false)), consumeInputEscapeByte(&stage, &param, &param2, 'C'));
     try std.testing.expectEqual(@as(u8, 0), stage);
 
-    // ESC[1;9A — Cmd+Up
     stage = 1;
     param = 0;
     param2 = 0;
@@ -4840,7 +4985,6 @@ test "input escape parser handles cmd+arrow as home/end" {
     try std.testing.expectEqual(@as(?InputEscapeAction, moveEscape(.draft_start, false)), consumeInputEscapeByte(&stage, &param, &param2, 'A'));
     try std.testing.expectEqual(@as(u8, 0), stage);
 
-    // ESC[1;9B — Cmd+Down
     stage = 1;
     param = 0;
     param2 = 0;
@@ -4853,7 +4997,6 @@ test "input escape parser handles cmd+arrow as home/end" {
 }
 
 test "input escape parser treats ctrl+enter as ordinary submit" {
-    // ESC[13;5u is Kitty's Ctrl+Enter encoding.
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -4867,7 +5010,6 @@ test "input escape parser treats ctrl+enter as ordinary submit" {
 }
 
 test "input escape parser handles cmd+r as all-session resume picker" {
-    // ESC[114;9u - Kitty protocol for Cmd+R (keycode 'r'=114, modifier 9=super+1)
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -4882,7 +5024,6 @@ test "input escape parser handles cmd+r as all-session resume picker" {
 }
 
 test "input escape parser handles ctrl+a/ctrl+e via kitty protocol" {
-    // ESC[97;5u is Kitty's Ctrl+A encoding.
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -4895,7 +5036,6 @@ test "input escape parser handles ctrl+a/ctrl+e via kitty protocol" {
     try std.testing.expectEqual(@as(?InputEscapeAction, .{ .remapped_byte = 1 }), ctrl_a);
     try std.testing.expectEqual(@as(u8, 0), stage);
 
-    // ESC[101;5u is Kitty's Ctrl+E encoding.
     stage = 1;
     param = 0;
     param2 = 0;
@@ -4911,7 +5051,6 @@ test "input escape parser handles ctrl+a/ctrl+e via kitty protocol" {
 }
 
 test "input escape parser handles ctrl+arrow as word jump" {
-    // ESC[1;5D — Ctrl+Left
     var stage: u8 = 1;
     var param: u16 = 0;
     var param2: u16 = 0;
@@ -4922,7 +5061,6 @@ test "input escape parser handles ctrl+arrow as word jump" {
     try std.testing.expectEqual(@as(?InputEscapeAction, moveEscape(.word_left, false)), consumeInputEscapeByte(&stage, &param, &param2, 'D'));
     try std.testing.expectEqual(@as(u8, 0), stage);
 
-    // ESC[1;5C — Ctrl+Right
     stage = 1;
     param = 0;
     param2 = 0;

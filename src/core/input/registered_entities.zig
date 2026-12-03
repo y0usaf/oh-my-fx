@@ -47,8 +47,6 @@ pub const BindError = error{
     Overflow,
 };
 
-/// Owns pasted block backing text and skill token strings. Image token records
-/// are non-owning references to attachments held by the interactive runtime.
 pub const State = struct {
     pasted_blocks: std.ArrayList(paste_blocks.PastedBlock) = .empty,
     image_tokens: std.ArrayList(entity_spans.ImageTokenSpan) = .empty,

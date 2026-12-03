@@ -2,16 +2,15 @@ const std = @import("std");
 const tool_dispatch = @import("../tooling/tool_dispatch.zig");
 const Allocator = std.mem.Allocator;
 const collections = @import("../shared/collections.zig");
+const core_types = @import("../shared/types.zig");
 const max_mcp_tool_tags: usize = 16;
 
-/// One alias authority for a session. Retired names remain reserved so a later
-/// catalog cannot silently assign an advertised name to a different tool.
 pub const Registry = struct {
     const max_aliases: usize = 64 * 1024;
     alloc: Allocator,
     mutex: std.Io.Mutex = .init,
-    by_identity: std.StringHashMapUnmanaged([]u8) = .empty,
-    aliases: std.StringHashMapUnmanaged([]const u8) = .empty,
+    by_identity: collections.StringArrayMap([]u8) = .empty,
+    aliases: collections.StringArrayMap([]const u8) = .empty,
 
     pub fn init(alloc: Allocator) Registry {
         return .{ .alloc = alloc };
@@ -27,7 +26,6 @@ pub const Registry = struct {
         self.aliases.deinit(self.alloc);
     }
 
-    /// Borrows the server identity until the registry is destroyed.
     pub fn serverName(self: *Registry, alias: []const u8) ?[]const u8 {
         const io = @import("../shared/io.zig").getIo();
         self.mutex.lockUncancelable(io);
@@ -35,8 +33,6 @@ pub const Registry = struct {
         return self.aliases.get(alias);
     }
 
-    /// Returns an owned alias. Concurrent startup, refresh, and recovery share
-    /// this assignment; published catalogs never own the reservation storage.
     pub fn name(self: *Registry, alloc: Allocator, builtins: tool_dispatch.Registry, server: []const u8, tool: []const u8) (Allocator.Error || error{McpToolNameLimitExceeded})![]u8 {
         const io = @import("../shared/io.zig").getIo();
         self.mutex.lockUncancelable(io);
@@ -70,11 +66,10 @@ pub const Registry = struct {
     }
 };
 
-/// Match the configured namespace without allocating or interpreting tool arguments.
 pub fn matchesServer(name: []const u8, server_name: []const u8) bool {
-    if (!std.mem.startsWith(u8, name, "mcp_")) return false;
+    if (!core_types.isMcpToolName(name)) return false;
     const source = if (server_name.len == 0) "server" else server_name;
-    const segment = name[4..];
+    const segment = name[core_types.mcp_tool_prefix.len..];
     for (source, 0..) |byte, index| {
         if (index >= segment.len) return false;
         const normalized = if (isIdentifierByte(byte)) byte else '_';
@@ -87,7 +82,7 @@ fn buildBaseToolName(alloc: Allocator, server_name: []const u8, tool_name: []con
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
 
-    try out.writer.writeAll("mcp_");
+    try out.writer.writeAll(core_types.mcp_tool_prefix);
     if (server_name.len == 0) {
         try out.writer.writeAll("server");
     } else {

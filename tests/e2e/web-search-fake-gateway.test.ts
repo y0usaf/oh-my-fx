@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { EventEmitter } from "node:events";
 import { spawn as nodeSpawn, type ChildProcess } from "node:child_process";
 import {
   existsSync,
@@ -12,7 +13,8 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { LineQueue } from "./line-queue";
 import {
   AUTO_EXA_WITHOUT_DURABLE_TOOLS_SERIALIZED_TOOL_NAMES,
   customProviderGuidanceState,
@@ -266,7 +268,6 @@ function startFakeGateway(
       }
       if (req.method !== "POST") return new Response("not found", { status: 404 });
       const body = await req.text();
-      // Title generation side calls bypass the queued responses entirely.
       if (body.includes(TITLE_GENERATION_MARKER)) {
         titleRequests.push({ body, headers: req.headers });
         return fakeGatewayTitleDefault();
@@ -313,9 +314,9 @@ function fakeGatewayEnv(
     VERCEL_OIDC_TOKEN: undefined,
     FX_GATEWAY_BASE_URL: gateway.baseUrl,
     FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
-    FX_E2E_GATEWAY_CREDITS_URL: undefined,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CREDITS_URL: undefined,
     FX_MODEL: OUTER_MODEL,
     ...extra,
   };
@@ -359,8 +360,7 @@ function toolResultText(body: string, callId: string): string {
 
 class AcpClient {
   private buffer = "";
-  private lines: string[] = [];
-  private waiters: Array<(line: string) => void> = [];
+  private queue = new LineQueue();
   private closed = false;
   private activeSessionId: string | null = null;
 
@@ -371,9 +371,7 @@ class AcpClient {
       this.buffer = parts.pop() ?? "";
       for (const line of parts) {
         if (!line.trim()) continue;
-        const waiter = this.waiters.shift();
-        if (waiter) waiter(line);
-        else this.lines.push(line);
+        this.queue.push(line);
       }
     });
     proc.on("close", () => {
@@ -383,7 +381,7 @@ class AcpClient {
 
   static create(cwd: string, env: Record<string, string | undefined>) {
     const definedEnv = Object.fromEntries(
-      Object.entries({ ...process.env, NO_COLOR: "1", ...env }).filter(
+      Object.entries(fxChildEnv({ NO_COLOR: "1", ...env })).filter(
         (entry): entry is [string, string] => entry[1] !== undefined,
       ),
     );
@@ -415,18 +413,7 @@ class AcpClient {
   }
 
   async readLine(timeoutMs = TIMEOUT): Promise<any> {
-    const line = await new Promise<string>((resolve, reject) => {
-      const buffered = this.lines.shift();
-      if (buffered) {
-        resolve(buffered);
-        return;
-      }
-      const timer = setTimeout(() => reject(new Error("ACP read timeout")), timeoutMs);
-      this.waiters.push((value) => {
-        clearTimeout(timer);
-        resolve(value);
-      });
-    });
+    const line = await this.queue.next(timeoutMs, () => new Error("ACP read timeout"));
     return JSON.parse(line);
   }
 
@@ -604,7 +591,7 @@ describe("web_search Gateway fixture", () => {
         for (const request of [initial, continuing]) {
           expect(findUnavailableCapabilityReferences(request)).toEqual([]);
           expect(customProviderGuidanceState(request)).toEqual({
-            providerToolIndices: [13],
+            providerToolIndices: [9],
             guidanceMessageIndices: [1],
           });
           expect(
@@ -614,7 +601,7 @@ describe("web_search Gateway fixture", () => {
           ).toHaveLength(1);
         }
         expect(toolByName(initial, "web_fetch")?.description).toContain(
-          "broad or current web research",
+          "public http(s) URL",
         );
         expect(toolByName(initial, "web_fetch")?.description).not.toContain(
           "web_search",
@@ -666,7 +653,7 @@ describe("web_search Gateway fixture", () => {
         expect(gateway.requests).toHaveLength(1);
 
         const resumed = await runFx(
-          ["ask", "--auto", "--json", "--resume-id", saved.session_id, "Summarize the saved search."],
+          ["ask", "--auto", "--json", "--resume", saved.session_id, "Summarize the saved search."],
           { cwd: root.workspace, env, timeoutMs: TIMEOUT },
         );
         expect(resumed.code).toBe(0);
@@ -846,7 +833,7 @@ describe("web_search Gateway fixture", () => {
         );
         expect(findUnavailableCapabilityReferences(request)).toEqual([]);
         expect(customProviderGuidanceState(request)).toEqual({
-          providerToolIndices: [13],
+          providerToolIndices: [9],
           guidanceMessageIndices: [1],
         });
       } finally {
@@ -1258,4 +1245,18 @@ describe("web_search Gateway fixture", () => {
     TIMEOUT,
   );
 
+});
+
+describe("the ACP test client's reader", () => {
+  test("a read that timed out does not take the next line", async () => {
+    const proc = Object.assign(new EventEmitter(), {
+      stdout: new EventEmitter(),
+      stderr: new EventEmitter(),
+      stdin: { write() {} },
+    });
+    const client = new (AcpClient as any)(proc);
+    await expect(client.readLine(30)).rejects.toThrow("ACP read timeout");
+    proc.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: 7, result: {} })}\n`));
+    expect(await client.readLine(500)).toEqual({ id: 7, result: {} });
+  });
 });

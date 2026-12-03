@@ -48,12 +48,6 @@ pub const Invocation = struct {
 };
 pub const rush_internal_mode = "--fx-internal-rush";
 
-/// Builds the argv used to re-exec the embedded Rush app through fx.
-///
-/// `self_executable` is comptime so release callers can provide the absolute
-/// fx path from build configuration without discovering it at runtime. Tests
-/// and development builds may pass null, which deliberately uses the stable
-/// internal executable token.
 pub fn rushInvocation(
     self_executable: ?[]const u8,
     clean_start: bool,
@@ -82,16 +76,11 @@ pub fn capturedRushInvocation(
     return invocation;
 }
 
-/// Builds the argv that re-executes this omfx process as the embedded rush
-/// shell, resolving the on-disk self path so spawns do not depend on PATH.
 pub fn capturedSelfInvocation(
     alloc: Allocator,
     clean_start: bool,
     command: []const u8,
 ) (ResolveError || Allocator.Error)!Invocation {
-    // pathForReexec consults the OS for the on-disk executable; on macOS the
-    // underlying query carries a wide error set, which collapses here so the
-    // public resolver error set stays small.
     const self_path = self_exe.pathForReexec(alloc) catch return error.UnsupportedShell;
     var invocation = try rushInvocation(self_path, clean_start);
     removeInteractiveFlag(&invocation);
@@ -176,6 +165,22 @@ pub fn profileShell(
     };
 }
 
+const captured_zsh_user_prelude = "\\builtin trap - TERM; ";
+
+const zsh_unshadow_builtin = "(( ${+functions[builtin]} )) && \\unfunction builtin; ";
+const bash_unshadow_builtin = "\\unset -f builtin; ";
+
+const zsh_command_prelude = zsh_unshadow_builtin ++ "\\builtin unsetopt equals; ";
+
+const runner_launch_shell = "/bin/sh";
+
+pub fn runnerLaunch(command: []const u8) Invocation {
+    var invocation = Invocation{ .path = runner_launch_shell };
+    invocation.append(runner_launch_shell);
+    invocation.setCommand(command);
+    return invocation;
+}
+
 pub fn capturedInvocation(
     alloc: Allocator,
     environment_value: Environment,
@@ -188,14 +193,8 @@ pub fn capturedInvocation(
     return capturedSelfInvocation(alloc, false, command);
 }
 
-/// Stderr marker, followed by a nonce, that a snapshot bootstrap writes with
-/// exit status 125 when the replay stopped before the command could start.
 pub const snapshot_replay_failure_prefix = "fx-shell-snapshot-replay-failed:";
 
-/// Builds the clean-shell argv for a snapshot run. The shell sources the
-/// replay and the command from stdin, so no snapshot text or command appears
-/// in argv. `failure_marker` reaches stderr, with exit status 125, only when
-/// the replay stopped before the command started.
 pub fn snapshotInvocation(
     alloc: Allocator,
     shell_path: []const u8,
@@ -213,16 +212,26 @@ pub fn snapshotInvocation(
             invocation.append("expand_aliases");
         },
     }
+    const park_stderr: []const u8, const restore_stderr: []const u8 = switch (kind) {
+        .zsh => .{ "\\builtin exec 9>&2 2>/dev/null; ", "\\builtin exec 2>&9 9>&-; " },
+        .bash => .{ "exec 9>&2 2>/dev/null; ", "\\builtin unset -f exec; exec 2>&9 9>&-; " },
+    };
+    const load_replay: []const u8 = switch (kind) {
+        .zsh => "\\builtin source /dev/fd/0; ",
+        .bash => "if (( BASH_VERSINFO[0] < 4 )); then \\builtin eval -- \"$(< /dev/fd/0)\"; " ++
+            "else \\builtin source /dev/fd/0; fi; ",
+    };
     var bootstrap: std.ArrayList(u8) = .empty;
     errdefer bootstrap.deinit(alloc);
+    try bootstrap.appendSlice(alloc, park_stderr);
+    try bootstrap.appendSlice(alloc, load_replay);
+    try bootstrap.appendSlice(alloc, "__fx_snapshot_status=$?; ");
+    try bootstrap.appendSlice(alloc, restore_stderr);
     try bootstrap.appendSlice(
         alloc,
-        "\\builtin source /dev/fd/0; __fx_snapshot_status=$?; " ++
-            "if [[ -z ${__fx_snapshot_restored-} ]]; then \\builtin printf '%s' ",
+        "if [[ -z ${__fx_snapshot_restored-} ]]; then \\builtin printf '%s' ",
     );
     try appendShellWord(&bootstrap, alloc, failure_marker);
-    // Re-raise the common termination signals so the supervisor reports a
-    // signal, as it does when the shell runs the command directly.
     try bootstrap.appendSlice(
         alloc,
         " >&2; \\builtin exit 125; fi; " ++
@@ -234,12 +243,9 @@ pub fn snapshotInvocation(
     return invocation;
 }
 
-/// Builds the stdin script for a snapshot run: the replay, the restored flag
-/// the bootstrap checks, and the command. The command is single-quoted so it
-/// is parsed only when `eval` runs, after the replayed aliases exist, and it
-/// runs with stdin from /dev/null so it cannot read the rest of the script.
 pub fn snapshotScript(
     alloc: Allocator,
+    kind: ShellKind,
     replay: []const u8,
     command: []const u8,
 ) Allocator.Error![]u8 {
@@ -247,14 +253,14 @@ pub fn snapshotScript(
     errdefer output.deinit(alloc);
     try output.appendSlice(alloc, replay);
     if (replay.len != 0 and replay[replay.len - 1] != '\n') try output.append(alloc, '\n');
-    try output.appendSlice(alloc, "__fx_snapshot_restored=1\n\\builtin eval -- ");
+    try output.appendSlice(alloc, "__fx_snapshot_restored=1\n");
+    if (kind == .zsh) try output.appendSlice(alloc, zsh_command_prelude);
+    try output.appendSlice(alloc, "\\builtin eval -- ");
     try appendShellWord(&output, alloc, command);
-    try output.appendSlice(alloc, " </dev/null\n");
+    try output.appendSlice(alloc, " </dev/null 2>&9 9>&-\n");
     return output.toOwnedSlice(alloc);
 }
 
-/// Payload section markers written by `snapshotCaptureScript`. Each marker is
-/// followed by `:` and the capture nonce.
 pub const snapshot_marker_prefix = "FXSNAP:";
 
 const zsh_capture_script =
@@ -265,14 +271,19 @@ const zsh_capture_script =
     \\\builtin printf 'FXSNAP:@NONCE@:NAMES\0'
     \\\builtin printf '%s\0' ${(k)aliases} ${(k)galiases} ${(k)saliases} ${(k)functions}
     \\\builtin printf 'FXSNAP:@NONCE@:REPLAY\0'
+    \\\builtin print -r -- '\builtin unalias -a; \builtin unalias -as'
     \\\builtin typeset -p fpath
     \\for __fx_snapshot_name in ${(ko)functions}; do
-    \\  case $__fx_snapshot_name in (_*|prompt_*|__fx_snapshot_*) continue;; esac
+    \\  case $__fx_snapshot_name in (prompt_*|__fx_snapshot_*) continue;; esac
+    \\  if [[ $__fx_snapshot_name == _* ]]; then
+    \\    __fx_snapshot_file=${functions_source[$__fx_snapshot_name]-}
+    \\    if [[ -z $__fx_snapshot_file || ${__fx_snapshot_file:t} == "$__fx_snapshot_name" ]]; then continue; fi
+    \\  fi
     \\  \builtin functions -- $__fx_snapshot_name
     \\done
     \\\builtin alias -L
     \\\builtin alias -sL
-    \\for __fx_snapshot_name in extendedglob globdots nullglob nomatch kshglob shglob globstarshort bareglobqual caseglob numericglobsort rcexpandparam shwordsplit ksharrays magicequalsubst equals braceccl rcquotes shortloops cshnullglob globsubst; do
+    \\for __fx_snapshot_name in extendedglob globdots nullglob nomatch kshglob shglob globstarshort bareglobqual caseglob numericglobsort rcexpandparam shwordsplit ksharrays magicequalsubst braceccl rcquotes shortloops cshnullglob globsubst; do
     \\  if [[ -o $__fx_snapshot_name ]]; then
     \\    \builtin print -r -- "\\builtin setopt $__fx_snapshot_name"
     \\  else
@@ -285,28 +296,29 @@ const zsh_capture_script =
 
 const bash_capture_script =
     \\{
+    \\\unset -f builtin
     \\\builtin printf 'FXSNAP:@NONCE@:ENV\0'
     \\/usr/bin/env -0
     \\\builtin printf 'FXSNAP:@NONCE@:NAMES\0'
     \\\builtin printf '%s\0' $(\builtin compgen -a) $(\builtin compgen -A function)
     \\\builtin printf 'FXSNAP:@NONCE@:REPLAY\0'
-    \\for __fx_snapshot_name in $(\builtin compgen -A function); do
-    \\  case $__fx_snapshot_name in _*|__fx_snapshot_*) continue;; esac
-    \\  \builtin declare -f -- "$__fx_snapshot_name"
-    \\done
-    \\\builtin alias -p
     \\for __fx_snapshot_name in extglob nullglob dotglob globstar nocaseglob failglob nocasematch globasciiranges; do
     \\  \builtin shopt -p "$__fx_snapshot_name" 2>/dev/null
     \\done
+    \\\builtin trap - DEBUG
+    \\\builtin shopt -s extdebug
+    \\__fx_snapshot_sources=$(\builtin declare -F $(\builtin compgen -A function))
+    \\\builtin shopt -u extdebug
+    \\while \builtin read -r __fx_snapshot_name __fx_snapshot_line __fx_snapshot_file; do
+    \\  case $__fx_snapshot_name in __fx_snapshot_*|'') continue;; esac
+    \\  case $__fx_snapshot_name in _*) case $__fx_snapshot_file in *completion*) continue;; esac;; esac
+    \\  \builtin declare -f -- "$__fx_snapshot_name"
+    \\done <<< "$__fx_snapshot_sources"
+    \\\builtin alias -p
     \\\builtin printf '\0FXSNAP:@NONCE@:END\0'
     \\} 2>/dev/null
 ;
 
-/// Builds the script a login shell runs once to capture its state as a
-/// NUL-delimited payload: exported environment, alias and function names, and
-/// a replay of functions, aliases, and selected options. Every section marker
-/// carries `nonce`, so output printed by the user's startup files cannot be
-/// mistaken for the payload. `nonce` must be ASCII hex.
 pub fn snapshotCaptureScript(
     alloc: Allocator,
     kind: ShellKind,
@@ -341,6 +353,7 @@ fn removeInteractiveFlag(invocation: *Invocation) void {
 
 pub fn buildBootstrap(
     alloc: Allocator,
+    kind: ShellKind,
     executable: []const u8,
     control_path: []const u8,
     nonce: []const u8,
@@ -366,9 +379,14 @@ pub fn buildBootstrap(
             nonce,
             "command-started",
         );
+        try output.appendSlice(alloc, " || exit 125; ");
+        try output.appendSlice(alloc, switch (kind) {
+            .zsh => zsh_command_prelude,
+            .bash => bash_unshadow_builtin,
+        });
         try output.appendSlice(
             alloc,
-            " || exit 125; builtin eval -- \"$fx_terminal_command\"; " ++
+            "builtin eval -- \"$fx_terminal_command\"; " ++
                 "fx_terminal_status=$?; exit \"$fx_terminal_status\"\n",
         );
     } else {
@@ -425,9 +443,51 @@ fn appendShellWord(
     try output.append(alloc, '\'');
 }
 
+test "snapshot script turns off zsh equals expansion after the replay" {
+    const zsh = try snapshotScript(std.testing.allocator, .zsh, "builtin setopt equals", "echo ======");
+    defer std.testing.allocator.free(zsh);
+    try std.testing.expectEqualStrings(
+        "builtin setopt equals\n__fx_snapshot_restored=1\n" ++
+            "(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals; \\builtin eval -- 'echo ======' </dev/null 2>&9 9>&-\n",
+        zsh,
+    );
+
+    const bash = try snapshotScript(std.testing.allocator, .bash, "", "echo ======");
+    defer std.testing.allocator.free(bash);
+    try std.testing.expectEqualStrings(
+        "__fx_snapshot_restored=1\n\\builtin eval -- 'echo ======' </dev/null 2>&9 9>&-\n",
+        bash,
+    );
+}
+
+test "snapshot bootstrap hides replay errors and restores stderr afterwards" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const tail = "if [[ -z ${__fx_snapshot_restored-} ]]; then \\builtin printf '%s' 'marker' >&2; " ++
+        "\\builtin exit 125; fi; case $__fx_snapshot_status in 129|130|137|143) " ++
+        "\\builtin kill -$((__fx_snapshot_status - 128)) $$;; esac; \\builtin exit $__fx_snapshot_status";
+
+    const zsh = try snapshotInvocation(arena, "/bin/zsh", "marker");
+    try std.testing.expectEqualStrings(
+        "\\builtin exec 9>&2 2>/dev/null; \\builtin source /dev/fd/0; __fx_snapshot_status=$?; " ++
+            "\\builtin exec 2>&9 9>&-; " ++ tail,
+        zsh.argv()[zsh.argv().len - 1],
+    );
+
+    const bash = try snapshotInvocation(arena, "/bin/bash", "marker");
+    try std.testing.expectEqualStrings(
+        "exec 9>&2 2>/dev/null; if (( BASH_VERSINFO[0] < 4 )); then \\builtin eval -- \"$(< /dev/fd/0)\"; " ++
+            "else \\builtin source /dev/fd/0; fi; __fx_snapshot_status=$?; " ++
+            "\\builtin unset -f exec; exec 2>&9 9>&-; " ++ tail,
+        bash.argv()[bash.argv().len - 1],
+    );
+}
+
 test "bootstrap quotes private paths and separates command completion" {
     const commandless = try buildBootstrap(
         std.testing.allocator,
+        .zsh,
         "/tmp/fx'bin",
         "/tmp/control",
         "nonce",
@@ -442,6 +502,7 @@ test "bootstrap quotes private paths and separates command completion" {
 
     const command = try buildBootstrap(
         std.testing.allocator,
+        .zsh,
         "/tmp/fx",
         "/tmp/control",
         "nonce",
@@ -452,11 +513,25 @@ test "bootstrap quotes private paths and separates command completion" {
         std.mem.find(u8, command, "'command-started'") != null,
     );
     try std.testing.expect(
-        std.mem.find(u8, command, "builtin eval --") != null,
+        std.mem.find(u8, command, "|| exit 125; (( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals; builtin eval --") != null,
     );
     try std.testing.expect(
         std.mem.find(u8, command, "exit \"$fx_terminal_status\"") != null,
     );
+
+    const bash_command = try buildBootstrap(
+        std.testing.allocator,
+        .bash,
+        "/tmp/fx",
+        "/tmp/control",
+        "nonce",
+        "/tmp/command",
+    );
+    defer std.testing.allocator.free(bash_command);
+    try std.testing.expect(
+        std.mem.find(u8, bash_command, "|| exit 125; \\unset -f builtin; builtin eval --") != null,
+    );
+    try std.testing.expect(std.mem.find(u8, bash_command, "unsetopt") == null);
 
     const source = try buildSourceCommand(
         std.testing.allocator,
@@ -471,6 +546,7 @@ test "bootstrap quotes private paths and separates command completion" {
 fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
     const bootstrap = try buildBootstrap(
         alloc,
+        .zsh,
         "/tmp/fx",
         "/tmp/control",
         "nonce",
@@ -479,4 +555,24 @@ fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
     defer alloc.free(bootstrap);
     const source = try buildSourceCommand(alloc, "/tmp/bootstrap");
     defer alloc.free(source);
+}
+
+test "bootstrap construction cleans every allocation failure" {
+    try std.testing.checkAllAllocationFailures(
+        testing_allocator.no_resize,
+        checkBootstrapAllocationFailures,
+        .{},
+    );
+}
+
+test "the runner launch is /bin/sh -c with the exec text unchanged, without a login flag" {
+    const text = "exec /opt/fx/fx __fx_runner__ run --root '/Users/example/my repo'\\''s $x' -- 'echo '\\''a b'\\'' $HOME'";
+    const invocation = runnerLaunch(text);
+    try std.testing.expectEqualStrings("/bin/sh", invocation.path);
+    const argv = invocation.argv();
+    try std.testing.expectEqual(@as(usize, 3), argv.len);
+    try std.testing.expectEqualStrings("/bin/sh", argv[0]);
+    try std.testing.expectEqualStrings("-c", argv[1]);
+    try std.testing.expectEqualStrings(text, argv[2]);
+    for (argv) |word| try std.testing.expect(!std.mem.eql(u8, word, "-l"));
 }

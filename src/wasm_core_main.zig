@@ -3,7 +3,10 @@ const build_options = @import("build_options");
 const acp_server = @import("acp/server.zig");
 const js_host_stream_provider = @import("gateway/js_host_stream_provider.zig");
 const host_openai_codex = @import("gateway/host_openai_codex.zig");
+const openai_codex = @import("gateway/openai_codex.zig");
 const host_xai_grok = @import("gateway/host_xai_grok.zig");
+const host_google_gemini = @import("gateway/host_google_gemini.zig");
+const google_gemini = @import("gateway/google_gemini.zig");
 const host_chat_completions = @import("gateway/host_chat_completions.zig");
 const model_provider = @import("core/config/model_provider.zig");
 const context_contract = @import("core/workspace/context_contract.zig");
@@ -28,6 +31,9 @@ comptime {
     if (build_options.wasm_surface != .core) {
         @compileError("fx-core requires -Dwasm-surface=core");
     }
+    if (!build_options.libfx_kernel) {
+        @compileError("fx-core runs libfx's kernel; build it with libfx_kernel true");
+    }
 }
 
 pub const panic = @import("core/hosts/wasm_panic.zig").panic;
@@ -36,7 +42,6 @@ pub fn main(init: std.process.Init) !void {
     io_mod.setIo(init.io);
     io_mod.setEnvironMap(init.environ_map);
     const alloc = std.heap.c_allocator;
-    // FX_CONFIGURED_PROVIDERS defines the app's own provider, if it has one.
     const configured_providers = io_mod.getenv("FX_CONFIGURED_PROVIDERS");
     var custom_context: ?host_chat_completions.Context = null;
     defer if (custom_context) |*context| context.deinit(alloc);
@@ -68,7 +73,6 @@ pub fn main(init: std.process.Init) !void {
         .mode_registry = builtin_modes.registry,
         .credential_override = io_mod.getenv("AI_GATEWAY_API_KEY"),
         .provider_override = try providerOverrideFromEnv(io_mod.getenv("FX_PROVIDER"), if (custom_context) |*context| context else null),
-        // The JS host adds provider credentials at its fetch edge.
         .provider_auth_mode = .host_managed,
         .configured_providers_json = configured_providers,
         .model_override = io_mod.getenv("FX_MODEL"),
@@ -76,9 +80,6 @@ pub fn main(init: std.process.Init) !void {
         .fast_override = fastOverrideFromEnv(io_mod.getenv("FX_FAST")),
         .ultrafast_override = fastOverrideFromEnv(io_mod.getenv("FX_ULTRAFAST")),
         .workspace_root_override = "/",
-        .allow_acp_mcp = false,
-        .allow_native_tools = false,
-        .minimal_kernel = true,
         .host_attachments = js_host_attachments.store,
     });
 }
@@ -89,11 +90,12 @@ const js_host_gateway_provider = gateway_provider.Provider{
 };
 
 const codex_context = host_openai_codex.Context{ .transport = js_host_stream_provider.transport };
-// Mutable: it remembers the Grok client version between requests.
 var grok_context = host_xai_grok.Context{ .transport = js_host_stream_provider.transport };
+const google_context = host_google_gemini.Context{ .transport = js_host_stream_provider.transport };
 
 const js_host_provider_set = set: {
     var providers = provider_set.gateway_only(.{
+        .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true, .declares_effort_levels = true },
         .presentation = provider_catalog.find(.gateway),
         .auth_strategy = .vercel,
         .fallback_model_capabilities_fn = vercel_model_policy.capabilitiesForModel,
@@ -103,6 +105,7 @@ const js_host_provider_set = set: {
         .credits = .{ .fetch_fn = fetchCredits },
     });
     providers.codex = .{
+        .capabilities = openai_codex.bundle_capabilities,
         .presentation = provider_catalog.find(.codex),
         .auth_strategy = .chatgpt,
         .agent_stream = host_openai_codex.provider(@constCast(&codex_context)),
@@ -114,11 +117,15 @@ const js_host_provider_set = set: {
         .agent_stream = host_xai_grok.provider(&grok_context),
         .model_catalog = host_xai_grok.modelCatalogProvider(&grok_context),
     };
+    providers.google = .{
+        .capabilities = google_gemini.bundle_capabilities,
+        .presentation = provider_catalog.find(.google),
+        .agent_stream = host_google_gemini.provider(@constCast(&google_context)),
+        .model_catalog = host_google_gemini.model_catalog_provider,
+    };
     break :set providers;
 };
 
-/// libfx engines run Gateway, Codex, Grok, or the configured provider, bound to
-/// its definition so saved sessions record it. Null keeps the startup provider.
 fn providerOverrideFromEnv(value: ?[]const u8, configured: ?*const host_chat_completions.Context) error{InvalidProvider}!?model_provider.ProviderId {
     const raw = value orelse return null;
     if (configured) |context| {
@@ -129,6 +136,7 @@ fn providerOverrideFromEnv(value: ?[]const u8, configured: ?*const host_chat_com
     if (std.mem.eql(u8, raw, "gateway")) return .gateway;
     if (std.mem.eql(u8, raw, "codex")) return .codex;
     if (std.mem.eql(u8, raw, "grok")) return .grok;
+    if (std.mem.eql(u8, raw, "google")) return .google;
     return error.InvalidProvider;
 }
 
@@ -173,8 +181,6 @@ fn fetchCredits(
     return .{};
 }
 
-/// Parses an FX_FAST or FX_ULTRAFAST host toggle: "true"/"1" enable the
-/// lane, "false"/"0" disable it, and anything else leaves the default in place.
 fn fastOverrideFromEnv(value: ?[]const u8) ?bool {
     const raw = value orelse return null;
     if (std.ascii.eqlIgnoreCase(raw, "true") or std.mem.eql(u8, raw, "1")) return true;

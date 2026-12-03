@@ -1,0 +1,1008 @@
+const std = @import("std");
+const url_authority = @import("url_authority.zig");
+const builtin = @import("builtin");
+const io_mod = @import("io.zig");
+const signal_storm = @import("testing_signal_storm.zig");
+const debug_trace = @import("debug_trace.zig");
+const tls_roots = @import("tls_roots.zig");
+const net_connect = @import("net_connect.zig");
+const poll_once = @import("poll_once.zig");
+const ipv6_loopback = @import("ipv6_loopback.zig");
+
+const HostName = std.Io.net.HostName;
+const Protocol = std.http.Client.Protocol;
+const Connection = std.http.Client.Connection;
+
+pub const max_proxy_url_bytes = 2048;
+pub const max_no_proxy_bytes = 4096;
+
+pub const Route = struct {
+    proxy: std.http.Client.Proxy = undefined,
+    host_buf: [HostName.max_len]u8 = undefined,
+    authorization_buf: [std.http.Client.basic_authorization.max_value_len]u8 = undefined,
+    set: bool = false,
+};
+
+pub const Settings = struct {
+    http: Route = .{},
+    https: Route = .{},
+    no_proxy_buf: [max_no_proxy_bytes]u8 = undefined,
+    no_proxy_len: usize = 0,
+    loaded: bool = false,
+};
+
+pub const Lookup = *const fn (name: []const u8) ?[]const u8;
+
+const http_names = [_][]const u8{ "http_proxy", "HTTP_PROXY", "all_proxy", "ALL_PROXY" };
+const https_names = [_][]const u8{ "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY" };
+const no_proxy_names = [_][]const u8{ "no_proxy", "NO_PROXY" };
+
+const trace_scope = "proxy";
+
+const Found = struct { name: []const u8, value: []const u8 };
+
+fn firstSet(lookup: Lookup, names: []const []const u8) ?Found {
+    for (names) |name| {
+        const raw = lookup(name) orelse continue;
+        const value = std.mem.trim(u8, raw, " \t");
+        if (value.len == 0) continue;
+        return .{ .name = name, .value = value };
+    }
+    return null;
+}
+
+const Parsed = union(enum) {
+    ok,
+    unsupported_scheme: []const u8,
+    invalid,
+};
+
+fn parseInto(route: *Route, value: []const u8) Parsed {
+    if (value.len > max_proxy_url_bytes) return .invalid;
+    var url_buf: [max_proxy_url_bytes]u8 = undefined;
+    const url = if (std.mem.find(u8, value, "://") != null)
+        value
+    else
+        std.mem.print(&url_buf, "http://{s}", .{value}) catch return .invalid;
+    if (url_authority.bracketedAuthorityIsBad(url)) return .invalid;
+    const uri = std.Uri.parse(url) catch return .invalid;
+    const protocol = Protocol.fromUri(uri) orelse return .{ .unsupported_scheme = uri.scheme };
+    if (url_authority.authorityPortIsBad(url)) return .invalid;
+    if (protocol == .tls) return .{ .unsupported_scheme = uri.scheme };
+    var host_tmp: [HostName.max_len]u8 = undefined;
+    const host = HostName.fromUri(uri, &host_tmp) catch return .invalid;
+    @memcpy(route.host_buf[0..host.bytes.len], host.bytes);
+    const authorization: ?[]const u8 = if (uri.user != null or uri.password != null)
+        basicAuthorization(uri, &route.authorization_buf) orelse return .invalid
+    else
+        null;
+    route.proxy = .{
+        .protocol = protocol,
+        .host = .{ .bytes = route.host_buf[0..host.bytes.len] },
+        .authorization = authorization,
+        .port = uri.port orelse defaultPort(protocol),
+        .supports_connect = false,
+    };
+    return .ok;
+}
+
+const basic = std.http.Client.basic_authorization;
+
+fn basicAuthorization(uri: std.Uri, out: *[basic.max_value_len]u8) ?[]const u8 {
+    var user_buf: [basic.max_user_len]u8 = undefined;
+    var password_buf: [basic.max_password_len]u8 = undefined;
+    const user = (uri.user orelse std.Uri.Component.empty).toRaw(&user_buf) catch return null;
+    const password = (uri.password orelse std.Uri.Component.empty).toRaw(&password_buf) catch return null;
+    if (user.len > basic.max_user_len or password.len > basic.max_password_len) return null;
+    var pair_buf: [basic.max_user_len + 1 + basic.max_password_len]u8 = undefined;
+    const pair = std.mem.print(&pair_buf, "{s}:{s}", .{ user, password }) catch return null;
+    return std.mem.print(out, "Basic {b64}", .{pair}) catch null;
+}
+
+fn defaultPort(protocol: Protocol) u16 {
+    return switch (protocol) {
+        .plain => 80,
+        .tls => 443,
+    };
+}
+
+fn loadRoute(route: *Route, lookup: Lookup, names: []const []const u8) void {
+    route.set = false;
+    const found = firstSet(lookup, names) orelse return;
+    switch (parseInto(route, found.value)) {
+        .ok => route.set = true,
+        .unsupported_scheme => |scheme| debug_trace.logf(trace_scope, "event=proxy_ignored variable={s} reason=unsupported_scheme scheme={s}", .{ found.name, scheme }),
+        .invalid => debug_trace.logf(trace_scope, "event=proxy_ignored variable={s} reason=invalid_url", .{found.name}),
+    }
+}
+
+fn wholeEntriesLen(list: []const u8, limit: usize) usize {
+    if (list.len <= limit) return list.len;
+    return std.mem.findScalarLast(u8, list[0 .. limit + 1], ',') orelse 0;
+}
+
+pub fn loadFrom(target: *Settings, lookup: Lookup) void {
+    loadRoute(&target.http, lookup, &http_names);
+    loadRoute(&target.https, lookup, &https_names);
+    target.no_proxy_len = 0;
+    if (firstSet(lookup, &no_proxy_names)) |found| {
+        const kept = wholeEntriesLen(found.value, target.no_proxy_buf.len);
+        @memcpy(target.no_proxy_buf[0..kept], found.value[0..kept]);
+        target.no_proxy_len = kept;
+        if (kept < found.value.len) {
+            debug_trace.logf(trace_scope, "event=no_proxy_truncated variable={s} kept_bytes={d}", .{ found.name, kept });
+        }
+    }
+    target.loaded = true;
+}
+
+pub fn ignoredProxyNote(alloc: std.mem.Allocator, lookup: Lookup) std.mem.Allocator.Error!?[]u8 {
+    var first: ?Found = null;
+    var scheme: ?[]const u8 = null;
+    for ([_][]const []const u8{ &https_names, &http_names }) |names| {
+        const found = firstSet(lookup, names) orelse continue;
+        if (first) |seen| if (std.mem.eql(u8, seen.name, found.name)) continue;
+        var route: Route = .{};
+        switch (parseInto(&route, found.value)) {
+            .ok => continue,
+            .unsupported_scheme => |s| scheme = s,
+            .invalid => scheme = null,
+        }
+        first = found;
+        break;
+    }
+    const found = first orelse return null;
+    if (scheme) |s| return try alloc.print(
+        "{s} names a {s} proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.",
+        .{ found.name, s },
+    );
+    return try alloc.print(
+        "{s} is not a valid proxy URL, so fx connects directly.",
+        .{found.name},
+    );
+}
+
+var settings_lock: std.Io.Mutex = .init;
+var settings: Settings = .{};
+
+pub fn current() *Settings {
+    const io = io_mod.getIo();
+    settings_lock.lockUncancelable(io);
+    defer settings_lock.unlock(io);
+    if (!settings.loaded) loadFrom(&settings, io_mod.getenv);
+    return &settings;
+}
+
+pub fn newClient(alloc: std.mem.Allocator) std.http.Client {
+    const s = current();
+    return .{
+        .allocator = alloc,
+        .io = io_mod.getIo(),
+        .http_proxy = if (s.http.set) &s.http.proxy else null,
+    };
+}
+
+pub const Proxies = struct {
+    http: ?*std.http.Client.Proxy,
+    https: ?*std.http.Client.Proxy = null,
+};
+
+pub fn proxies() Proxies {
+    const s = current();
+    return .{ .http = if (s.http.set) &s.http.proxy else null };
+}
+
+pub fn allDigits(text: []const u8) bool {
+    if (text.len == 0) return false;
+    for (text) |byte| if (!std.ascii.isDigit(byte)) return false;
+    return true;
+}
+
+fn ipv4Loopback(host: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, host, '.');
+    const first = parts.next() orelse return false;
+    if (!std.mem.eql(u8, first, "127")) return false;
+    var count: usize = 1;
+    while (parts.next()) |part| : (count += 1) {
+        if (!allDigits(part)) return false;
+        _ = std.fmt.parseInt(u8, part, 10) catch return false;
+    }
+    return count == 4;
+}
+
+pub fn isLoopback(host: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(host, "localhost") or
+        std.mem.eql(u8, host, "::1") or
+        ipv4Loopback(host);
+}
+
+pub fn bypasses(no_proxy: ?[]const u8, host_text: []const u8) bool {
+    const host = std.mem.trim(u8, host_text, "[]");
+    if (isLoopback(host)) return true;
+    const list = no_proxy orelse return false;
+    var entries = std.mem.splitScalar(u8, list, ',');
+    while (entries.next()) |raw| {
+        const entry = std.mem.trim(u8, raw, " \t");
+        if (entry.len == 0) continue;
+        if (std.mem.eql(u8, entry, "*")) return true;
+        if (std.mem.findAny(u8, entry, "/:") != null) continue;
+        const domain = std.mem.trimStart(u8, entry, ".");
+        if (domain.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(host, domain)) return true;
+        if (host.len > domain.len and host[host.len - domain.len - 1] == '.' and
+            std.ascii.eqlIgnoreCase(host[host.len - domain.len ..], domain)) return true;
+    }
+    return false;
+}
+
+fn noProxy(s: *const Settings) ?[]const u8 {
+    if (s.no_proxy_len == 0) return null;
+    return s.no_proxy_buf[0..s.no_proxy_len];
+}
+
+fn plainNeedsDirect(client: *const std.http.Client, host: []const u8) bool {
+    return client.http_proxy != null and bypasses(noProxy(current()), host);
+}
+
+fn tunnelRoute(host: []const u8) ?*const Route {
+    const s = current();
+    if (!s.https.set or bypasses(noProxy(s), host)) return null;
+    return &s.https;
+}
+
+fn connectPlainDirect(client: *std.http.Client, host: HostName, port: u16) std.http.Client.ConnectTcpError!*Connection {
+    return client.connectTcp(host, port, .plain);
+}
+
+pub const TunnelError = error{
+    ProxyAuthenticationRequired,
+    ProxyConnectFailed,
+};
+
+pub const OpenError = std.http.Client.RequestError || TunnelError;
+pub const ConnectError = std.http.Client.ConnectError || TunnelError;
+
+pub fn connect(client: *std.http.Client, host: HostName, port: u16, protocol: Protocol) ConnectError!*Connection {
+    switch (protocol) {
+        .plain => if (plainNeedsDirect(client, host.bytes)) return connectPlainDirect(client, host, port),
+        .tls => if (tunnelRoute(host.bytes)) |route| return tunnel(client, route, host, port),
+    }
+    return client.connect(host, port, protocol);
+}
+
+pub fn open(
+    client: *std.http.Client,
+    method: std.http.Method,
+    uri: std.Uri,
+    options: std.http.Client.RequestOptions,
+) OpenError!std.http.Client.Request {
+    if (options.connection != null) return ipv6_loopback.request(client, method, uri, options);
+    const protocol = Protocol.fromUri(uri) orelse return ipv6_loopback.request(client, method, uri, options);
+    var host_buf: [HostName.max_len]u8 = undefined;
+    const host = HostName.fromUri(uri, &host_buf) catch return ipv6_loopback.request(client, method, uri, options);
+    const port = uri.port orelse defaultPort(protocol);
+    const connection = switch (protocol) {
+        .plain => if (plainNeedsDirect(client, host.bytes)) try connectPlainDirect(client, host, port) else null,
+        .tls => if (tunnelRoute(host.bytes)) |route| try tunnel(client, route, host, port) else null,
+    } orelse return ipv6_loopback.request(client, method, uri, options);
+    var through = options;
+    through.connection = connection;
+    return client.request(method, uri, through) catch |err| {
+        client.connection_pool.release(connection, client.io);
+        return err;
+    };
+}
+
+fn ensureRoots(client: *std.http.Client, host: HostName) std.http.Client.RequestError!void {
+    const uri: std.Uri = .{ .scheme = "https", .host = .{ .raw = host.bytes } };
+    tls_roots.prepareClient(client, uri) catch |err| return switch (err) {
+        error.Canceled => error.Canceled,
+        error.CertificateBundleLoadFailure, error.SslCertFileUnusable => error.CertificateBundleLoadFailure,
+    };
+}
+
+const max_reply_head_bytes = 8192;
+
+fn tunnel(client: *std.http.Client, route: *const Route, host: HostName, port: u16) ConnectError!*Connection {
+    return tunnelWithin(client, route, host, port, connect_reply_timeout);
+}
+
+const connect_reply_timeout: std.Io.Duration = .fromSeconds(30);
+
+fn tunnelWithin(client: *std.http.Client, route: *const Route, host: HostName, port: u16, reply_timeout: std.Io.Duration) ConnectError!*Connection {
+    const io = client.io;
+    if (try client.connection_pool.findConnection(io, .{ .host = host, .port = port, .protocol = .tls })) |pooled| return pooled;
+    if (comptime !net_connect.tunnels_supported) {
+        debug_trace.logf(trace_scope, "event=tunnel result=unsupported_platform", .{});
+        return error.ProxyConnectFailed;
+    }
+    try ensureRoots(client, host);
+
+    const proxy = &route.proxy;
+    const stream = try proxy.host.connect(io, proxy.port, .{ .mode = .stream });
+    var handed_off = false;
+    defer if (!handed_off) stream.close(io);
+
+    const status = exchangeConnect(io, stream, host.bytes, port, proxy.authorization, reply_timeout) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        error.SendFailed => {
+            traceTunnel(proxy, host, port, "send_failed", null);
+            return error.ProxyConnectFailed;
+        },
+        error.MalformedReply => {
+            traceTunnel(proxy, host, port, "malformed_reply", null);
+            return error.ProxyConnectFailed;
+        },
+        else => {
+            traceTunnel(proxy, host, port, @errorName(err), null);
+            return error.ProxyConnectFailed;
+        },
+    };
+    switch (status) {
+        200...299 => {},
+        407 => {
+            traceTunnel(proxy, host, port, "auth_required", status);
+            return error.ProxyAuthenticationRequired;
+        },
+        else => {
+            traceTunnel(proxy, host, port, "refused", status);
+            return error.ProxyConnectFailed;
+        },
+    }
+
+    const token = net_connect.putTunnel(io, stream.socket) catch {
+        traceTunnel(proxy, host, port, "too_many_tunnels", status);
+        return error.ProxyConnectFailed;
+    };
+    handed_off = true;
+    defer net_connect.dropTunnel(io, token);
+    const connection = client.connectTcpOptions(.{
+        .host = .{ .bytes = net_connect.tunnel_host },
+        .port = token,
+        .protocol = .tls,
+        .proxied_host = host,
+        .proxied_port = port,
+    }) catch |err| {
+        traceTunnel(proxy, host, port, @errorName(err), status);
+        return err;
+    };
+    traceTunnel(proxy, host, port, "ok", status);
+    return connection;
+}
+
+fn traceTunnel(proxy: *const std.http.Client.Proxy, host: HostName, port: u16, result: []const u8, status: ?u16) void {
+    debug_trace.logf(trace_scope, "event=tunnel result={s} status={?d} proxy={s}:{d} target={s}:{d}", .{
+        result, status, proxy.host.bytes, proxy.port, host.bytes, port,
+    });
+}
+
+fn writeConnect(w: *std.Io.Writer, host: []const u8, port: u16, authorization: ?[]const u8) std.Io.Writer.Error!void {
+    const bracket = std.mem.findScalar(u8, host, ':') != null;
+    const open_b: []const u8 = if (bracket) "[" else "";
+    const close_b: []const u8 = if (bracket) "]" else "";
+    try w.print("CONNECT {s}{s}{s}:{d} HTTP/1.1\r\nHost: {s}{s}{s}:{d}\r\n", .{ open_b, host, close_b, port, open_b, host, close_b, port });
+    if (authorization) |value| try w.print("Proxy-Authorization: {s}\r\n", .{value});
+    try w.writeAll("\r\n");
+    try w.flush();
+}
+
+const ExchangeError = error{ SendFailed, MalformedReply } || ReadHeadError;
+
+fn exchangeConnect(
+    io: std.Io,
+    stream: std.Io.net.Stream,
+    host: []const u8,
+    port: u16,
+    authorization: ?[]const u8,
+    timeout: std.Io.Duration,
+) ExchangeError!u16 {
+    const wait: ByteWait = .{ .io = io, .fd = stream.socket.handle, .started = .now(io, .awake), .timeout = timeout };
+    var write_buf: [512]u8 = undefined;
+    var writer = stream.writer(io, &write_buf);
+    writeConnect(&writer.interface, host, port, authorization) catch {
+        if (writer.err) |err| if (err == error.Canceled) return error.Canceled;
+        return error.SendFailed;
+    };
+    var read_buf: [1]u8 = undefined;
+    var reader = stream.reader(io, &read_buf);
+    var head_buf: [max_reply_head_bytes]u8 = undefined;
+    const head = readReplyHead(&reader.interface, &head_buf, wait) catch |err| {
+        if (reader.err) |read_err| if (read_err == error.Canceled) return error.Canceled;
+        return err;
+    };
+    return replyStatus(head) orelse error.MalformedReply;
+}
+
+const ByteWait = struct {
+    io: std.Io,
+    fd: std.posix.fd_t,
+    started: std.Io.Clock.Timestamp,
+    timeout: std.Io.Duration,
+
+    const Error = error{ ReplyTimedOut, ReadFailed } || std.Io.Cancelable;
+
+    fn wait(w: ByteWait) Error!void {
+        const timeout_ms = w.timeout.toMilliseconds();
+        while (true) {
+            try w.io.checkCancel();
+            const waited_ms = w.started.untilNow(w.io).raw.toMilliseconds();
+            if (waited_ms >= timeout_ms) return error.ReplyTimedOut;
+            const slice_ms = @min(net_connect.cancel_check_ms, timeout_ms - waited_ms);
+            var fds = [_]std.posix.pollfd{.{ .fd = w.fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            switch (poll_once.pollOnce(&fds, slice_ms) catch return error.ReadFailed) {
+                .ready => return,
+                .timed_out, .interrupted => {},
+            }
+        }
+    }
+};
+
+const ReadHeadError = error{ ReplyHeadTooLong, ProxyClosed, ReadFailed } || ByteWait.Error;
+
+fn readReplyHead(r: *std.Io.Reader, buf: []u8, wait: ?ByteWait) ReadHeadError![]const u8 {
+    var len: usize = 0;
+    while (true) {
+        if (len == buf.len) return error.ReplyHeadTooLong;
+        if (r.bufferedLen() == 0) if (wait) |w| try w.wait();
+        buf[len] = r.takeByte() catch |err| return switch (err) {
+            error.EndOfStream => error.ProxyClosed,
+            error.ReadFailed => error.ReadFailed,
+        };
+        len += 1;
+        if (len >= 4 and std.mem.eql(u8, buf[len - 4 .. len], "\r\n\r\n")) return buf[0..len];
+    }
+}
+
+fn replyStatus(head: []const u8) ?u16 {
+    const line_end = std.mem.find(u8, head, "\r\n") orelse return null;
+    const line = head[0..line_end];
+    if (line.len < 12) return null;
+    if (!std.mem.eql(u8, line[0..7], "HTTP/1.")) return null;
+    if (!std.ascii.isDigit(line[7])) return null;
+    if (line[8] != ' ') return null;
+    if (line.len > 12 and line[12] != ' ') return null;
+    const code = line[9..12];
+    if (code.len != 3) return null;
+    for (code) |byte| if (!std.ascii.isDigit(byte)) return null;
+    const status = std.fmt.parseInt(u16, code, 10) catch return null;
+    return if (status >= 100) status else null;
+}
+
+const FakeEnv = struct {
+    var pairs: []const [2][]const u8 = &.{};
+
+    fn get(name: []const u8) ?[]const u8 {
+        for (pairs) |pair| {
+            if (std.mem.eql(u8, pair[0], name)) return pair[1];
+        }
+        return null;
+    }
+};
+
+test "proxy variables: the lowercase name wins, and all_proxy is the fallback" {
+    FakeEnv.pairs = &.{
+        .{ "HTTPS_PROXY", "http://upper.test:1" },
+        .{ "https_proxy", "http://lower.test:2" },
+        .{ "all_proxy", "http://all.test:3" },
+    };
+    var s: Settings = .{};
+    loadFrom(&s, FakeEnv.get);
+    try std.testing.expect(s.https.set);
+    try std.testing.expectEqualStrings("lower.test", s.https.proxy.host.bytes);
+    try std.testing.expectEqual(@as(u16, 2), s.https.proxy.port);
+    try std.testing.expect(s.http.set);
+    try std.testing.expectEqualStrings("all.test", s.http.proxy.host.bytes);
+}
+
+test "proxy variables: an empty value is unset and the next name is read" {
+    FakeEnv.pairs = &.{
+        .{ "https_proxy", "" },
+        .{ "HTTPS_PROXY", "http://upper.test:9" },
+    };
+    var s: Settings = .{};
+    loadFrom(&s, FakeEnv.get);
+    try std.testing.expect(s.https.set);
+    try std.testing.expectEqualStrings("upper.test", s.https.proxy.host.bytes);
+    try std.testing.expect(!s.http.set);
+}
+
+test "proxy variables: a socks5 proxy is not used and no fallback is taken" {
+    FakeEnv.pairs = &.{
+        .{ "HTTPS_PROXY", "socks5://user:secret@socks.test:1080" },
+        .{ "all_proxy", "http://all.test:3" },
+    };
+    var s: Settings = .{};
+    loadFrom(&s, FakeEnv.get);
+    try std.testing.expect(!s.https.set);
+    try std.testing.expect(s.http.set);
+}
+
+test "proxy URL: a proxy with no scheme is an http proxy on its port" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "proxy.corp:3128") == .ok);
+    try std.testing.expectEqual(Protocol.plain, route.proxy.protocol);
+    try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
+    try std.testing.expectEqual(@as(u16, 3128), route.proxy.port);
+    try std.testing.expect(route.proxy.authorization == null);
+}
+
+test "proxy URL: credentials with no port are a proxy on its default port" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://user:secret@proxy.corp") == .ok);
+    try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
+    try std.testing.expectEqual(@as(u16, 80), route.proxy.port);
+    var bare: Route = .{};
+    try std.testing.expect(parseInto(&bare, "user:secret@proxy.corp") == .ok);
+    try std.testing.expectEqualStrings("proxy.corp", bare.proxy.host.bytes);
+}
+
+test "proxy URL: a bad port is refused wherever the rest of the URL puts a bracket" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://proxy.corp:+80/?q=://[") == .invalid);
+    try std.testing.expect(parseInto(&route, "http://proxy.corp:8_0/://[") == .invalid);
+    try std.testing.expect(parseInto(&route, "http://user:secret@proxy.corp:8_0/") == .invalid);
+}
+
+test "proxy URL: credentials become the Basic authorization and stay out of the host" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://user:secret@proxy.corp:8080") == .ok);
+    try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
+    try std.testing.expectEqual(@as(u16, 8080), route.proxy.port);
+    try std.testing.expectEqualStrings("Basic dXNlcjpzZWNyZXQ=", route.proxy.authorization.?);
+    try std.testing.expect(std.mem.find(u8, route.proxy.host.bytes, "secret") == null);
+}
+
+test "proxy URL: percent-encoded credentials are decoded before the Basic value" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://u%40x:p%3Ass%2F%25@proxy.corp:8080") == .ok);
+    try std.testing.expectEqualStrings("Basic dUB4OnA6c3MvJQ==", route.proxy.authorization.?);
+    try std.testing.expectEqualStrings("proxy.corp", route.proxy.host.bytes);
+}
+
+test "proxy URL: a user name longer than Basic allows is not used" {
+    var url_buf: [400]u8 = undefined;
+    var route: Route = .{};
+    const longest = try std.mem.print(&url_buf, "http://{s}:p@proxy.corp:8080", .{@as([255]u8, @splat('u'))});
+    try std.testing.expect(parseInto(&route, longest) == .ok);
+    const too_long = try std.mem.print(&url_buf, "http://{s}:p@proxy.corp:8080", .{@as([256]u8, @splat('u'))});
+    try std.testing.expect(parseInto(&route, too_long) == .invalid);
+}
+
+test "proxy URL: an unsupported scheme is reported by name and not parsed" {
+    var route: Route = .{};
+    switch (parseInto(&route, "socks5://user:secret@socks.test:1080")) {
+        .unsupported_scheme => |scheme| try std.testing.expectEqualStrings("socks5", scheme),
+        else => return error.TestUnexpectedResult,
+    }
+    try std.testing.expect(!route.set);
+}
+
+test "NO_PROXY: an entry matches the host exactly or as a domain suffix" {
+    const list = "example.com, .corp.test,10.0.0.0/8,proxy.test:8080";
+    try std.testing.expect(bypasses(list, "example.com"));
+    try std.testing.expect(bypasses(list, "API.Example.COM"));
+    try std.testing.expect(bypasses(list, "api.example.com"));
+    try std.testing.expect(bypasses(list, "a.corp.test"));
+    try std.testing.expect(bypasses(list, "corp.test"));
+    try std.testing.expect(!bypasses(list, "notexample.com"));
+    try std.testing.expect(!bypasses(list, "example.com.evil.test"));
+}
+
+test "NO_PROXY: CIDR and port entries match nothing, and * matches every host" {
+    const list = "10.0.0.0/8,proxy.test:8080";
+    try std.testing.expect(!bypasses(list, "10.1.2.3"));
+    try std.testing.expect(!bypasses(list, "proxy.test"));
+    try std.testing.expect(bypasses("*", "anything.test"));
+    try std.testing.expect(!bypasses(null, "example.com"));
+}
+
+test "NO_PROXY: a value past its limit keeps only whole entries" {
+    try std.testing.expectEqual(@as(usize, 3), wholeEntriesLen("abc", 5));
+    try std.testing.expectEqual(@as(usize, 5), wholeEntriesLen("ab,cd,ef", 5));
+    try std.testing.expectEqual(@as(usize, 2), wholeEntriesLen("ab,cdef", 5));
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("abcdef", 5));
+
+    var value: [max_no_proxy_bytes + 64]u8 = undefined;
+    const filler_len = max_no_proxy_bytes - 12;
+    @memset(value[0..filler_len], 'a');
+    const tail = ",internal.corp.example.com,10.0.0.0/8";
+    @memcpy(value[filler_len..][0..tail.len], tail);
+    const pairs = [_][2][]const u8{.{ "NO_PROXY", value[0 .. filler_len + tail.len] }};
+    FakeEnv.pairs = &pairs;
+    var s: Settings = .{};
+    loadFrom(&s, FakeEnv.get);
+    try std.testing.expectEqual(filler_len, s.no_proxy_len);
+    try std.testing.expect(!bypasses(noProxy(&s), "build.internal.co"));
+}
+
+test "NO_PROXY: a cut inside a port or a CIDR range keeps whole entries" {
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("10.0.0.0/8", 8));
+    try std.testing.expect(!bypasses("10.0.0.0/8", "10.1.2.3"));
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen("proxy.test:8080", 10));
+    try std.testing.expectEqual(@as(usize, 0), wholeEntriesLen(",first", 3));
+    try std.testing.expectEqual(@as(usize, 2), wholeEntriesLen(",a,b", 3));
+    try std.testing.expect(bypasses(",a", "a"));
+    try std.testing.expect(!bypasses(",a", "b"));
+}
+
+test "loopback hosts go direct with or without NO_PROXY" {
+    try std.testing.expect(bypasses(null, "localhost"));
+    try std.testing.expect(bypasses("example.com", "LocalHost"));
+    try std.testing.expect(bypasses(null, "127.0.0.1"));
+    try std.testing.expect(bypasses(null, "127.255.0.9"));
+    try std.testing.expect(bypasses(null, "::1"));
+    try std.testing.expect(bypasses(null, "[::1]"));
+    try std.testing.expect(!bypasses(null, "128.0.0.1"));
+    try std.testing.expect(!bypasses(null, "127.0.0"));
+    try std.testing.expect(!bypasses(null, "10.0.0.1"));
+    try std.testing.expect(!bypasses("example.com", "localhost.example.org"));
+}
+
+test "proxy URL: an https:// proxy is not used, because std cannot run TLS inside TLS" {
+    var route: Route = .{};
+    switch (parseInto(&route, "https://user:secret@proxy.corp:443")) {
+        .unsupported_scheme => |scheme| try std.testing.expectEqualStrings("https", scheme),
+        else => return error.TestUnexpectedResult,
+    }
+}
+
+test "proxy URL: plain HTTP uses std's absolute-form request, never std's CONNECT" {
+    var route: Route = .{};
+    try std.testing.expect(parseInto(&route, "http://user:secret@proxy.corp:8080") == .ok);
+    try std.testing.expect(!route.proxy.supports_connect);
+}
+
+fn fuzzProxyUrl(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [max_proxy_url_bytes + 64]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const value = buffer[0..len];
+    var route: Route = .{};
+    switch (parseInto(&route, value)) {
+        .ok => {
+            try std.testing.expect(value.len <= max_proxy_url_bytes);
+            try std.testing.expect(route.proxy.host.bytes.len > 0);
+            try std.testing.expectEqual(Protocol.plain, route.proxy.protocol);
+            const host_start = @intFromPtr(&route.host_buf);
+            try std.testing.expect(@intFromPtr(route.proxy.host.bytes.ptr) >= host_start);
+            try std.testing.expect(@intFromPtr(route.proxy.host.bytes.ptr) + route.proxy.host.bytes.len <= host_start + route.host_buf.len);
+            if (route.proxy.authorization) |authorization| {
+                try std.testing.expect(std.mem.startsWith(u8, authorization, "Basic "));
+                const start = @intFromPtr(&route.authorization_buf);
+                try std.testing.expect(@intFromPtr(authorization.ptr) >= start);
+                try std.testing.expect(@intFromPtr(authorization.ptr) + authorization.len <= start + route.authorization_buf.len);
+            }
+        },
+        .invalid => {},
+        .unsupported_scheme => |scheme| try std.testing.expect(scheme.len > 0),
+    }
+}
+
+test "a proxy URL parses into a route or is refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzProxyUrl, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "http://proxy.example.com:8080",
+            "socks5://user:p%40ss@proxy.example.com:1080",
+            "https://proxy.example.com:8443",
+            "http://[::1]:8080",
+            "proxy.example.com:3128",
+            "",
+            "http://",
+            "http://user:pa:ss@proxy.example.com:8080/",
+        }) ++ @import("fuzz_corpus").proxy_url.*),
+    });
+}
+
+test "every saved input of the proxy_url fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_url);
+}
+
+fn fuzzProxyNoProxy(_: void, smith: *std.testing.Smith) anyerror!void {
+    var list_buffer: [max_no_proxy_bytes + 64]u8 = undefined;
+    const list_len: usize = @intCast(smith.slice(&list_buffer));
+    var host_buffer: [64]u8 = undefined;
+    const host_len: usize = @intCast(smith.slice(&host_buffer));
+    const list = list_buffer[0..list_len];
+    const host = host_buffer[0..host_len];
+
+    const kept = wholeEntriesLen(list, max_no_proxy_bytes);
+    try std.testing.expect(kept <= @min(list.len, max_no_proxy_bytes));
+    try std.testing.expect(kept == list.len or kept == 0 or list[kept] == ',');
+    if (bypasses(list[0..kept], host)) try std.testing.expect(bypasses(list, host));
+    if (bypasses(list, host)) {
+        const trimmed = std.mem.trim(u8, host, "[]");
+        try std.testing.expect(isLoopback(trimmed) or namedBy(list, trimmed));
+    }
+}
+
+fn namedBy(list: []const u8, host: []const u8) bool {
+    var entries = std.mem.splitScalar(u8, list, ',');
+    while (entries.next()) |raw| {
+        const entry = std.mem.trim(u8, raw, " \t");
+        if (entry.len == 0) continue;
+        if (std.mem.eql(u8, entry, "*")) return true;
+        if (std.mem.findAny(u8, entry, "/:") != null) continue;
+        const domain = std.mem.trimStart(u8, entry, ".");
+        if (domain.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(host, domain)) return true;
+        if (host.len > domain.len and std.ascii.endsWithIgnoreCase(host, domain) and host[host.len - domain.len - 1] == '.') return true;
+    }
+    return false;
+}
+
+test "a NO_PROXY value cuts only at a comma and never adds a bypass on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzProxyNoProxy, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "example.com,.internal.example.com",
+            "localhost,127.0.0.1,::1",
+            "*",
+            "proxy.test:8080,10.0.0.0/8",
+            "",
+            ",,,",
+            ".example.com",
+        }) ++ @import("fuzz_corpus").proxy_no_proxy.*),
+    });
+}
+
+test "every saved input of the proxy_no_proxy fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_no_proxy);
+}
+
+fn fuzzProxyConnectReply(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [max_reply_head_bytes + 64]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const bytes = buffer[0..len];
+    var reader: std.Io.Reader = .fixed(bytes);
+    var head_buffer: [256]u8 = undefined;
+    const head = readReplyHead(&reader, &head_buffer, null) catch return;
+    try std.testing.expect(std.mem.endsWith(u8, head, "\r\n\r\n"));
+    try std.testing.expectEqual(bytes.len - head.len, reader.bufferedLen());
+    if (replyStatus(head)) |status| try std.testing.expect(status >= 100 and status <= 999);
+}
+
+test "a CONNECT reply head is read to its blank line or refused on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzProxyConnectReply, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "HTTP/1.1 200 Connection established\r\n\r\n",
+            "HTTP/1.0 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic\r\n\r\n\x16\x03\x01",
+            "HTTP/1.1 502\r\n\r\n",
+            "SSH-2.0-OpenSSH_9.0\r\n\r\n",
+            "HTTP/1.1 200 OK\r\n",
+            "",
+        }) ++ @import("fuzz_corpus").proxy_connect_reply.*),
+    });
+}
+
+test "every saved input of the proxy_connect_reply fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").proxy_connect_reply);
+}
+
+test "CONNECT head: the credentials go only in Proxy-Authorization, and none are sent without them" {
+    var buf: [256]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeConnect(&w, "api.example.com", 443, "Basic dXNlcjpzZWNyZXQ=");
+    try std.testing.expectEqualStrings(
+        "CONNECT api.example.com:443 HTTP/1.1\r\nHost: api.example.com:443\r\nProxy-Authorization: Basic dXNlcjpzZWNyZXQ=\r\n\r\n",
+        w.buffered(),
+    );
+    w = .fixed(&buf);
+    try writeConnect(&w, "api.example.com", 8443, null);
+    try std.testing.expectEqualStrings("CONNECT api.example.com:8443 HTTP/1.1\r\nHost: api.example.com:8443\r\n\r\n", w.buffered());
+}
+
+test "proxy URL: one longer than max_proxy_url_bytes is not used" {
+    var url: [max_proxy_url_bytes + 1]u8 = @splat('a');
+    const prefix = "http://127.0.0.1:9/";
+    @memcpy(url[0..prefix.len], prefix);
+    for ([_]usize{ max_proxy_url_bytes, max_proxy_url_bytes + 1 }, [_]bool{ true, false }) |len, used| {
+        const pairs = [_][2][]const u8{.{ "HTTPS_PROXY", url[0..len] }};
+        FakeEnv.pairs = &pairs;
+        var s: Settings = .{};
+        loadFrom(&s, FakeEnv.get);
+        try std.testing.expectEqual(used, s.https.set);
+    }
+}
+
+fn testRoute(port: u16) Route {
+    var route: Route = .{ .set = true };
+    route.proxy = .{ .protocol = .plain, .host = .{ .bytes = "127.0.0.1" }, .port = port, .authorization = null, .supports_connect = false };
+    return route;
+}
+
+fn testClient() std.http.Client {
+    var client: std.http.Client = .{ .allocator = std.testing.allocator, .io = std.testing.io };
+    client.now = std.Io.Clock.real.now(std.testing.io);
+    return client;
+}
+
+test "a proxy that takes the connection and never answers CONNECT fails the tunnel by its deadline" {
+    if (comptime !net_connect.tunnels_supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const route = testRoute(server.socket.address.getPort());
+    var client = testClient();
+    defer client.deinit();
+
+    const timeout_ms = 200;
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.ProxyConnectFailed, tunnelWithin(&client, &route, .{ .bytes = "model.test" }, 443, .fromMilliseconds(timeout_ms)));
+    const waited_ms = started.untilNow(io).raw.toMilliseconds();
+    try std.testing.expect(waited_ms >= timeout_ms);
+    try std.testing.expect(waited_ms < timeout_ms + 2_000);
+}
+
+fn tunnelToModelTest(client: *std.http.Client, route: *const Route) ConnectError!*Connection {
+    return tunnel(client, route, .{ .bytes = "model.test" }, 443);
+}
+
+test "a cancel ends a tunnel that waits for the CONNECT reply, as a cancel" {
+    if (comptime !net_connect.tunnels_supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+    var server = try address.listen(io, .{});
+    defer server.deinit(io);
+    const route = testRoute(server.socket.address.getPort());
+    var client = testClient();
+    defer client.deinit();
+
+    var task = try io.concurrent(tunnelToModelTest, .{ &client, &route });
+    errdefer _ = task.cancel(io) catch {};
+    const stream = try server.accept(io);
+    defer stream.close(io);
+    var in: [512]u8 = undefined;
+    var r = stream.reader(io, &in);
+    while (true) {
+        const line = try r.interface.takeDelimiterInclusive('\n');
+        if (std.mem.eql(u8, line, "\r\n")) break;
+    }
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.Canceled, task.cancel(io));
+    try std.testing.expect(started.untilNow(io).raw.toMilliseconds() < 1_000);
+}
+
+test "a storm of signals does not hold the CONNECT wait past its deadline" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const io = std.testing.io;
+    var ends: [2]std.posix.fd_t = undefined;
+    if (std.posix.errno(std.posix.system.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &ends)) != .SUCCESS) return error.TestUnexpectedResult;
+    defer for (ends) |fd| std.Io.Threaded.closeFd(fd);
+    var storm: signal_storm.Storm = .{ .interval = 5, .signals = 400 };
+    try storm.start();
+    defer storm.stop();
+    const timeout_ms: i64 = 300;
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    const wait: ByteWait = .{ .io = io, .fd = ends[0], .started = started, .timeout = .fromMilliseconds(timeout_ms) };
+    try std.testing.expectError(error.ReplyTimedOut, wait.wait());
+    const waited_ms = started.untilNow(io).raw.toMilliseconds();
+    try std.testing.expect(waited_ms >= timeout_ms);
+    try std.testing.expect(waited_ms < timeout_ms + 500);
+}
+
+const DripProxy = struct {
+    server: std.Io.net.Server,
+    serving: ?std.Io.Future(@typeInfo(@TypeOf(serveDrip)).@"fn".return_type.?) = null,
+    drip_ms: u32,
+
+    fn serveDrip(server: *std.Io.net.Server, drip_ms: u32) !void {
+        const stream = try server.accept(std.testing.io);
+        defer stream.close(std.testing.io);
+        var in: [512]u8 = undefined;
+        var r = stream.reader(std.testing.io, &in);
+        while (true) {
+            const line = try r.interface.takeDelimiterInclusive('\n');
+            if (std.mem.eql(u8, line, "\r\n")) break;
+        }
+        var out: [1]u8 = undefined;
+        var w = stream.writer(std.testing.io, &out);
+        for ("HTTP/1.1 200 Connection established\r\n\r\n") |byte| {
+            try w.interface.writeAll(&.{byte});
+            try w.interface.flush();
+            try std.testing.io.sleep(.fromMilliseconds(drip_ms), .awake);
+        }
+    }
+
+    fn start(d: *DripProxy, drip_ms: u32) !void {
+        var address: std.Io.net.IpAddress = .{ .ip4 = .loopback(0) };
+        d.* = .{ .server = try address.listen(std.testing.io, .{ .reuse_address = true }), .drip_ms = drip_ms };
+        d.serving = try std.testing.io.concurrent(serveDrip, .{ &d.server, drip_ms });
+    }
+
+    fn stop(d: *DripProxy) void {
+        if (d.serving) |*f| f.cancel(std.testing.io) catch {};
+        d.server.deinit(std.testing.io);
+    }
+};
+
+test "a CONNECT reply that drips in byte by byte ends at the deadline of the whole reply" {
+    if (comptime !net_connect.tunnels_supported) return error.SkipZigTest;
+    const io = std.testing.io;
+    var proxy: DripProxy = undefined;
+    try proxy.start(60);
+    defer proxy.stop();
+    const route = testRoute(proxy.server.socket.address.getPort());
+    var client = testClient();
+    defer client.deinit();
+
+    const timeout_ms = 200;
+    const started = std.Io.Clock.Timestamp.now(io, .awake);
+    try std.testing.expectError(error.ProxyConnectFailed, tunnelWithin(&client, &route, .{ .bytes = "model.test" }, 443, .fromMilliseconds(timeout_ms)));
+    const waited_ms = started.untilNow(io).raw.toMilliseconds();
+    try std.testing.expect(waited_ms >= timeout_ms);
+    try std.testing.expect(waited_ms < timeout_ms + 1_000);
+}
+
+test "CONNECT head: an IPv6 target is bracketed" {
+    var buf: [128]u8 = undefined;
+    var w: std.Io.Writer = .fixed(&buf);
+    try writeConnect(&w, "2001:db8::1", 443, null);
+    try std.testing.expectEqualStrings("CONNECT [2001:db8::1]:443 HTTP/1.1\r\nHost: [2001:db8::1]:443\r\n\r\n", w.buffered());
+}
+
+test "CONNECT reply: the head is read up to its blank line and the next bytes stay unread" {
+    var r: std.Io.Reader = .fixed("HTTP/1.1 200 Connection established\r\nVia: p\r\n\r\n\x16\x03\x01rest");
+    var buf: [max_reply_head_bytes]u8 = undefined;
+    const head = try readReplyHead(&r, &buf, null);
+    try std.testing.expectEqualStrings("HTTP/1.1 200 Connection established\r\nVia: p\r\n\r\n", head);
+    try std.testing.expectEqualStrings("\x16\x03\x01rest", r.buffered());
+}
+
+test "CONNECT reply: a head with no blank line within the limit, or a closed connection, fails" {
+    var long: [64]u8 = @splat('a');
+    var r: std.Io.Reader = .fixed(&long);
+    var small: [32]u8 = undefined;
+    try std.testing.expectError(error.ReplyHeadTooLong, readReplyHead(&r, &small, null));
+    var closed: std.Io.Reader = .fixed("HTTP/1.1 200 OK\r\n");
+    var buf: [64]u8 = undefined;
+    try std.testing.expectError(error.ProxyClosed, readReplyHead(&closed, &buf, null));
+}
+
+test "CONNECT reply: the status code is read from the status line only" {
+    try std.testing.expectEqual(@as(?u16, 200), replyStatus("HTTP/1.1 200 Connection established\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, 407), replyStatus("HTTP/1.0 407 Proxy Authentication Required\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, 502), replyStatus("HTTP/1.1 502\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("SSH-2.0-OpenSSH\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 2000 OK\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 abc\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 099 Continue\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 000 Continue\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 +20 OK\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1 2_0 OK\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.junk 200 OK\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, null), replyStatus("HTTP/1.1   200 OK\r\n\r\n"));
+    try std.testing.expectEqual(@as(?u16, 200), replyStatus("HTTP/1.1 200\r\n\r\n"));
+}
+
+test "an octet is digits, so a loopback host with a sign or a separator is not one" {
+    try std.testing.expect(allDigits("127"));
+    try std.testing.expect(!allDigits("+27"));
+    try std.testing.expect(!allDigits("1_27"));
+    try std.testing.expect(!allDigits(""));
+    try std.testing.expect(isLoopback("127.0.0.1"));
+    try std.testing.expect(!isLoopback("127.+0.0.1"));
+    try std.testing.expect(!isLoopback("127.0.0_0.1"));
+}
+
+test "ignored proxy note: names the variable and scheme, never the URL or credentials" {
+    FakeEnv.pairs = &.{.{ "HTTPS_PROXY", "socks5://user:secret@socks.test:1080" }};
+    const note = (try ignoredProxyNote(std.testing.allocator, FakeEnv.get)).?;
+    defer std.testing.allocator.free(note);
+    try std.testing.expectEqualStrings("HTTPS_PROXY names a socks5 proxy, which fx does not support, so fx connects directly. Use an http:// proxy URL.", note);
+    try std.testing.expect(std.mem.find(u8, note, "secret") == null);
+    try std.testing.expect(std.mem.find(u8, note, "socks.test") == null);
+}
+
+test "ignored proxy note: one note for all_proxy, none for a usable proxy, and one for a bad URL" {
+    FakeEnv.pairs = &.{.{ "ALL_PROXY", "https://proxy.test:443" }};
+    const all = (try ignoredProxyNote(std.testing.allocator, FakeEnv.get)).?;
+    defer std.testing.allocator.free(all);
+    try std.testing.expect(std.mem.startsWith(u8, all, "ALL_PROXY names a https proxy"));
+
+    FakeEnv.pairs = &.{.{ "HTTPS_PROXY", "http://user:secret@proxy.test:8080" }};
+    try std.testing.expect((try ignoredProxyNote(std.testing.allocator, FakeEnv.get)) == null);
+
+    FakeEnv.pairs = &.{.{ "http_proxy", "http://[bad" }};
+    const bad = (try ignoredProxyNote(std.testing.allocator, FakeEnv.get)).?;
+    defer std.testing.allocator.free(bad);
+    try std.testing.expectEqualStrings("http_proxy is not a valid proxy URL, so fx connects directly.", bad);
+}

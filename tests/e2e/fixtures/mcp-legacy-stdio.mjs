@@ -1,35 +1,36 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
 const pidPath = process.env.FX_MCP_PID_PATH;
 const resultText = process.env.FX_MCP_RESULT_TEXT ?? "LEGACY_MCP_TOOL_RESULT";
 const mode = process.env.FX_MCP_MODE ?? "normal";
 const invalidationReleasePath = process.env.FX_MCP_INVALIDATION_RELEASE_PATH;
-const legacyVersion = process.env.FX_MCP_LEGACY_VERSION ?? "2024-11-05";
+const legacyVersion = process.env.FX_MCP_LEGACY_VERSION ?? "2025-03-26";
 const discoveryVersions = process.env.FX_MCP_LEGACY_DISCOVERY_VERSIONS?.split(",");
 const discoveryMethodNotFound = process.env.FX_MCP_LEGACY_DISCOVERY_METHOD_NOT_FOUND === "1";
 const discoveryInvalidParams = process.env.FX_MCP_LEGACY_DISCOVERY_INVALID_PARAMS === "1";
 const rejectNewerInitialize = process.env.FX_MCP_LEGACY_REJECT_NEWER_INITIALIZE === "1";
 const draft7Pattern = process.env.FX_MCP_DRAFT7_PATTERN;
+const rawFormSchema = process.env.FX_MCP_RAW_FORM_SCHEMA;
+const rawFormSchemaMark = "raw-form-schema-mark";
 const elicitationUrl = process.env.FX_MCP_ELICITATION_URL ?? "https://example.test/authorize";
 const urlRequiredOperation = process.env.FX_MCP_URL_REQUIRED_OPERATION ?? "tools";
 let buffer = Buffer.alloc(0);
 let messageCount = 0;
-// By default this fixture also checks v1's own wire choices: `initialize`
-// opens a fresh process after a discovery probe, and `tools/list` carries no
-// `_meta`. FX_MCP_SPEC_CLIENT=1 accepts any client the spec allows instead.
-const specClient = process.env.FX_MCP_SPEC_CLIENT === "1";
 let sawDiscovery = false;
 let toolsListCalls = 0;
 let currentToolName = "echo";
 let pendingToolCall = null;
+let pendingInitialize = null;
 let urlRequiredSent = false;
 let completionStage = 0;
 
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+if (pidPath) {
+  const pidTempPath = `${pidPath}.${process.pid}.tmp`;
+  writeFileSync(pidTempPath, String(process.pid));
+  renameSync(pidTempPath, pidPath);
+}
 
-// Startup failure modes model a package runner that exits before the server
-// answers initialize, printing npm-style diagnostics to stderr.
 const startupFailure = mode === "startup_exit" || mode === "startup_exit_after_delay";
 if (startupFailure) {
   const fail = () => process.stderr.write(
@@ -40,8 +41,75 @@ if (startupFailure) {
   else setTimeout(fail, 400);
 }
 
+const escapedKeys = (process.env.FX_MCP_ESCAPE_KEYS ?? "").split(",").filter(Boolean);
+function writeEscapedKeys(line) {
+  for (const key of escapedKeys) {
+    const escaped = `${key[0]}\\u${key.charCodeAt(1).toString(16).padStart(4, "0")}${key.slice(2)}`;
+    line = line.replaceAll(`"${key}":`, `"${escaped}":`);
+  }
+  return line;
+}
+
 function send(message) {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+  let line = writeEscapedKeys(JSON.stringify(message));
+  if (rawFormSchema !== undefined) line = line.replace(`"${rawFormSchemaMark}"`, () => rawFormSchema);
+  process.stdout.write(`${line}\n`);
+}
+
+const refused = JSON.parse(process.env.FX_MCP_REFUSED ?? "{}");
+let refusedCalls = 0;
+
+function writeRaw(...parts) {
+  process.stdout.write(Buffer.concat(parts.map((part) => (Buffer.isBuffer(part) ? part : Buffer.from(part)))));
+}
+
+function refusedLine(id, bad) {
+  switch (bad) {
+    case "utf8_last":
+      return [
+        '{"jsonrpc":"2.0","result":{"content":[{"type":"text","text":"x',
+        Buffer.from([0xff, 0xfe]),
+        `"}]},"id":${id}}\n`,
+      ];
+    case "deep_last":
+      return [`{"jsonrpc":"2.0","result":{"content":[],"structuredContent":${'{"a":'.repeat(3000)}1${"}".repeat(3000)}},"id":${id}}\n`];
+    case "utf8_first":
+      return [`{"jsonrpc":"2.0","id":${id},"result":{"content":[{"type":"text","text":"x`, Buffer.from([0xff, 0xfe]), '"}]}}\n'];
+    case "deep_first":
+      return [`{"jsonrpc":"2.0","id":${id},"result":{"content":[],"structuredContent":${'{"a":'.repeat(3000)}1${"}".repeat(3000)}}}\n`];
+    case "duplicate_id":
+      return [`{"jsonrpc":"2.0","id":${id},"id":${id},"result":{"content":[]}}\n`];
+    case "other_id":
+      return [`{"jsonrpc":"2.0","id":${id + 1000},"result":{"content":[{"type":"text","text":"x`, Buffer.from([0xff, 0xfe]), '"}]}}\n'];
+    case "garbage":
+      return [`${"x".repeat(80)}\n`];
+    case "duplicate_escaped":
+      return [`{"jsonrpc":"2.0","id":${id},"result":{"content":[]},"r\\u0065sult":{"content":[]}}\n`];
+    case "cut":
+      return [`{"jsonrpc":"2.0","id":${id},"result":{"content":[{"type":"te\n`];
+    case "cut_no_id":
+      return [`{"jsonrpc":"2.0","result":{"content":[{"type":"te\n`];
+    default:
+      return [];
+  }
+}
+
+function handleRefusedReply(message, spec) {
+  const token = message.params?._meta?.progressToken;
+  writeRaw(...refusedLine(message.id, spec.bad));
+  if (spec.then === "silent") return;
+  if (spec.then === "exit") {
+    setTimeout(() => process.exit(0), 50);
+    return;
+  }
+  let progress = 0;
+  const timer = spec.progressEveryMs
+    ? setInterval(() => send({ jsonrpc: "2.0", method: "notifications/progress", params: { progressToken: token, progress: ++progress } }), spec.progressEveryMs)
+    : undefined;
+  setTimeout(() => {
+    clearInterval(timer);
+    send({ jsonrpc: "2.0", id: message.id, result: { content: [{ type: "text", text: resultText }] } });
+  }, spec.slowMs ?? 0);
 }
 
 function log(message) {
@@ -180,10 +248,12 @@ function handle(message) {
   log(message);
 
   if (pendingToolCall && message.id === "legacy-elicitation") {
-    if (message.jsonrpc !== "2.0" || message.result?.action !== "accept") process.exit(8);
-    const answer = message.result?.content?.choice;
-    if (legacyVersion === "2025-06-18" && answer !== "legacy-alpha-choice") process.exit(9);
-    if (legacyVersion === "2025-11-25" && answer !== "legacyvalid") process.exit(10);
+    if (rawFormSchema === undefined) {
+      if (message.jsonrpc !== "2.0" || message.result?.action !== "accept") process.exit(8);
+      const answer = message.result?.content?.choice;
+      if (legacyVersion === "2025-06-18" && answer !== "legacy-alpha-choice") process.exit(9);
+      if (legacyVersion === "2025-11-25" && answer !== "legacyvalid") process.exit(10);
+    }
     const call = pendingToolCall;
     pendingToolCall = null;
     send({
@@ -193,6 +263,14 @@ function handle(message) {
         content: [{ type: "text", text: `${resultText}:elicited` }],
       },
     });
+    return;
+  }
+
+  if (pendingInitialize && message.id === "legacy-ping" && message.method === undefined) {
+    if (message.jsonrpc !== "2.0" || JSON.stringify(message.result) !== "{}") process.exit(11);
+    const answer = pendingInitialize;
+    pendingInitialize = null;
+    send(answer);
     return;
   }
 
@@ -219,7 +297,11 @@ function handle(message) {
       });
       return;
     }
-    if (legacyVersion !== "2024-11-05" && !discoveryMethodNotFound) {
+    if (
+      process.env.FX_MCP_LEGACY_VERSION !== undefined &&
+      legacyVersion !== "2024-11-05" &&
+      !discoveryMethodNotFound
+    ) {
       send({
         jsonrpc: "2.0",
         id: message.id,
@@ -240,12 +322,11 @@ function handle(message) {
   }
   if (message.method === "initialize") {
     if (startupFailure) return;
-    // Answer with output fx must reject; the process itself stays up.
     if (mode === "startup_garbage") {
       process.stdout.write("not json\n");
       return;
     }
-    if (messageCount !== 1 && !(specClient && sawDiscovery && messageCount === 2)) process.exit(2);
+    if (messageCount !== 1 && !(sawDiscovery && messageCount === 2)) process.exit(2);
     const requestedVersion = message.params?.protocolVersion;
     if (requestedVersion !== legacyVersion && rejectNewerInitialize) process.exit(5);
     if (requestedVersion === "2025-06-18") {
@@ -255,12 +336,16 @@ function handle(message) {
     }
     if (requestedVersion === "2025-11-25") {
       const capability = message.params?.capabilities?.elicitation;
+      const asksForUrl = (mode === "url_required_error" || mode === "url_required_multiple") &&
+        legacyVersion === "2025-11-25";
+      const formOnly = process.env.FX_MCP_ALLOW_FORM_ONLY === "1" && capability?.form != null;
       if (
-        (mode === "direct_form" || mode === "url_required_error" || mode === "url_required_multiple") &&
+        (mode === "direct_form" || asksForUrl) &&
+        !formOnly &&
         (capability?.form == null || capability?.url == null)
       ) process.exit(7);
     }
-    send({
+    const answer = {
       jsonrpc: "2.0",
       id: message.id,
       result: {
@@ -272,13 +357,22 @@ function handle(message) {
         },
         serverInfo: { name: "legacy-fixture", version: "1.0.0" },
       },
-    });
+    };
+    if (mode === "ping_before_initialize") {
+      pendingInitialize = answer;
+      send({ jsonrpc: "2.0", id: "legacy-ping", method: "ping" });
+      return;
+    }
+    send(answer);
     return;
   }
   if (message.method === "notifications/initialized") return;
   if (message.method === "tools/list") {
     toolsListCalls += 1;
-    if (message.params?._meta != null && !specClient) process.exit(3);
+    if (deepSite().startsWith("tool_")) {
+      sendDeepToolList(message);
+      return;
+    }
     send({
       jsonrpc: "2.0",
       id: message.id,
@@ -383,6 +477,61 @@ function handle(message) {
     return;
   }
   if (message.method === "tools/call") {
+    if (deepSite() !== "" && !deepSite().startsWith("tool_")) {
+      sendDeepResult(message);
+      return;
+    }
+    if (mode === "refused_reply") {
+      refusedCalls += 1;
+      handleRefusedReply(message, refused.calls?.[refusedCalls - 1] ?? {});
+      return;
+    }
+    if (mode === "invalid_params") {
+      const dataBytes = process.env.FX_MCP_PROTOCOL_ERROR_DATA_BYTES;
+      const dataText = process.env.FX_MCP_PROTOCOL_ERROR_DATA;
+      const reply = {
+        jsonrpc: "2.0",
+        id: message.id,
+        error: {
+          code: Number(process.env.FX_MCP_PROTOCOL_ERROR_CODE ?? -32602),
+          message: process.env.FX_MCP_PROTOCOL_ERROR_MESSAGE ??
+            ('validating "arguments": validating root: validating /properties/limit: ' +
+              'type: "40" has type "string", want "number"\n\n' +
+              'Full input schema for tool "echo":\n' +
+              '{"type":"object","properties":{"limit":{"type":"number"}}}'),
+          ...(dataBytes
+            ? { data: { detail: "d".repeat(Number(dataBytes)) } }
+            : dataText
+            ? { data: JSON.parse(dataText) }
+            : {}),
+        },
+      };
+      const fault = process.env.FX_MCP_PROTOCOL_ERROR_FAULT;
+      const rawData = process.env.FX_MCP_PROTOCOL_ERROR_DATA_RAW;
+      if (rawData !== undefined) {
+        reply.error.data = "@@RAW@@";
+        process.stdout.write(JSON.stringify(reply).replace('"@@RAW@@"', () => rawData) + "\n");
+        return;
+      }
+      if (!fault) {
+        send(reply);
+        return;
+      }
+      const line = JSON.stringify(reply);
+      if (fault === "cut") {
+        process.stdout.write(line.slice(0, Math.floor(line.length / 2)), () => process.exit(0));
+      } else {
+        let sent = 0;
+        const next = () => {
+          if (sent >= line.length) return process.stdout.write("\n");
+          process.stdout.write(line.slice(sent, sent + 1000));
+          sent += 1000;
+          setTimeout(next, 1);
+        };
+        next();
+      }
+      return;
+    }
     if (mode === "draft7_schema" && draft7Pattern && !new RegExp(draft7Pattern, "u").test(message.params?.arguments?.text)) {
       send({ jsonrpc: "2.0", id: message.id, result: { isError: true, content: [{ type: "text", text: "text violates the server pattern" }] } });
       return;
@@ -395,7 +544,9 @@ function handle(message) {
         jsonrpc: "2.0",
         id: "legacy-elicitation",
         method: "elicitation/create",
-        params: legacyVersion === "2025-06-18"
+        params: rawFormSchema !== undefined
+          ? { mode: "form", message: "Fill in the form", requestedSchema: rawFormSchemaMark }
+          : legacyVersion === "2025-06-18"
           ? {
               message: "Choose a legacy value",
               requestedSchema: {
@@ -480,3 +631,76 @@ process.stdin.on("data", (chunk) => {
     if (line.length > 0) handle(JSON.parse(line));
   }
 });
+
+function deepSite() {
+  return process.env.FX_MCP_DEEP_SITE ?? "";
+}
+
+function deepValue(depth, objectRoot) {
+  const shape = process.env.FX_MCP_DEEP_SHAPE ?? "object";
+  let text = "1";
+  for (let level = 1; level <= depth; level += 1) {
+    const fromRoot = depth - level;
+    const object = shape === "object" || (shape === "mixed" && fromRoot % 2 === 0) || (objectRoot && fromRoot === 0);
+    text = object ? `{"a":${text}}` : `[${text}]`;
+  }
+  return text;
+}
+
+function sendDeepText(message, replacements) {
+  let text = JSON.stringify(message);
+  for (const [marker, value] of Object.entries(replacements)) text = text.replace(`"${marker}"`, () => value);
+  if (process.env.FX_MCP_DEEP_FAULT === "cut") {
+    process.stdout.write(text.slice(0, Math.floor(text.length / 2)), () => process.exit(0));
+    return;
+  }
+  process.stdout.write(`${text}\n`);
+}
+
+function sendDeepToolList(message) {
+  const site = deepSite();
+  const depth = Number(process.env.FX_MCP_DEEP_DEPTH ?? "0");
+  const deep = {
+    name: "deep",
+    description: "A tool whose listing is nested deeper than fx accepts",
+    inputSchema: { type: "object", properties: { text: { type: "string" } } },
+  };
+  if (site === "tool_meta") deep._meta = "@@DEEP@@";
+  if (site === "tool_annotations") deep.annotations = { x: "@@DEEP@@" };
+  if (site === "tool_icons") deep.icons = [{ src: "https://example.test/icon.png", x: "@@DEEP@@" }];
+  const inner = site === "tool_meta" ? depth - 1 : site === "tool_annotations" ? depth - 2 : depth - 3;
+  const good = {
+    name: currentToolName,
+    description: "Echo text through the legacy MCP fixture",
+    inputSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+  };
+  sendDeepText({ jsonrpc: "2.0", id: message.id, result: { tools: [good, deep] } }, { "@@DEEP@@": deepValue(inner, site === "tool_meta") });
+}
+
+function sendDeepResult(message) {
+  const site = deepSite();
+  const depth = Number(process.env.FX_MCP_DEEP_DEPTH ?? "0");
+  if (site === "error_data") {
+    sendDeepText(
+      { jsonrpc: "2.0", id: message.id, error: { code: -32602, message: "bad", data: "@@DEEP@@" } },
+      { "@@DEEP@@": deepValue(depth, false) },
+    );
+    return;
+  }
+  const result = { content: [{ type: "text", text: `${resultText}:${message.params?.arguments?.text ?? ""}` }] };
+  let inner = depth;
+  if (site === "structured") {
+    result.structuredContent = "@@DEEP@@";
+    inner = depth - 1;
+  }
+  if (site === "content_meta") {
+    result.content[0]._meta = "@@DEEP@@";
+    inner = depth - 3;
+  }
+  if (site === "content_annotations") {
+    result.content[0].annotations = { x: "@@DEEP@@" };
+    inner = depth - 4;
+  }
+  const reply = process.env.FX_MCP_DEEP_ID_LAST ? { jsonrpc: "2.0", result, id: message.id } : { jsonrpc: "2.0", id: message.id, result };
+  sendDeepText(reply, { "@@DEEP@@": deepValue(inner, site === "structured" || site === "content_meta") });
+}

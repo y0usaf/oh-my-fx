@@ -1,5 +1,3 @@
-// Observations of host-owned effects. Helpers call the effect exactly once,
-// preserve its value/error, and never await an instrumentation callback.
 export function toolObservation(scope, callId, hooks, emit, signal) {
   const report = (error) => {
     try {
@@ -52,6 +50,15 @@ export function toolObservation(scope, callId, hooks, emit, signal) {
     if (signal.aborted) abort();
     return finish;
   }
+  const childObserve = () => ({
+    ...hooks,
+    parent: {
+      rootSessionId: scope.rootSessionId,
+      sessionId: scope.sessionId,
+      turnId: scope.turnId,
+      callId,
+    },
+  });
   return {
     async wait(request, run) {
       if (
@@ -170,16 +177,7 @@ export function toolObservation(scope, callId, hooks, emit, signal) {
         throw error;
       }
     },
-    childHooks() {
-      return {
-        ...hooks,
-        parent: {
-          rootSessionId: scope.rootSessionId,
-          sessionId: scope.sessionId,
-          turnId: scope.turnId,
-          callId,
-        },
-      };
-    },
+    childObserve,
+    childHooks: childObserve,
   };
 }

@@ -27,7 +27,6 @@ extern "fx" fn fx_config_set(
     value_len: usize,
 ) i32;
 
-/// Loads a host-owned configuration value. The caller owns the returned bytes.
 pub fn load(alloc: Allocator, id: []const u8) LoadError!?[]u8 {
     var capacity: usize = initial_capacity;
     while (capacity <= max_value_bytes) : (capacity *= 2) {
@@ -54,7 +53,6 @@ pub fn load(alloc: Allocator, id: []const u8) LoadError!?[]u8 {
     return error.ValueTooLarge;
 }
 
-/// Persists a value only after fx has accepted and applied it.
 pub fn setAccepted(id: []const u8, value: []const u8) SaveError!void {
     if (fx_config_set(id.ptr, id.len, value.ptr, value.len) != 0) {
         return error.HostFailure;

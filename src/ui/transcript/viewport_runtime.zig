@@ -1,14 +1,3 @@
-// Host contract:
-// - fields: entries, transcript, layout, cursor_row, cursor_col, viewport_top_row,
-//   owned_top_row, pending_scroll_compact,
-//   min_visible_viewport_rows, reflow_clear_guard_rows, viewport_clear_pending,
-//   resize_history_row_delta,
-//   has_painted_transcript,
-//   last_viewport_selection, last_visible_transcript_*, last_paint_bottom_reserved_rows,
-//   replaceable_row, extra_input_rows, footer_reserved_base_rows
-// - methods: invalidateTranscriptAnchor, recordFrameInvalidation
-// This module owns viewport anchoring and footer-gap coordination helpers.
-
 const std = @import("std");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
@@ -167,14 +156,14 @@ pub fn rowForEntryIdInSelection(
 ) !?u16 {
     const entry_line = try transcript_blocks.renderedEntryStartLine(
         alloc,
-        self.entries.items,
+        self.notebook.entries.items,
         entry_id,
         self.layout.cols,
         self.command_output_render.styles,
     ) orelse return null;
     return rowForLineIndex(.{
         .selection = selection,
-        .bytes = self.transcript.items,
+        .bytes = self.notebook.transcript.items,
         .line_index = entry_line,
         .cols = self.layout.cols,
         .max_row = selection.bottom_row,
@@ -182,10 +171,10 @@ pub fn rowForEntryIdInSelection(
 }
 
 pub fn transientAssistantGapRows(self: anytype) u16 {
-    var index = self.entries.items.len;
+    var index = self.notebook.entries.items.len;
     while (index > 0) {
         index -= 1;
-        const entry = self.entries.items[index];
+        const entry = self.notebook.entries.items[index];
         if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
         switch (entry) {
             .raw_bytes => |e| {
@@ -202,6 +191,7 @@ pub fn transientAssistantGapRows(self: anytype) u16 {
             .assistant_table => return default_block_gap_policy.default_gap_rows,
             .assistant_code_block => return default_block_gap_policy.default_gap_rows,
             .assistant_thematic_rule => return default_block_gap_policy.default_gap_rows,
+            .question_answers => return default_block_gap_policy.gapBetween(.unknown_raw, .assistant_turn),
             .semantic_notice => |e| return default_block_gap_policy.gapBetween(
                 transcript_blocks.blockKindForNoticeTone(e.tone),
                 .assistant_turn,
@@ -248,7 +238,7 @@ fn footerGapOffsetForVisibleTail(self: anytype) u16 {
 pub fn preservedBottomReservationRows(self: anytype) u16 {
     if (self.last_paint_bottom_reserved_rows == 0) return 0;
     if (self.pending_scroll_compact) return 0;
-    if (!idleFooterGapAppliesTo(compactTailVisibleBlockKind(self.entries.items))) return 0;
+    if (!idleFooterGapAppliesTo(compactTailVisibleBlockKind(self.notebook.entries.items))) return 0;
     return self.last_paint_bottom_reserved_rows;
 }
 

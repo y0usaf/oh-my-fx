@@ -1,5 +1,6 @@
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const net_proxy = @import("../shared/net_proxy.zig");
 const output_contracts = @import("../output/output_contracts.zig");
 const helpers = @import("upgrade_helpers.zig");
 const update_target = @import("update_target.zig");
@@ -157,6 +158,10 @@ fn workerErrorToRunError(err: UpgradeError) RunError {
     };
 }
 
+fn transferFailure(err: anyerror, otherwise: UpgradeError) UpgradeError {
+    return if (err == error.Cancelled) .cancelled else otherwise;
+}
+
 fn upgradeWorker(
     alloc: Allocator,
     current: update_target.CurrentBuild,
@@ -181,8 +186,8 @@ fn upgradeWorkerInner(
     show_progress: bool,
 ) !void {
     const cdn_base = helpers.resolveCdnBase();
-    const fetched_target = helpers.fetchTarget(alloc, channel, cdn_base, .{}) catch {
-        result.err = .fetch_failed;
+    const fetched_target = helpers.fetchTarget(alloc, channel, cdn_base, .{}) catch |err| {
+        result.err = transferFailure(err, .fetch_failed);
         return;
     };
     result.target_owned = fetched_target;
@@ -211,15 +216,15 @@ fn upgradeWorkerInner(
     const archive_url = try helpers.artifactUrl(alloc, cdn_base, target, "");
     defer alloc.free(archive_url);
 
-    var client: std.http.Client = .{ .allocator = alloc, .io = io_mod.getIo() };
+    var client = net_proxy.newClient(alloc);
     defer client.deinit();
 
     helpers.downloadFileStreamingWithProgress(&client, archive_url, archive_path, .{
         .ctx = progress,
         .start = progressDownloadStart,
         .update = progressDownloadUpdate,
-    }, .{}) catch {
-        result.err = .download_failed;
+    }, .{}) catch |err| {
+        result.err = transferFailure(err, .download_failed);
         return;
     };
     progress.markFinishing();
@@ -250,7 +255,7 @@ fn upgradeWorkerInner(
         return;
     };
 
-    helpers.replaceBinary(extracted_bin, self_exe) catch {
+    helpers.replaceBinary(alloc, extracted_bin, self_exe) catch {
         result.err = .replace_failed;
         return;
     };
@@ -409,6 +414,14 @@ const UpgradeError = enum {
 fn versionLabel(v: []const u8) []const u8 {
     if (v.len > 0 and v[0] != 'v') return v;
     return if (v.len > 1) v[1..] else v;
+}
+
+test "a canceled transfer ends the upgrade as canceled, and another failure as itself" {
+    try std.testing.expectEqual(UpgradeError.cancelled, transferFailure(error.Cancelled, .fetch_failed));
+    try std.testing.expectEqual(UpgradeError.cancelled, transferFailure(error.Cancelled, .download_failed));
+    try std.testing.expectEqual(UpgradeError.fetch_failed, transferFailure(error.FetchFailed, .fetch_failed));
+    try std.testing.expectEqual(UpgradeError.download_failed, transferFailure(error.DownloadFailed, .download_failed));
+    try std.testing.expectEqual(UpgradeError.fetch_failed, transferFailure(error.ProxyConnectFailed, .fetch_failed));
 }
 
 test "versionLabel strips lowercase v prefix" {

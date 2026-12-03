@@ -3,9 +3,11 @@ const gateway_client = @import("../../gateway/client.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const types = @import("../../core/shared/types.zig");
-const stream_provider = @import("../../core/agent/stream_provider.zig");
 const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
+const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
 const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
+const token_pass = @import("../../core/gateway/token_pass.zig");
+const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -46,12 +48,8 @@ fn reviewGateway(
     input: permission_auto_classifier.ProviderInput,
     request: permission_auto_classifier.ReviewRequest,
 ) anyerror!permission_auto_classifier.ParseOutcome {
-    // The review_model setting (or FX_REVIEW_MODEL) overrides the reviewer
-    // model. typesafeai/jev selects the TypeSafe System One reviewer; any
-    // other value stays on this gateway chat path with that model id. Every
-    // composition site selects this provider, so the override covers
-    // interactive, ask, and subagent reviews uniformly.
-    const selected = if (input.reviewer_model.len > 0) input.reviewer_model else reviewer_model;
+    const team = token_pass_team.snapshot();
+    const selected = selectedReviewerModel(input.reviewer_model, request.review_turn.model, &team);
     if (typesafe_permission_reviewer.isJevModelId(selected)) {
         debug_trace.logf("permission", "event=auto_review_provider_selected provider={s}", .{typesafe_permission_reviewer.review_model_id});
         return typesafe_permission_reviewer.review(null, alloc, input, request);
@@ -65,6 +63,21 @@ fn reviewGateway(
     }, alloc, request, selected);
 }
 
+fn selectedReviewerModel(override: []const u8, session_model: []const u8, team: *const token_pass.Team) []const u8 {
+    if (override.len > 0) return override;
+    return token_pass.modelForSideCall(.review, session_model, reviewer_model, team);
+}
+
+test "the reviewer follows the override, then Token Pass, then the default" {
+    var team: token_pass.Team = .{ .has_pass = true };
+    for ([_][]const u8{ "zai/glm-5.3", "deepseek/deepseek-v4.1-flash" }) |id| try std.testing.expect(team.models.add(id));
+    try std.testing.expectEqualStrings("openai/gpt-5.6-luna", selectedReviewerModel("", "anthropic/claude-opus-4.8", &team));
+    try std.testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", selectedReviewerModel("", "zai/glm-5.3", &team));
+    try std.testing.expectEqualStrings("openai/gpt-6-sol", selectedReviewerModel("openai/gpt-6-sol", "zai/glm-5.3", &team));
+    team.has_pass = false;
+    try std.testing.expectEqualStrings("openai/gpt-5.6-luna", selectedReviewerModel("", "zai/glm-5.3", &team));
+}
+
 fn reviewGatewayConfig(
     config: GatewayConfig,
     alloc: Allocator,
@@ -72,7 +85,7 @@ fn reviewGatewayConfig(
     model: []const u8,
 ) !permission_auto_classifier.ParseOutcome {
     var local = config;
-    return permission_auto_classifier.Reviewer.withTransportModel(
+    var reviewer = permission_auto_classifier.Reviewer.withTransportModel(
         .{
             .context = @ptrCast(&local),
             .send_fn = sendGatewayReview,
@@ -81,16 +94,19 @@ fn reviewGatewayConfig(
         local.cancel_flag,
         permission_auto_classifier.Reviewer.default_timeout_ms,
         model,
-    ).review(alloc, request);
+    );
+    reviewer.reads_stored_results = true;
+    return reviewer.review(alloc, request);
 }
 
 fn buildGatewayReview(
     _: *anyopaque,
     alloc: Allocator,
-    _: []const u8,
+    model: []const u8,
     tools_json: []const u8,
     instructions: []const types.ChatMessage,
     messages: []const types.ChatMessage,
+    follow_up: []const types.ChatMessage,
     target_call_id: []const u8,
     deadline: std.Io.Clock.Timestamp,
     cancel_flag: *std.atomic.Value(bool),
@@ -100,8 +116,12 @@ fn buildGatewayReview(
         tools_json,
         instructions,
         messages,
+        follow_up,
         target_call_id,
-        .{},
+        .{
+            .skip_cache_writes = vercel_model_policy.takesPromptCacheOptions(model),
+            .single_system_message = vercel_model_policy.singleSystemMessage(model),
+        },
         2048,
         deadline,
         cancel_flag,
@@ -134,8 +154,8 @@ fn sendGatewayReview(
     );
     if (cancel_flag.load(.seq_cst)) return .cancelled;
     if ((config.api_key == null and config.credential_source != .host_managed) or config.chat_url.len == 0) {
-        debug_trace.logf("permission", "event=auto_review_transport result=permanent_failure reason=missing_gateway_config", .{});
-        return .permanent_failure;
+        debug_trace.logf("permission", "event=auto_review_transport result=failed kind=sign_in reason=missing_gateway_config", .{});
+        return .{ .failed = .{ .kind = .sign_in, .error_name = "missing_gateway_config" } };
     }
 
     var delivery = gateway_client.DeliveryCertainty.init();
@@ -159,33 +179,22 @@ fn sendGatewayReview(
         return .cancelled;
     }
     if (stream.status != .ok) {
-        const outcome = mapHttpStatus(stream.status);
+        const failure = permission_auto_classifier.TransportFailure.ofHttpStatus(@backingInt(stream.status), stream.retry_after_seconds);
         debug_trace.logf(
             "permission",
-            "event=auto_review_transport result={s} http_status={d}",
-            .{ @tagName(std.meta.activeTag(outcome)), @backingInt(stream.status) },
+            "event=auto_review_transport result=failed kind={s} http_status={d}",
+            .{ @tagName(failure.kind), failure.http_status },
         );
-        return outcome;
+        return .{ .failed = failure };
     }
-    if (stream.completion.finish_reason) |reason| switch (reason) {
-        .provider_error => {
-            debug_trace.logf(
-                "permission",
-                "event=auto_review_transport result=transient_failure reason=provider_error",
-                .{},
-            );
-            return .transient_failure;
-        },
-        .content_filter => {
-            debug_trace.logf(
-                "permission",
-                "event=auto_review_transport result=permanent_failure reason=content_filter",
-                .{},
-            );
-            return .permanent_failure;
-        },
-        .stop, .length, .tool_calls, .other => {},
-    };
+    if (permission_auto_classifier.TransportFailure.ofFinishReason(stream.completion.finish_reason)) |failure| {
+        debug_trace.logf(
+            "permission",
+            "event=auto_review_transport result=failed kind={s} reason={s}",
+            .{ @tagName(failure.kind), failure.error_name },
+        );
+        return .{ .failed = failure };
+    }
     debug_trace.logf(
         "permission",
         "event=auto_review_transport result=completion finish_reason={s} tool_calls={d} content_bytes={d}",
@@ -211,29 +220,17 @@ fn mapTransportError(
     cancel_flag: *std.atomic.Value(bool),
 ) error{OutOfMemory}!permission_auto_classifier.TransportOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    const outcome: permission_auto_classifier.TransportOutcome =
-        if (err == error.Cancelled or cancel_flag.load(.seq_cst))
-            .cancelled
-        else if (err == error.Timeout)
-            .timed_out
-        else if (gateway_client.isRetryableGatewayError(err))
-            .transient_failure
-        else
-            .permanent_failure;
+    const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), gateway_client.networkFailureCause(err));
+    const failure = switch (outcome) {
+        .failed => |failure| failure,
+        else => return outcome,
+    };
     debug_trace.logf(
         "permission",
-        "event=auto_review_transport result={s} reason=transport_error error={s}",
-        .{ @tagName(std.meta.activeTag(outcome)), @errorName(err) },
+        "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",
+        .{ @tagName(failure.kind), @errorName(err) },
     );
-    return outcome;
-}
-
-fn mapHttpStatus(status: std.http.Status) permission_auto_classifier.TransportOutcome {
-    const code: u16 = @backingInt(status);
-    if (code == 408 or code == 425 or code == 429 or code >= 500) {
-        return .transient_failure;
-    }
-    return .permanent_failure;
+    return .{ .failed = failure };
 }
 
 fn streamGatewayReviewer(
@@ -273,8 +270,11 @@ const FakeOutcome = enum {
     ambiguous_error,
     timeout,
     cancelled,
+    proxy_canceled,
     transient_http,
     permanent_http,
+    offline_error,
+    unauthorized_http,
 };
 
 const FakeStream = struct {
@@ -284,6 +284,8 @@ const FakeStream = struct {
     saw_single_attempt_only: bool = true,
     saw_expected_model_only: bool = true,
     saw_required_tool_payload: bool = true,
+    saw_read_tool: bool = false,
+    first_offers_decision: bool = false,
     deadlines: [2]?std.Io.Clock.Timestamp = .{ null, null },
 
     fn execute(
@@ -305,6 +307,8 @@ const FakeStream = struct {
         self.saw_expected_model_only = self.saw_expected_model_only and std.mem.eql(u8, model, self.expected_model);
         self.saw_required_tool_payload = self.saw_required_tool_payload and
             std.mem.find(u8, payload, "permission_decision") != null;
+        self.saw_read_tool = self.saw_read_tool or std.mem.find(u8, payload, "\"name\":\"read_prior_result\"") != null;
+        if (self.calls == 0) self.first_offers_decision = std.mem.find(u8, payload, "\"name\":\"permission_decision\"") != null;
         const outcome = self.outcomes[@min(self.calls, self.outcomes.len - 1)];
         self.calls += 1;
         return switch (outcome) {
@@ -318,8 +322,11 @@ const FakeStream = struct {
             },
             .timeout => error.Timeout,
             .cancelled => error.Cancelled,
+            .proxy_canceled => error.Canceled,
             .transient_http => .{ .status = @fromBackingInt(@intCast(429)) },
             .permanent_http => .{ .status = @fromBackingInt(@intCast(400)) },
+            .offline_error => error.ConnectionSetupTimedOut,
+            .unauthorized_http => .{ .status = @fromBackingInt(@intCast(401)) },
         };
     }
 };
@@ -398,10 +405,118 @@ fn testConfig(fake: *FakeStream, cancel_flag: ?*std.atomic.Value(bool)) GatewayC
     };
 }
 
+test "gateway review sends the read turns after the pending results" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1000),
+    });
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending call." }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "call", .name = "shell", .arguments_json = "{}" }} },
+    };
+    const read_calls = [_]types.ToolCall{
+        .{ .id = "read_1", .name = "read_prior_result", .arguments_json = "{\"handle\":\"answers-1\",\"start_byte\":1,\"byte_count\":100}" },
+    };
+    const follow_up = [_]types.ChatMessage{
+        .{ .role = .assistant, .tool_calls = &read_calls },
+        .{ .role = .tool, .content = "read-result-marker", .tool_call_id = "read_1", .tool_name = "read_prior_result" },
+    };
+    var unused: u8 = 0;
+    const body = try buildGatewayReview(@ptrCast(&unused), std.testing.allocator, reviewer_model, "[]", &instructions, &messages, &follow_up, "call", deadline, &cancel);
+    defer std.testing.allocator.free(body);
+    const pending = std.mem.find(u8, body, "Tool call has not executed").?;
+    const read_call = std.mem.find(u8, body, "read_prior_result").?;
+    const read_result = std.mem.find(u8, body, "read-result-marker").?;
+    try std.testing.expect(pending < read_call);
+    try std.testing.expect(read_call < read_result);
+}
+
+fn unusedStoredRead(_: *anyopaque, _: Allocator, _: []const u8) anyerror![]u8 {
+    return error.StoredResultMissing;
+}
+
+test "gateway review offers the read tool only when the review has stored answers" {
+    var cancel = std.atomic.Value(bool).init(false);
+    var unused: u8 = 0;
+    const entries = [_]permission_auto_classifier.PriorToolResultEntry{.{
+        .tool_call_id = "ask",
+        .tool_name = "ask_user_question",
+        .content = "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]",
+        .user_answer = true,
+        .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = 40 },
+    }};
+    var with_answers = testRequest();
+    with_answers.prior_tool_results = .{ .entries = &entries };
+    with_answers.stored_results = .{ .context = @ptrCast(&unused), .read_fn = unusedStoredRead };
+    var fake = FakeStream{ .outcomes = &.{.valid} };
+    var held = try reviewGatewayConfig(testConfig(&fake, &cancel), std.testing.allocator, with_answers, reviewer_model);
+    defer held.deinit(std.testing.allocator);
+    try std.testing.expect(fake.saw_read_tool);
+    try std.testing.expect(!fake.first_offers_decision);
+
+    var plain = FakeStream{ .outcomes = &.{.valid} };
+    var cleared = try reviewGatewayConfig(testConfig(&plain, &cancel), std.testing.allocator, testRequest(), reviewer_model);
+    defer cleared.deinit(std.testing.allocator);
+    try std.testing.expect(!plain.saw_read_tool);
+    try std.testing.expect(plain.first_offers_decision);
+}
+
+test "gateway review asks GPT-5.6 and later to skip cache writes" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1000),
+    });
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "Review the pending call." }};
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "call", .name = "shell", .arguments_json = "{}" }} },
+    };
+    for ([_]struct { model: []const u8, skip: bool }{
+        .{ .model = reviewer_model, .skip = true },
+        .{ .model = "openai/gpt-6.1-sol", .skip = true },
+        .{ .model = "openai/gpt-5", .skip = false },
+        .{ .model = "anthropic/claude-haiku-5.5", .skip = false },
+    }) |case| {
+        var unused: u8 = 0;
+        const body = try buildGatewayReview(@ptrCast(&unused), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqual(case.skip, std.mem.find(u8, body, "\"promptCacheOptions\":{\"mode\":\"explicit\"}") != null);
+        try std.testing.expect(std.mem.find(u8, body, "\"caching\"") == null);
+    }
+}
+
+test "gateway review sends Qwen its instructions as one system message" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(std.testing.io, .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1000),
+    });
+    const instructions = [_]types.ChatMessage{
+        .{ .role = .system, .content = "Review the pending call." },
+        .{ .role = .system, .content = "Review policy details." },
+    };
+    const messages = [_]types.ChatMessage{
+        .{ .role = .user, .content = "review_context_kind: normal\n" },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "call", .name = "shell", .arguments_json = "{}" }} },
+    };
+    for ([_]struct { model: []const u8, systems: usize }{
+        .{ .model = "alibaba/qwen3.8-max", .systems = 1 },
+        .{ .model = "zai/glm-5.3", .systems = 2 },
+    }) |case| {
+        var unused: u8 = 0;
+        const body = try buildGatewayReview(@ptrCast(&unused), std.testing.allocator, case.model, "[]", &instructions, &messages, &.{}, "call", deadline, &cancel);
+        defer std.testing.allocator.free(body);
+        try std.testing.expectEqual(case.systems, std.mem.count(u8, body, "{\"role\":\"system\""));
+    }
+}
+
 test "gateway reviewer transport carries the resolved review-model override" {
-    var fake = FakeStream{ .outcomes = &.{.valid}, .expected_model = "openai/gpt-5-alt" };
+    var fake = FakeStream{ .outcomes = &.{.valid}, .expected_model = "openai/test-review-model" };
     const config = testConfig(&fake, null);
-    var outcome = try reviewGatewayConfig(config, std.testing.allocator, testRequest(), "openai/gpt-5-alt");
+    var outcome = try reviewGatewayConfig(config, std.testing.allocator, testRequest(), "openai/test-review-model");
     defer outcome.deinit(std.testing.allocator);
 
     switch (outcome) {
@@ -429,7 +544,7 @@ test "gateway automatic reviewer transport is single-attempt" {
     try std.testing.expect(fake.saw_required_tool_payload);
 }
 
-test "permission reviewer retries one transport failure with a fresh deadline" {
+test "permission reviewer sends again after a lost connection with a fresh deadline" {
     var fake = FakeStream{ .outcomes = &.{ .transient_error, .malformed } };
     const config = testConfig(&fake, null);
     const outcome = try reviewGatewayConfig(config, std.testing.allocator, testRequest(), reviewer_model);
@@ -438,7 +553,6 @@ test "permission reviewer retries one transport failure with a fresh deadline" {
         std.meta.Tag(permission_auto_classifier.ParseOutcome).invalid,
         std.meta.activeTag(outcome),
     );
-    // One transport retry, then one malformed-completion retry.
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
     try std.testing.expect(fake.saw_single_attempt_only);
     try std.testing.expect(fake.deadlines[0] != null);
@@ -451,7 +565,6 @@ test "gateway automatic reviewer distinguishes transient and permanent HTTP fail
     const transient_config = testConfig(&transient_fake, null);
     var transient = try reviewGatewayConfig(transient_config, std.testing.allocator, testRequest(), reviewer_model);
     defer transient.deinit(std.testing.allocator);
-    // Transient failures retry once and can recover.
     try std.testing.expectEqual(
         std.meta.Tag(permission_auto_classifier.ParseOutcome).valid,
         std.meta.activeTag(transient),
@@ -479,6 +592,7 @@ test "gateway automatic reviewer distinguishes transient and permanent HTTP fail
 test "gateway transport preserves cancellation timeout transient and permanent outcomes" {
     var fake = FakeStream{ .outcomes = &.{
         .cancelled,
+        .proxy_canceled,
         .timeout,
         .transient_error,
         .permanent_error,
@@ -494,13 +608,8 @@ test "gateway transport preserves cancellation timeout transient and permanent o
         .clock = .awake,
         .raw = .fromMilliseconds(100),
     });
-    const expected = [_]std.meta.Tag(permission_auto_classifier.TransportOutcome){
-        .cancelled,
-        .timed_out,
-        .transient_failure,
-        .permanent_failure,
-    };
-    for (expected) |expected_tag| {
+    const expected = [_]?permission_auto_classifier.TransportFailure.Kind{ null, null, .timed_out, .dropped, .rejected };
+    for (expected) |expected_kind| {
         const outcome = try sendGatewayReview(
             @ptrCast(&config),
             std.testing.allocator,
@@ -509,7 +618,11 @@ test "gateway transport preserves cancellation timeout transient and permanent o
             deadline,
             &cancel_flag,
         );
-        try std.testing.expectEqual(expected_tag, std.meta.activeTag(outcome));
+        if (expected_kind) |kind| {
+            try std.testing.expectEqual(kind, outcome.failed.kind);
+        } else {
+            try std.testing.expect(outcome == .cancelled);
+        }
     }
     try std.testing.expectEqual(expected.len, fake.calls);
 }
@@ -526,8 +639,7 @@ test "gateway automatic reviewer distinguishes timeout permanent failure and can
         permission_auto_classifier.InvalidReason.transport_timed_out,
         timed_out.invalid,
     );
-    // The timeout is retried once before the review is declared unavailable.
-    try std.testing.expectEqual(@as(usize, 2), timeout_fake.calls);
+    try std.testing.expect(timeout_fake.calls == 8 or timeout_fake.calls == 9);
 
     var permanent_fake = FakeStream{ .outcomes = &.{ .permanent_error, .valid } };
     const permanent_config = testConfig(&permanent_fake, null);
@@ -558,4 +670,22 @@ test "gateway automatic reviewer distinguishes timeout permanent failure and can
         reviewGatewayConfig(pre_cancelled_config, std.testing.allocator, testRequest(), reviewer_model),
     );
     try std.testing.expectEqual(@as(usize, 0), pre_cancelled_fake.calls);
+}
+
+test "gateway reviewer sends again when no connection opens, and never after a sign-in failure" {
+    var offline_fake = FakeStream{ .outcomes = &.{ .offline_error, .valid } };
+    var offline = try reviewGatewayConfig(testConfig(&offline_fake, null), std.testing.allocator, testRequest(), reviewer_model);
+    defer offline.deinit(std.testing.allocator);
+    try std.testing.expect(offline == .valid);
+    try std.testing.expectEqual(permission_auto_classifier.Decision.clear, offline.valid.decision);
+    try std.testing.expectEqual(@as(usize, 2), offline_fake.calls);
+
+    var unauthorized_fake = FakeStream{ .outcomes = &.{ .unauthorized_http, .valid } };
+    var log: permission_auto_classifier.AttemptLog = .{};
+    var request = testRequest();
+    request.attempt_log = &log;
+    const unauthorized = try reviewGatewayConfig(testConfig(&unauthorized_fake, null), std.testing.allocator, request, reviewer_model);
+    try std.testing.expectEqual(permission_auto_classifier.InvalidReason.transport_permanent, unauthorized.invalid);
+    try std.testing.expectEqual(@as(usize, 1), unauthorized_fake.calls);
+    try std.testing.expectEqual(@as(u16, 401), log.last().?.http_status);
 }

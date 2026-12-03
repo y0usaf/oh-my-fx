@@ -40,6 +40,8 @@ pub const Name = enum {
     }
 };
 
+pub const catalog_skill_description_characters: usize = 200;
+
 pub const Source = enum {
     compiled_default,
     user_global,

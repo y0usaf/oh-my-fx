@@ -1,31 +1,26 @@
-// Drives the real fx binary with every shell call the TLA+ model covers and
-// records what fx actually did. No model calls: a local fake Gateway serves
-// exact argument bytes, so shapes such as invalid JSON reach fx unchanged.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ObservedCall, ObservedTurn } from "./bridge";
+import { targetModule } from "../lib/context";
+
+const { parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
 export interface Emission { intent: string; shape: string }
 export interface TurnSpec { name: string; calls: Emission[] }
 export interface RunContext {
   binary: string;
-  /** The target worktree's tests/e2e/tmux-helpers.ts module. */
   helpers: any;
-  /** Parent directory for fixtures; they are kept as evidence. */
   artifacts: string;
   concurrency?: number;
 }
 
 const SESSION_INTENTS = new Set(["type", "observe", "stop"]);
-// Prints which shell ran the command. Kept free of quotes so every encoding carries it unchanged.
 const MARK = "echo FXT:${BASH_VERSION:+bash}${ZSH_VERSION:+zsh}";
-// Bash-style text that zsh treats differently: an unmatched glob, a =word, and ${arr[0]}.
 const EQ = "echo before; ls *.fxt-nomatch 2>/dev/null; echo =====; arr=(a b); echo ${arr[0]}; echo after";
 const EQ_BASH_LINES = ["before", "=====", "a", "after"];
 const TYPED = "FXT_TYPED\n";
 const BASH = { kind: "executable", path: "/bin/bash" };
 
-/** fx's current advertised fields, with action. */
 function today(intent: string, sid: string): Record<string, unknown> {
   switch (intent) {
     case "run": return { action: "run", command: MARK };
@@ -39,7 +34,6 @@ function today(intent: string, sid: string): Record<string, unknown> {
   throw new Error(`unknown intent ${intent}`);
 }
 
-/** The proposed flat form: no action, nothing nested. */
 function plan(intent: string, sid: string): Record<string, unknown> {
   switch (intent) {
     case "run": return { command: MARK };
@@ -53,7 +47,6 @@ function plan(intent: string, sid: string): Record<string, unknown> {
   throw new Error(`unknown intent ${intent}`);
 }
 
-/** The current field names without action. */
 function legacy(intent: string, sid: string): Record<string, unknown> {
   switch (intent) {
     case "run": return { command: MARK, yield_time_ms: 30_000 };
@@ -67,7 +60,6 @@ function legacy(intent: string, sid: string): Record<string, unknown> {
   throw new Error(`unknown intent ${intent}`);
 }
 
-/** The proposed flat form plus one default-valued field that does not apply. */
 function irrelevant(intent: string, sid: string): Record<string, unknown> {
   const base = plan(intent, sid);
   if (intent === "observe") return { ...base, cwd: "." };
@@ -75,16 +67,13 @@ function irrelevant(intent: string, sid: string): Record<string, unknown> {
   return { ...base, force: false };
 }
 
-/** Exact argument text for one modeled call. */
 export function encode(e: Emission, sid: string): string {
   switch (e.shape) {
     case "flat_new": return JSON.stringify(plan(e.intent, sid));
     case "flat_action": return JSON.stringify(today(e.intent, sid));
     case "wrapped": return JSON.stringify({ request: today(e.intent, sid) });
     case "wrapped_string": return JSON.stringify({ request: JSON.stringify(today(e.intent, sid)) });
-    // A string request whose JSON is cut off before its closing quote and brace.
     case "wrapped_broken": return JSON.stringify({ request: JSON.stringify(today(e.intent, sid)).slice(0, -2) });
-    // Unescaped quotes inside a string: the whole argument text is not JSON.
     case "invalid_json": return `${JSON.stringify(today(e.intent, sid)).slice(0, -1)},"note":"say "hi""}`;
     case "legacy_names": return JSON.stringify(legacy(e.intent, sid));
     case "with_irrelevant": return JSON.stringify(irrelevant(e.intent, sid));
@@ -104,7 +93,6 @@ function parts(body: string): any[] {
   return prompt.flatMap((m: any) => Array.isArray(m.content) ? m.content : []);
 }
 
-/** What fx did, read from the tool result body. */
 export function interpret(body: string, sid: string | null): Pick<ObservedCall, "executed" | "decoded" | "outcome"> {
   let value: any;
   try { value = JSON.parse(body); } catch { return { executed: null, decoded: "unknown", outcome: "unknown" }; }
@@ -128,23 +116,22 @@ export function interpret(body: string, sid: string | null): Pick<ObservedCall, 
   }
   const shell = /FXT:(bash|zsh)\b/.exec(output)?.[1];
   if (!shell) return { executed: true, decoded: "unknown", outcome: "ok" };
-  // Inside a fx TTY run the command's stdout is not a terminal, so read the backend.
   const tty = value.backend === "tty";
   const decoded = shell === "bash" ? (tty ? "run_bash_tty" : "run_bash") : (tty ? "run_tty" : "run");
   return { executed: true, decoded, outcome: "ok" };
 }
 
-function sessionResults(home: string): Map<string, string> {
+function sessionResults(home: string, killed: boolean): Map<string, string> {
   const results = new Map<string, string>();
-  const root = join(home, ".fx", "sessions");
+  const root = join(home, ".fx", "sessions", "v2");
   for (const id of existsSync(root) ? readdirSync(root) : []) {
-    const events = join(root, id, "events.jsonl");
-    if (!existsSync(events)) continue;
-    for (const line of readFileSync(events, "utf8").split("\n").filter(Boolean)) {
-      const result = JSON.parse(line).event?.tool_result;
-      if (!result?.call_id) continue;
-      const artifact = result.artifact_ref ? join(root, id, "tool-results", result.artifact_ref) : "";
-      results.set(result.call_id, artifact && existsSync(artifact) ? readFileSync(artifact, "utf8") : String(result.preview ?? ""));
+    const log = join(root, id, "log.jsonl");
+    if (!existsSync(log)) continue;
+    for (const record of (killed ? parseCompleteJsonlLines : parseEndedJsonlLines)(readFileSync(log, "utf8"))) {
+      if (record.type !== "tool_result" || !record.data?.call_id) continue;
+      const hash = /^result-([0-9a-f]+)\.txt$/.exec(record.data.artifact_ref ?? "")?.[1];
+      const blob = hash ? join(root, id, "blobs", hash) : "";
+      results.set(record.data.call_id, blob && existsSync(blob) ? readFileSync(blob, "utf8") : String(record.data.preview ?? ""));
     }
   }
   return results;
@@ -188,9 +175,9 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
   const env = {
     PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: home, TMPDIR: root, SHELL: "/bin/zsh", LANG: "en_US.UTF-8",
     AI_GATEWAY_API_KEY: "synthetic-shell-contract", FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1",
-    FX_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
+    FX_TEST_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: helpers.FAKE_GATEWAY_MODEL,
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-    FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl, FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
     FX_TRACE_LOG: join(root, "trace.log"), FX_TRACE_SCOPES: "tool,terminal",
   };
   const child = Bun.spawn([ctx.binary, "ask", "--json", "--full-access", "fixture"], {
@@ -204,7 +191,7 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
   clearTimeout(timer);
   gateway.stop();
 
-  const stored = sessionResults(home);
+  const stored = sessionResults(home, expired || child.signalCode === "SIGKILL");
   const calls: ObservedCall[] = sent.map((text, j) => {
     const id = `c${j + 1}`;
     const next = requests[offset + j + 1];
@@ -218,16 +205,13 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
       resultBody,
     } as ObservedCall;
   });
-  // final: fx asked again after the last served call and got the final text.
-  // guard: fx stopped after the last served call and reported its loop guard.
   const askedAfterLast = requests.length > offset + sent.length;
-  // fx ask --json reports the stop as a stderr notice.
   const guardReported = stderr.includes(LOOP_STOP) || stdout.includes(LOOP_STOP) ||
     existsSync(join(home, ".fx", "sessions")) && readdirSync(join(home, ".fx", "sessions")).some((id) => {
       const events = join(home, ".fx", "sessions", id, "events.jsonl");
       return existsSync(events) && readFileSync(events, "utf8").includes(LOOP_STOP);
     });
-  const ended: ObservedTurn["ended"] = expired || exitCode === null ? "unknown"
+  const ended: ObservedTurn["ended"] = expired || child.signalCode !== null ? "unknown"
     : askedAfterLast ? "final" : guardReported ? "guard" : "unknown";
   const turn: ObservedTurn = { name: spec.name, calls, ended };
   writeFileSync(join(root, "observation.json"), JSON.stringify({
@@ -240,7 +224,6 @@ export async function runTurn(ctx: RunContext, spec: TurnSpec): Promise<Observed
   return turn;
 }
 
-/** One turn per modeled emission, plus multi-call turns for the loop guard. */
 export function turnSpecs(emits: string[]): TurnSpec[] {
   const single = emits.map((key) => {
     const [intent, shape] = key.split("/") as [string, string];
@@ -248,7 +231,6 @@ export function turnSpecs(emits: string[]): TurnSpec[] {
   });
   return [
     ...single,
-    // These shapes are rejected in both designs, so the guard is exercised either way.
     { name: "guard same rejected call repeated", calls: Array(3).fill({ intent: "run", shape: "wrapped_broken" }) },
     { name: "no guard after accepted repeats", calls: Array(2).fill({ intent: "run", shape: "flat_action" }) },
     { name: "no guard for different rejected calls",

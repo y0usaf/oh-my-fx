@@ -4,7 +4,6 @@ const io_mod = @import("../shared/io.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
-const session_child_store = @import("session_child_store.zig");
 const session_event = @import("session_event.zig");
 const session_json = @import("session_json.zig");
 const session_log = @import("session_log.zig");
@@ -15,28 +14,22 @@ const session_replay = @import("session_replay.zig");
 const Allocator = std.mem.Allocator;
 
 const authority = @import("session_authority.zig");
-const paths = @import("session_store_paths.zig");
 const types = @import("session_store_types.zig");
 
 const classifyAuthority = authority.classifyAuthority;
 const entryExistsRelative = authority.entryExistsRelative;
 const eventLogSize = authority.eventLogSize;
-const loadAuthorityMarkerOptional = authority.loadAuthorityMarkerOptional;
+const loadClassifiedAuthorityMarker = authority.loadClassifiedAuthorityMarker;
 const manifestSchemaVersion = authority.manifestSchemaVersion;
 const openSessionFile = authority.openSessionFile;
 const readOptionalSessionFile = authority.readOptionalSessionFile;
 const requireAuthorityFenceAbsent = authority.requireAuthorityFenceAbsent;
-const sessionDirPath = paths.sessionDirPath;
 const CandidateStorage = types.CandidateStorage;
 const DiscoveryCause = types.DiscoveryCause;
-const DoctorDiagnostic = types.DoctorDiagnostic;
-const DoctorInspectionOptions = types.DoctorInspectionOptions;
-const DoctorIssueKind = types.DoctorIssueKind;
 const ProjectionState = types.ProjectionState;
 const SessionSummary = types.SessionSummary;
 const StorageFormat = types.StorageFormat;
 const automatic_legacy_max_bytes = types.automatic_legacy_max_bytes;
-const StoreContext = types.StoreContext;
 
 pub const DiscoveryMode = enum {
     read_only_list,
@@ -49,12 +42,6 @@ const DiscoveryOutcome = enum {
     retained,
     excluded,
     skipped,
-};
-
-pub const DiscoveryCandidateMetadata = struct {
-    id: []const u8,
-    storage: CandidateStorage,
-    projection_state: ProjectionState,
 };
 
 pub const ReadOnlyCandidate = struct {
@@ -99,174 +86,6 @@ const LegacyCandidateSummary = struct {
     }
 };
 
-/// Frees every diagnostic in the list and the list itself. Call once on the
-/// slice returned by `Store.inspectForDoctor`.
-pub fn freeDoctorDiagnostics(
-    alloc: Allocator,
-    diagnostics: *std.ArrayList(DoctorDiagnostic),
-) void {
-    for (diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
-    diagnostics.deinit(alloc);
-}
-
-/// Appends one diagnostic for `session_id`; dupes the id so the caller keeps
-/// ownership of its slice. `bytes` carries an optional size for size-based kinds.
-pub fn appendDoctorDiagnostic(
-    diagnostics: *std.ArrayList(DoctorDiagnostic),
-    alloc: Allocator,
-    session_id: []const u8,
-    kind: DoctorIssueKind,
-    bytes: ?u64,
-) !void {
-    const owned_id = try alloc.dupe(u8, session_id);
-    errdefer mem_utils.free(alloc, owned_id);
-    try diagnostics.append(alloc, .{
-        .session_id = owned_id,
-        .kind = kind,
-        .bytes = bytes,
-    });
-}
-
-/// Inspects one session directory and appends a diagnostic for the first
-/// integrity problem it finds, dispatching to the authority-state it detects.
-/// Owns only sequencing: the actual checks live in the three inspect* helpers
-/// below. Fails only on `error.OutOfMemory` from diagnostic allocation; all
-/// inspection errors are converted into diagnostics, never propagated.
-pub fn inspectDoctorSession(
-    ctx: StoreContext,
-    alloc: Allocator,
-    diagnostics: *std.ArrayList(DoctorDiagnostic),
-    session_dir: *io_mod.VerifiedDir,
-    session_id: []const u8,
-    _: DoctorInspectionOptions,
-) !void {
-    if (try session_log.hasConversationMetadata(alloc, session_dir)) {
-        var root = ctx.canonical_root;
-        var state = root.loadReadOnly(alloc, session_id, .{}) catch |err| {
-            try appendDoctorDiagnostic(
-                diagnostics,
-                alloc,
-                session_id,
-                if (err == error.SessionPathUnsafe)
-                    .unsafe_path
-                else
-                    .canonical_state_invalid,
-                null,
-            );
-            return;
-        };
-        state.deinit(alloc);
-        try inspectDoctorManagedChildren(
-            ctx,
-            alloc,
-            diagnostics,
-            session_dir,
-            session_id,
-        );
-        return;
-    }
-
-    if ((entryExistsRelative(session_dir, "authority.pending.json") catch false) or
-        (entryExistsRelative(session_dir, "commit.pending.json") catch false))
-    {
-        try appendDoctorDiagnostic(
-            diagnostics,
-            alloc,
-            session_id,
-            .authority_transition_pending,
-            null,
-        );
-        return;
-    }
-
-    var candidate = classifyReadOnlyCandidate(
-        alloc,
-        session_dir,
-        session_id,
-    ) catch |err| {
-        try appendDoctorDiagnostic(
-            diagnostics,
-            alloc,
-            session_id,
-            if (err == error.LegacySessionTooLarge)
-                .oversized_legacy_snapshot
-            else if (err == error.SessionPathUnsafe)
-                .unsafe_path
-            else
-                .canonical_state_invalid,
-            null,
-        );
-        return;
-    };
-    const stale_schema_v3 = candidate.storage == .schema_v3 and candidate.projection_state == .stale;
-    candidate.deinit(alloc);
-    // A stale schema-v3 session resumes from its committed log, so a log that
-    // cannot be replayed leaves the session unreadable even though its
-    // manifest is valid; latest resume skips it for the same reason.
-    if (stale_schema_v3) {
-        if (migration.loadSchemaV3ReadOnly(alloc, session_dir, session_id)) |value| {
-            var replay = value;
-            replay.deinit(alloc);
-        } else |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            try appendDoctorDiagnostic(
-                diagnostics,
-                alloc,
-                session_id,
-                if (err == error.SessionPathUnsafe) .unsafe_path else .canonical_state_invalid,
-                null,
-            );
-            return;
-        }
-    }
-    try inspectDoctorManagedChildren(
-        ctx,
-        alloc,
-        diagnostics,
-        session_dir,
-        session_id,
-    );
-}
-
-fn inspectDoctorManagedChildren(
-    ctx: StoreContext,
-    alloc: Allocator,
-    diagnostics: *std.ArrayList(DoctorDiagnostic),
-    session_dir: *io_mod.VerifiedDir,
-    session_id: []const u8,
-) !void {
-    const display_path = try sessionDirPath(alloc, ctx.sessions_dir, session_id);
-    defer alloc.free(display_path);
-    var capability = session_child_store.SessionChildCapability.init(
-        alloc,
-        session_dir.dir,
-        display_path,
-        .read_only,
-    ) catch |err| {
-        if (err == error.OutOfMemory) return err;
-        try appendDoctorDiagnostic(diagnostics, alloc, session_id, .unsafe_path, null);
-        return;
-    };
-    defer capability.deinit();
-
-    const child_kinds = [_]session_child_store.ManagedChildKind{
-        .command_artifacts,
-        .browser_artifacts,
-        .tool_results,
-        .subagent_control,
-    };
-    for (child_kinds) |kind| {
-        var entries = capability.iterate(alloc, kind) catch |err| {
-            if (err == error.OutOfMemory) return err;
-            try appendDoctorDiagnostic(diagnostics, alloc, session_id, .unsafe_path, null);
-            return;
-        };
-        entries.deinit();
-    }
-}
-
-/// Classifies a session directory into a read-only candidate, dispatching on
-/// its authority state to the schema-v3 or legacy classifier.
 pub fn classifyReadOnlyCandidate(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -293,18 +112,23 @@ fn classifyReadOnlyCandidateWithCancellation(
     if (cancelled) |stop| {
         if (stop.load(.acquire)) return error.Cancelled;
     }
-    if (try session_log.readConversationMetadata(alloc, session_dir)) |value| {
-        var metadata = value;
-        defer metadata.deinit();
-        return classifyConversationCandidate(alloc, session_dir, session_id, metadata.value, cancelled);
+    const manifest_bytes = try session_log.readConversationMetadataBytes(alloc, session_dir);
+    defer if (manifest_bytes) |bytes| alloc.free(bytes);
+    if (manifest_bytes) |bytes| {
+        if (try session_log.decodeConversationMetadata(alloc, bytes)) |value| {
+            var metadata = value;
+            defer metadata.deinit();
+            return classifyConversationCandidate(alloc, session_dir, session_id, metadata.value, cancelled);
+        }
     }
     if (cancelled) |stop| {
         if (stop.load(.acquire)) return error.Cancelled;
     }
-    const candidate = switch (try classifyAuthority(alloc, session_dir, session_id)) {
-        .schema_v3 => classifySchemaV3Candidate(alloc, session_dir, session_id),
-        .legacy => classifyLegacyCandidateWithCancellation(alloc, session_dir, session_id, cancelled),
-    };
+    const candidate = if (try loadClassifiedAuthorityMarker(alloc, session_dir, session_id)) |marker| schema_v3: {
+        var owned_marker = marker;
+        defer owned_marker.deinit(alloc);
+        break :schema_v3 classifySchemaV3Candidate(alloc, session_dir, session_id, owned_marker, manifest_bytes);
+    } else classifyLegacyCandidateWithCancellation(alloc, session_dir, session_id, cancelled);
     var owned = try candidate;
     errdefer owned.deinit(alloc);
     if (cancelled) |stop| {
@@ -398,40 +222,28 @@ fn classifyConversationCandidate(
     };
 }
 
-/// Builds a read-only candidate from a schema-v3 manifest, validating the
-/// authority marker, manifest identity, and projection freshness.
-/// Fails with `error.InvalidSessionFormat` / `error.UnsupportedSessionSchema` on mismatch.
 fn classifySchemaV3Candidate(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
     session_id: []const u8,
+    marker: authority.AuthorityMarker,
+    known_manifest_bytes: ?[]const u8,
 ) !ReadOnlyCandidate {
-    var marker = (try loadAuthorityMarkerOptional(alloc, session_dir)) orelse
-        return error.InvalidSessionFormat;
-    defer marker.deinit(alloc);
-    if (!std.mem.eql(u8, marker.session_id, session_id)) {
-        return error.InvalidSessionFormat;
-    }
-
-    const manifest_bytes = readOptionalSessionFile(
-        alloc,
-        session_dir,
-        "session.json",
-        session_projection.manifest_max_bytes,
-    ) catch |err| switch (err) {
-        error.FileNotFound => return error.SessionNotFound,
-        else => return err,
-    } orelse return error.SessionNotFound;
-    defer alloc.free(manifest_bytes);
-    if (manifestSchemaVersion(alloc, manifest_bytes)) |schema_version| {
-        if (schema_version != 3) return error.UnsupportedSessionSchema;
-    } else |_| {}
+    const reread_bytes = if (known_manifest_bytes == null) try readManifestBytes(alloc, session_dir) else null;
+    defer if (reread_bytes) |bytes| alloc.free(bytes);
+    const manifest_bytes = known_manifest_bytes orelse reread_bytes.?;
+    if (manifest_bytes.len >= session_projection.manifest_max_bytes) return error.InvalidSessionFormat;
     var manifest = session_projection.decodeManifest(
         alloc,
         manifest_bytes,
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidSessionFormat,
+        else => {
+            if (manifestSchemaVersion(alloc, manifest_bytes)) |schema_version| {
+                if (schema_version != 3) return error.UnsupportedSessionSchema;
+            } else |_| {}
+            return error.InvalidSessionFormat;
+        },
     };
     defer manifest.deinit(alloc);
     if (!std.mem.eql(u8, manifest.id, session_id) or
@@ -478,12 +290,19 @@ fn classifySchemaV3Candidate(
     };
 }
 
-/// Listing's recovery of a schema-v3 session whose manifest is missing or
-/// cannot be read: its committed log is the authority, so the summary is
-/// replayed from it, as latest selection always did. Returns null when the
-/// session is not schema-v3, sits behind an interrupted upgrade (the route
-/// classification refuses it), or its log cannot be replayed either, leaving
-/// the caller to report the classification error.
+fn readManifestBytes(alloc: Allocator, session_dir: *io_mod.VerifiedDir) ![]u8 {
+    const bytes = readOptionalSessionFile(
+        alloc,
+        session_dir,
+        "session.json",
+        session_projection.manifest_max_bytes,
+    ) catch |err| switch (err) {
+        error.FileNotFound => return error.SessionNotFound,
+        else => return err,
+    };
+    return bytes orelse return error.SessionNotFound;
+}
+
 pub fn recoverSchemaV3Candidate(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -529,12 +348,6 @@ pub fn recoverSchemaV3Candidate(
     return candidate;
 }
 
-/// Listing's summary of a stale schema-v3 projection: a stale manifest carries
-/// the wrong workspace and recency, so the summary is replaced by one replayed
-/// from the committed log, and the child identity comes from its first event.
-/// If the replay fails the stale summary stays listed: exact opens report the
-/// failure, and latest resume skips the session. Exact opens replay the log
-/// themselves, so only listing calls this.
 pub fn summarizeStaleProjection(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -545,9 +358,6 @@ pub fn summarizeStaleProjection(
     _ = try replayCommittedLog(alloc, session_dir, candidate, cancelled);
 }
 
-/// Replaces the log-derived fields of a schema-v3 candidate with a replay of
-/// its committed log and marks it replayed. Returns false, leaving the
-/// candidate unchanged, when the log cannot be replayed.
 fn replayCommittedLog(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -587,8 +397,6 @@ fn replayCommittedLog(
     return true;
 }
 
-/// Builds a read-only candidate from a legacy `session.json` snapshot via a
-/// streaming summary parse. Rejects directories carrying an authority fence.
 fn classifyLegacyCandidateWithCancellation(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -598,10 +406,6 @@ fn classifyLegacyCandidateWithCancellation(
     return classifyLegacySnapshot(alloc, session_dir, session_id, "session.json", .must_be_absent, cancelled);
 }
 
-/// Summarizes a legacy session whose upgrade was interrupted, from its stable
-/// snapshot, without recovering it. Listing uses this so the session stays
-/// reachable; resuming it runs the canonical recovery or reports the boundary.
-/// Caller owns the candidate.
 pub fn classifyFencedLegacyCandidate(
     alloc: Allocator,
     session_dir: *io_mod.VerifiedDir,
@@ -629,8 +433,6 @@ fn classifyLegacySnapshot(
     if (try entryExistsRelative(session_dir, "authority.json")) {
         return error.InvalidSessionFormat;
     }
-    // Opening a FIFO or device for reading can block, so the helper checks
-    // the entry and opens it without blocking.
     var file = io_mod.openExistingRegularFile(session_dir.dir, name, .read_only) catch |err| switch (err) {
         error.DurablePathUnsafe => return error.SessionPathUnsafe,
         else => return err,
@@ -725,8 +527,6 @@ test "legacy summary cancellation stops after streaming starts" {
     try std.testing.expectEqual(@as(usize, 1), summary.history_len);
 }
 
-/// Projects a durable session state into the lightweight `SessionSummary`
-/// returned by listing APIs. Allocates owned copies of the id and roots.
 pub fn summaryFromState(
     alloc: Allocator,
     state: session_codec.DurableSessionState,
@@ -763,7 +563,6 @@ fn candidateStorageForLegacy(
     };
 }
 
-/// Maps a legacy schema version to its public `StorageFormat` tag.
 pub fn storageFormatForLegacy(
     schema: session_json.LegacySchemaVersion,
 ) StorageFormat {
@@ -773,8 +572,7 @@ pub fn storageFormatForLegacy(
     };
 }
 
-/// Emits one structured discovery trace line. Pure logging; never fails.
-pub fn logDiscovery(
+fn logDiscovery(
     mode: DiscoveryMode,
     session_id: []const u8,
     storage: ?CandidateStorage,
@@ -799,8 +597,6 @@ pub fn logDiscovery(
     );
 }
 
-/// Logs a discovery exclusion, mapping the error to a `DiscoveryCause` and
-/// to a retained/excluded outcome.
 pub fn logDiscoveryError(
     mode: DiscoveryMode,
     session_id: []const u8,
@@ -829,4 +625,22 @@ fn discoveryCause(err: anyerror) DiscoveryCause {
         error.SessionPathUnsafe, error.DurablePathUnsafe => .unsafe_path,
         else => .invalid_manifest,
     };
+}
+
+test "a session whose manifest has another schema version is unsupported" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const id = "11111111111111111111111111111111";
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "authority.json",
+        .data = "{\"schema_version\":1,\"storage_format\":\"event_log_v1\",\"session_id\":\"" ++ id ++
+            "\",\"authority_id\":\"22222222222222222222222222222222\",\"source\":\"native_create\"}",
+    });
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = "session.json",
+        .data = "{\"schema_version\":99,\"id\":\"" ++ id ++ "\"}",
+    });
+    var dir = io_mod.VerifiedDir{ .dir = tmp.dir };
+    try std.testing.expectError(error.UnsupportedSessionSchema, classifyReadOnlyCandidate(alloc, &dir, id));
 }

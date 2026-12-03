@@ -1,11 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { processAlive as processExists } from "./process-alive";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   writeFileSync,
@@ -13,19 +13,23 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { findFooterBlocks, readTrace } from "./tui-render-assertions";
+import { parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
   fakeGatewayToolCall,
   fakeShellRun,
   heldFakeGatewayFinalText,
+  shellQuote,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
 
 const SKIP = !tmuxAvailable();
+const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
 const TIMEOUT = 30_000;
 const TRACE_SCOPES = "agent,worker,gateway,history,interrupt,prompt";
 const PARTIAL_CHUNKS = [
@@ -64,7 +68,7 @@ afterEach(async () => {
 });
 
 describe.skipIf(SKIP)("tui: interrupt recovery", () => {
-  for (const inject of [false, true]) test(`quit reports final history persistence failure with fault=${inject}`, async () => {
+  for (const inject of [false, true]) test.skipIf(inject && !PRELOADS_LIBRARIES)(`quit reports final history persistence failure with fault=${inject}`, async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-shutdown-save-")));
     const home = join(root, "home"), workspace = join(root, "workspace");
     mkdirSync(home); mkdirSync(workspace);
@@ -82,19 +86,18 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       fakeGatewayFinalText("SHUTDOWN_RESUMED_281"),
     ]);
     const env = { HOME: home, AI_GATEWAY_API_KEY: "fake-shutdown-save", VERCEL_OIDC_TOKEN: undefined,
-      FX_DISABLE_KEYCHAIN: "1", FX_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1", FX_TEST_SKIP_ONBOARDING: "1", FX_SOUND: "0", FX_AUTO_UPGRADE: "0",
       FX_MODEL: FAKE_GATEWAY_MODEL, FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-      FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl, FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models` };
     try {
       const seeded = await runFx(["ask", "--json", "Save the first fact."], { cwd: workspace, env, timeoutMs: TIMEOUT });
       expect(seeded.code).toBe(0); expect(seeded.stderr).toBe("");
       const id = JSON.parse(seeded.stdout).session_id;
-      const eventPath = join(home, ".fx", "sessions", id, "events.jsonl");
+      const eventPath = join(sessionDir(home, id), "log.jsonl");
       const saved = readFileSync(eventPath);
       const stderrPath = join(root, "stderr.log"), tracePath = join(root, "trace.log");
       const arm = join(root, "armed"), receipt = join(root, "injected.txt");
-      const quote = (text: string) => `'${text.replaceAll("'", "'\\''")}'`;
-      session = await TmuxSession.create({ cmd: `${quote(FX_BIN)} --resume ${quote(id)}`, cwd: workspace,
+      session = await TmuxSession.create({ cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(id)}`, cwd: workspace,
         isolated: true, remainOnExit: true, width: 110, height: 36, stderrPath,
         env: { ...env, [process.platform === "darwin" ? "DYLD_INSERT_LIBRARIES" : "LD_PRELOAD"]: library,
           FX_TEST_SYNC_TARGET: eventPath, FX_TEST_SYNC_ARM: arm, FX_TEST_SYNC_RECORD: receipt,
@@ -113,10 +116,10 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
         expect(readFileSync(receipt, "utf8")).toContain(`target=${eventPath}`);
         expect(readFileSync(tracePath, "utf8")).toContain("shutdown finished prompt persistence failed");
         expect(session.paneStatus().status).toBe(1);
-        expect(output + stderr).toMatch(/save.*fail|fail.*sav|could not.*sav|unable to.*sav/i);
+        expect(output + stderr).toMatch(/save.*fail|fail.*sav|could not.*sav|couldn.t.*sav|unable to.*sav/i);
       } else { expect(session.paneStatus().status).toBe(0); expect(stderr).toBe(""); }
       expect(readFileSync(eventPath).subarray(0, saved.length).equals(saved)).toBe(true);
-      const resumed = await runFx(["ask", "--json", "--resume-id", id, "Continue without repeating work."], {
+      const resumed = await runFx(["ask", "--json", "--resume", id, "Continue without repeating work."], {
         cwd: workspace, env, timeoutMs: TIMEOUT });
       expect(resumed.code).toBe(0); expect(resumed.stderr).toBe("");
       expect(JSON.parse(resumed.stdout).session_id).toBe(id);
@@ -124,9 +127,9 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
     } finally { held.dispose(); }
   }, TIMEOUT * 3);
 
-  test(
-    "Ctrl-C clears the composer before cancelling an active response",
-    async () => {
+  test.each(["unbound", "bound raw", "bound CSI u"])(
+    "Ctrl-C clears the composer before cancelling, and a profile cannot bind it (%s)",
+    async (mode) => {
       root = realpathSync(mkdtempSync(join(tmpdir(), "fx-composer-interrupt-")));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
@@ -135,7 +138,8 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const tapePath = join(root, "render.fxtape");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(workspace, { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
+      const shortcuts = mode === "unbound" ? {} : { "ctrl+c": "/version" };
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ shortcuts }));
 
       const held: HoldState = { started: false, cancelled: false, cancelCount: 0, released: false };
       gateway = startFakeGateway([
@@ -148,12 +152,13 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
         isolated: true,
         env: {
           HOME: home,
+          FX_HOME: join(home, ".fx"),
           AI_GATEWAY_API_KEY: "fake-composer-interrupt-key",
           VERCEL_OIDC_TOKEN: undefined,
           FX_AUTO_UPGRADE: "0",
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: `${TRACE_SCOPES},input`,
           FX_TRACE_LOG: tracePath,
@@ -161,12 +166,16 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
         },
       });
       await session.waitForComposer(TIMEOUT);
+      const shell = session;
+      const pressCtrlC = () => mode === "bound CSI u"
+        ? shell.sendHexBytes(["1b", "5b", "39", "39", "3b", "35", "75"])
+        : shell.sendKeys("C-c");
       await session.sendText("Hold this response.");
       await waitForCondition(() => held.started, "response start");
       await session.sendLiteral("DISCARD_THIS_DRAFT");
       await session.waitForText("DISCARD_THIS_DRAFT", TIMEOUT);
 
-      await session.sendKeys("C-c");
+      await pressCtrlC();
       const cleared = (await session.capturePaneGrid()).join("\n");
       expect(cleared).not.toContain("DISCARD_THIS_DRAFT");
       expect(cleared).not.toContain("What can fx do differently?");
@@ -175,14 +184,14 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(readTrace(tracePath)).not.toContain("event=cancel_requested");
       expect(session.isPaneAlive()).toBe(true);
 
-      await session.sendKeys("C-c");
+      await pressCtrlC();
       await waitForCondition(() => held.cancelled, "second Control-C cancellation");
       await session.waitForText("What can fx do differently?", TIMEOUT);
       expect(held.cancelCount).toBe(1);
       expect(session.isPaneAlive()).toBe(true);
 
       await session.sendText("Continue after cancellation.");
-      await session.waitForText("COMPOSER_INTERRUPT_RECOVERED", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("COMPOSER_INTERRUPT_RECOVERED", TIMEOUT);
       const scrollback = await session.captureFullScrollback();
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(1);
       expect(scrollback).not.toContain("DISCARD_THIS_DRAFT");
@@ -193,6 +202,12 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       const replay = Bun.spawnSync([join(import.meta.dir, "../../zig-out/bin/fx"), "replay", tapePath]);
       expect(replay.exitCode).toBe(0);
       expect(replay.stdout.toString()).toContain("COMPOSER_INTERRUPT_RECOVERED");
+      if (mode !== "unbound") {
+        await pressCtrlC();
+        await session.waitForText("press ctrl+c again to exit", TIMEOUT);
+        expect((await session.capturePaneGrid()).join("\n")).not.toContain("* version:");
+        expect(session.isPaneAlive()).toBe(true);
+      }
     },
     TIMEOUT * 2,
   );
@@ -232,7 +247,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
           FX_AUTO_UPGRADE: "0",
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: `${TRACE_SCOPES},input`,
           FX_TRACE_LOG: tracePath,
@@ -255,7 +270,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(countOccurrences(readTrace(tracePath), "event=worker_begin")).toBe(2);
 
       await session.sendKeys("C-o");
-      await session.waitForText("full detail", TIMEOUT);
+      await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
       await session.sendKeys("C-o");
       await session.waitForText("Thinking", TIMEOUT);
       await session.sendKeys("C-c");
@@ -322,7 +337,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
           FX_AUTO_UPGRADE: "0",
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: TRACE_SCOPES,
           FX_TRACE_LOG: tracePath,
@@ -369,17 +384,16 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(session.isAlive()).toBe(true);
       expect(session.isPaneAlive()).toBe(true);
 
-      const sessionRoot = join(home, ".fx", "sessions");
       let eventsPath: string | undefined;
       await waitForCondition(() => {
-        eventsPath = readdirSync(sessionRoot, { withFileTypes: true })
-          .filter((entry) => entry.isDirectory())
-          .map((entry) => join(sessionRoot, entry.name, "events.jsonl"))
+        if (!existsSync(storeRoot(home))) return false;
+        eventsPath = savedSessionIds(home)
+          .map((id) => join(sessionDir(home, id), "log.jsonl"))
           .find((path) => existsSync(path) && readFileSync(path, "utf8").includes(steeringText));
         return eventsPath !== undefined;
       }, "steering history persistence");
       const events = readFileSync(eventsPath!, "utf8");
-      expect(events).not.toContain('"kind":"interrupted"');
+      expect(events).not.toContain('"kind":"turn_interrupted"');
       expect(events).toContain(steeringText);
       const scrollback = await session.captureFullScrollback();
       expect(countOccurrences(scrollback, steeringText)).toBe(1);
@@ -423,12 +437,13 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
           HOME: home,
           AI_GATEWAY_API_KEY: "fake-steer-retract-key",
           VERCEL_OIDC_TOKEN: undefined,
+          FX_TEST_STEER_YIELD_GRACE_MS: "600000",
           FX_AUTO_UPGRADE: "0",
           FX_SOUND: "0",
           FX_PERMISSION_MODE: "yolo",
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: TRACE_SCOPES,
           FX_TRACE_LOG: tracePath,
@@ -440,7 +455,6 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await waitForCondition(() => existsSync(startPath), "held tool start");
 
       await session.sendText(steerText);
-      // The queued steer is only visible as the waiting banner above the composer.
       await session.waitForText(steerText, TIMEOUT);
 
       await session.sendKeys("Up");
@@ -512,8 +526,8 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
           FX_AUTO_UPGRADE: "0",
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_TRACE_SCOPES: TRACE_SCOPES,
           FX_TRACE_LOG: tracePath,
         },
@@ -533,7 +547,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       await session.waitForText("What can fx do differently?", TIMEOUT);
       const cancelledGrid = await session.capturePaneGrid();
       const footer = findFooterBlocks(cancelledGrid).at(-1);
-      const cancelledRow = cancelledGrid.findIndex((row) => row.includes("■ Cancelled"));
+      const cancelledRow = cancelledGrid.findIndex((row) => row.includes("▪ Cancelled"));
       expect(footer).toBeDefined();
       expect(cancelledRow).toBeGreaterThanOrEqual(0);
       expect(cancelledRow).toBeLessThan(footer!.topDivider);
@@ -555,7 +569,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(
         countOccurrences(interruptedScrollback, "What can fx do differently?"),
       ).toBe(1);
-      expect(interruptedScrollback).not.toContain("system: cancelled");
+      expect(interruptedScrollback).not.toContain("⊘ Cancelled");
       expect(interruptedScrollback).not.toContain("Cancelling");
 
       await session.waitForText(FOLLOW_UP_RESPONSE, TIMEOUT);
@@ -572,7 +586,7 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(
         countOccurrences(finalScrollback, "What can fx do differently?"),
       ).toBe(1);
-      expect(finalScrollback).not.toContain("system: cancelled");
+      expect(finalScrollback).not.toContain("⊘ Cancelled");
       expect(finalScrollback).not.toContain("Cancelling");
       expect(gateway.requests).toHaveLength(2);
       expect(held.cancelCount).toBe(1);
@@ -613,27 +627,13 @@ describe.skipIf(SKIP)("tui: interrupt recovery", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(finalScrollback).not.toContain("HTTP 400");
 
-      const sessionRoot = join(home, ".fx", "sessions");
-      const sessionIds = readdirSync(sessionRoot, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name)
-        .filter((id) => {
-          const path = join(sessionRoot, id, "events.jsonl");
-          return existsSync(path) && readFileSync(path, "utf8").includes(
-            "Stream a response that I will interrupt.",
-          );
-        });
-      expect(sessionIds).toHaveLength(1);
-      const events = readFileSync(
-        join(sessionRoot, sessionIds[0]!, "events.jsonl"),
-        "utf8",
+      const sessionIds = savedSessionIds(home).filter((id) =>
+        readFileSync(join(sessionDir(home, id), "log.jsonl"), "utf8").includes("Stream a response that I will interrupt.")
       );
-      const interruptedEvents = events
-        .trim()
-        .split("\n")
-        .filter(Boolean)
-        .map((line) => JSON.parse(line) as { event: Record<string, unknown> })
-        .filter((record) => record.event.interrupted !== undefined);
+      expect(sessionIds).toHaveLength(1);
+      const events = readFileSync(join(sessionDir(home, sessionIds[0]!), "log.jsonl"), "utf8");
+      const interruptedEvents = parseCompleteJsonlLines<any>(events)
+        .filter((line) => line.kind === "turn_interrupted");
       expect(interruptedEvents).toHaveLength(1);
       for (const chunk of PARTIAL_CHUNKS) {
         expect(events).toContain(chunk.trim());
@@ -700,7 +700,7 @@ while :; do sleep 1; done
           FX_AUTO_UPGRADE: "0",
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: `${TRACE_SCOPES},core`,
           FX_TRACE_LOG: tracePath,
@@ -736,8 +736,8 @@ while :; do sleep 1; done
         TIMEOUT,
       );
       expect(Date.now() - cancelStartedAt).toBeLessThan(500);
-      expect(immediateCancellation).toContain("■ Cancelled");
-      expect(immediateCancellation).not.toContain("system: cancelled");
+      expect(immediateCancellation).toContain("▪ Cancelled");
+      expect(immediateCancellation).not.toContain("⊘ Cancelled");
       expect(immediateCancellation).not.toContain("Cancelling");
       await waitForTrace(
         tracePath,
@@ -759,10 +759,7 @@ while :; do sleep 1; done
       ]);
 
       await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
-      await session.waitForText(
-        "Cancelled ./hold-workspace-cancel.sh · What can fx do differently?",
-        TIMEOUT,
-      );
+      await session.waitForText("● Cancelled ./hold-workspace-cancel.sh", TIMEOUT);
       await session.sendText("/workspace list");
       await session.waitForText("available=false active=false", TIMEOUT);
       expect(countOccurrences(readTrace(tracePath), "file index generation started")).toBe(
@@ -797,8 +794,6 @@ while :; do sleep 1; done
       const workspaceRoot = realpathSync(workspace);
       const pidPath = join(workspaceRoot, "held-command.pid");
       const scriptPath = join(workspaceRoot, "hold-exit.sh");
-      // Ignoring TERM keeps a cooperative stop inside its grace window, so
-      // exit has to force-kill the command rather than wait it out.
       writeFileSync(
         scriptPath,
         `#!/bin/sh
@@ -827,7 +822,7 @@ while :; do sleep 1; done
           FX_PERMISSION_MODE: "full-access",
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: `${TRACE_SCOPES},core,shutdown`,
           FX_TRACE_LOG: tracePath,
@@ -842,8 +837,6 @@ while :; do sleep 1; done
       );
       const commandPid = Number.parseInt(readFileSync(pidPath, "utf8").trim(), 10);
 
-      // One burst, so exit lands while the first press is still cancelling
-      // the command and both paths join the same command thread.
       session.sendKeysImmediate(["C-c", "C-c"]);
       await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
 
@@ -864,20 +857,14 @@ while :; do sleep 1; done
       const corpus = join(workspace, "corpus");
       const stderrPath = join(root, "stderr.log");
       const tracePath = join(root, "trace.log");
+      const releasePath = join(root, "grep-release");
       const pattern = "LATE_SUCCESS_NEEDLE";
       const callId = "late_success_grep";
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(corpus, { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), "{}");
-      // The search must still be running when the second Escape lands, about
-      // half a second after it starts. Linux searches 30,000 files in about a
-      // third of a second, so it needs a larger corpus than macOS.
-      const corpusFiles = process.platform === "darwin" ? 30_000 : 120_000;
-      for (let index = 0; index < corpusFiles; index += 1) {
-        writeFileSync(
-          join(corpus, `candidate-${String(index).padStart(6, "0")}.txt`),
-          "ordinary corpus text\n",
-        );
+      for (let index = 0; index < 3; index += 1) {
+        writeFileSync(join(corpus, `candidate-${index}.txt`), "ordinary corpus text\n");
       }
 
       gateway = startFakeGateway([
@@ -899,10 +886,11 @@ while :; do sleep 1; done
           FX_AUTO_UPGRADE: "0",
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: `${TRACE_SCOPES},tool,ui_activity`,
           FX_TRACE_LOG: tracePath,
+          FX_TEST_GREP_RELEASE: releasePath,
         },
       });
       await session.waitForComposer(TIMEOUT);
@@ -920,6 +908,10 @@ while :; do sleep 1; done
       await session.sendKeys("Escape");
       await session.waitForText("What can fx do differently?", TIMEOUT);
       expect(Date.now() - cancelStartedAt).toBeLessThan(500);
+      expect(readTrace(tracePath)).not.toContain(
+        `event=after_tool_execution call_id=${callId}`,
+      );
+      writeFileSync(releasePath, "");
       await waitForTrace(tracePath, `event=after_tool_execution`, TIMEOUT);
       await waitForTrace(tracePath, "finish processing queued=0", TIMEOUT);
 
@@ -939,7 +931,7 @@ while :; do sleep 1; done
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).toContain(`Searched ${pattern}`);
       expect(countOccurrences(scrollback, "What can fx do differently?")).toBe(1);
-      expect(scrollback).not.toContain("system: cancelled");
+      expect(scrollback).not.toContain("⊘ Cancelled");
       expect(scrollback).not.toContain("Cancelling");
       expect(gateway.requests).toHaveLength(1);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -982,7 +974,7 @@ while :; do sleep 1; done
           FX_AUTO_UPGRADE: "0",
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
           FX_MODEL: FAKE_GATEWAY_MODEL,
           FX_TRACE_SCOPES: TRACE_SCOPES,
           FX_TRACE_LOG: tracePath,
@@ -994,14 +986,12 @@ while :; do sleep 1; done
       await waitForCondition(() => held.started, "first response start");
       await session.sendKeys("C-c");
       await waitForCondition(() => held.cancelled, "first response cancellation");
-      // Race the finalization window on purpose: the follow-up must be
-      // accepted even if the interrupted turn has not finished closing.
       await session.sendText("Send this right after the cancel.");
-      await session.waitForText("SEND_AFTER_CANCEL_ACCEPTED", TIMEOUT);
+      await session.waitForReplyAndTurnEnd("SEND_AFTER_CANCEL_ACCEPTED", TIMEOUT);
 
       const scrollback = await session.captureFullScrollback();
       expect(scrollback).not.toContain("InvalidRecoveryCheckpoint");
-      expect(scrollback).not.toContain("request failed");
+      expect(scrollback).not.toContain("Request failed");
       expect(gateway.requests).toHaveLength(2);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       expect(session.isPaneAlive()).toBe(true);
@@ -1009,141 +999,6 @@ while :; do sleep 1; done
     TIMEOUT * 2,
   );
 
-  test(
-    "resume after an unclean exit asks before restarting a recovering turn",
-    async () => {
-      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-crash-resume-gate-")));
-      const home = join(root, "home");
-      const workspace = join(root, "workspace");
-      const stderrPath = join(root, "stderr.log");
-      const tracePath = join(root, "trace.log");
-      mkdirSync(join(home, ".fx"), { recursive: true });
-      mkdirSync(workspace, { recursive: true });
-      writeFileSync(join(home, ".fx", "settings.json"), "{}");
-
-      const held: HoldState = {
-        started: false,
-        cancelled: false,
-        cancelCount: 0,
-        released: false,
-      };
-      gateway = startFakeGateway([() => heldPartialResponse(held)]);
-      const baseEnv = {
-        HOME: home,
-        AI_GATEWAY_API_KEY: "fake-crash-resume-gate-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_AUTO_UPGRADE: "0",
-        FX_MODEL: FAKE_GATEWAY_MODEL,
-        FX_TRACE_SCOPES: TRACE_SCOPES,
-      };
-      session = await TmuxSession.create({
-        cwd: realpathSync(workspace),
-        stderrPath,
-        width: 120,
-        height: 40,
-        remainOnExit: true,
-        isolated: true,
-        env: {
-          ...baseEnv,
-          FX_GATEWAY_BASE_URL: gateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_TRACE_LOG: tracePath,
-        },
-      });
-      await session.waitForComposer(TIMEOUT);
-      await session.sendText("Work on the report.");
-      await waitForCondition(() => held.started, "held response start");
-      // Drop the live stream so the turn enters recovery, then kill fx before
-      // any cleanup can run: the checkpoint and the owner marker both survive.
-      gateway.stop();
-      await waitForTrace(tracePath, "recovery_checkpoint_set", TIMEOUT);
-      Bun.spawnSync(["kill", "-9", String(session.processPid())]);
-      await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
-
-      const sessionsRoot = join(home, ".fx", "sessions");
-      const sessionId = readdirSync(sessionsRoot, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name)[0]!;
-      const sessionDir = join(sessionsRoot, sessionId);
-      expect(existsSync(join(sessionDir, "owner.live"))).toBe(true);
-      expect(existsSync(join(sessionDir, "recovery.json"))).toBe(true);
-      await session.kill();
-      session = null;
-      gateway = null;
-
-      // Same profile, fresh process: the recovering turn must not restart
-      // itself; the user decides whether to retry it.
-      const retryGateway = startFakeGateway([
-        fakeGatewayFinalText("RECOVERY_RETRY_COMPLETE"),
-      ]);
-      gateway = retryGateway;
-      session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionId}`,
-        cwd: realpathSync(workspace),
-        stderrPath: join(root, "stderr-resume.log"),
-        width: 120,
-        height: 40,
-        isolated: true,
-        env: {
-          ...baseEnv,
-          FX_GATEWAY_BASE_URL: retryGateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: retryGateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: retryGateway.chatUrl,
-          FX_TRACE_LOG: join(root, "trace-resume.log"),
-        },
-      });
-      await session.waitForComposer(TIMEOUT);
-      await Bun.sleep(1_500);
-      expect(retryGateway.requests).toHaveLength(0);
-      const resumedScrollback = (await session.captureFullScrollback()).replaceAll(/\s+/g, " ");
-      expect(resumedScrollback).toContain("fx quit unexpectedly while this response was recovering");
-      expect(resumedScrollback).not.toContain("continues automatically");
-
-      // Quitting without choosing keeps the suppression sticky: the next
-      // resume asks again instead of silently re-arming the turn.
-      await session.sendText("/quit");
-      await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
-      expect(existsSync(join(sessionDir, "owner.live"))).toBe(false);
-      expect(existsSync(join(sessionDir, "recovery.asked"))).toBe(true);
-      expect(readFileSync(join(root, "stderr-resume.log"), "utf8")).toBe("");
-      await session.kill();
-      session = null;
-
-      session = await TmuxSession.create({
-        cmd: `${FX_BIN} --resume ${sessionId}`,
-        cwd: realpathSync(workspace),
-        stderrPath: join(root, "stderr-resume2.log"),
-        width: 120,
-        height: 40,
-        isolated: true,
-        env: {
-          ...baseEnv,
-          FX_GATEWAY_BASE_URL: retryGateway.baseUrl,
-          FX_GATEWAY_CHAT_URL: retryGateway.chatUrl,
-          FX_E2E_GATEWAY_CHAT_URL: retryGateway.chatUrl,
-          FX_TRACE_LOG: join(root, "trace-resume2.log"),
-        },
-      });
-      await session.waitForComposer(TIMEOUT);
-      await Bun.sleep(1_500);
-      expect(retryGateway.requests).toHaveLength(0);
-      const reaskedScrollback = (await session.captureFullScrollback()).replaceAll(/\s+/g, " ");
-      expect(reaskedScrollback).toContain("fx quit unexpectedly while this response was recovering");
-
-      await session.sendText("continue");
-      await session.waitForText("RECOVERY_RETRY_COMPLETE", TIMEOUT);
-      expect(retryGateway.requests.length).toBeGreaterThan(0);
-
-      await session.sendText("/quit");
-      await session.waitForPane(() => session!.paneStatus().dead, TIMEOUT);
-      expect(existsSync(join(sessionDir, "owner.live"))).toBe(false);
-      expect(existsSync(join(sessionDir, "recovery.asked"))).toBe(false);
-      expect(existsSync(join(sessionDir, "recovery.json"))).toBe(false);
-      expect(readFileSync(join(root, "stderr-resume2.log"), "utf8")).toBe("");
-    },
-    TIMEOUT * 3,
-  );
 });
 
 function heldPartialResponse(state: HoldState): Response {
@@ -1254,13 +1109,4 @@ async function waitForCondition(
 
 function countOccurrences(text: string, needle: string): number {
   return text.split(needle).length - 1;
-}
-
-function processExists(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
 }

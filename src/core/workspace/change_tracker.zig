@@ -20,9 +20,6 @@ pub const FileOperation = struct {
 pub const UndoResult = union(enum) {
     restored: []const u8,
     deleted: []const u8,
-    /// The operation was consumed but could not be reversed, either because its
-    /// preimage was never captured or because restoring it failed. Undo must not
-    /// guess, and must not report this as a restore.
     unavailable: []const u8,
     empty,
 };
@@ -67,9 +64,6 @@ pub const ChangeTracker = struct {
                 }
 
                 std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), op.path) catch |err| {
-                    // An already-absent file has reached the requested state. Every
-                    // other failure leaves the file's state uncertain and must not
-                    // be reported as a successful deletion.
                     if (err != error.FileNotFound) {
                         traceUnavailable(op, "delete_created", err);
                         return .{ .unavailable = op.path };
@@ -80,14 +74,6 @@ pub const ChangeTracker = struct {
         }
     }
 
-    /// Restores `content` at `absolute_path` without destroying what is already there
-    /// until the replacement is durable. A failed restore leaves the current file
-    /// untouched and is reported to the caller rather than swallowed.
-    ///
-    /// There is no in-place fallback for a file whose directory denies writes. Such a
-    /// file cannot be replaced atomically, and writing the preimage over it directly
-    /// would leave a half-replaced file behind on any mid-write failure, which is the
-    /// damage undo exists to avoid. The caller reports the refusal instead.
     fn restoreContent(alloc: Allocator, absolute_path: []const u8, content: []const u8) !void {
         try io_mod.writeFileAtomic(alloc, absolute_path, content);
     }
@@ -103,6 +89,7 @@ fn traceUnavailable(
     stage: []const u8,
     err: anyerror,
 ) void {
+    if (!debug_trace.isScopeEnabled("undo")) return;
     var path_buf: [256]u8 = undefined;
     const path = debug_trace.terminalPreview(path_buf[0..], op.path);
     debug_trace.eventf(
@@ -418,7 +405,6 @@ test "undoLast pops before filesystem restore failures, reports them, and does n
     }
     try std.testing.expectEqual(@as(usize, 0), tracker.stack.items.len);
     try expectMissing(path);
-    // The stack is empty now, which is a different answer from a failed restore.
     try std.testing.expect(tracker.undoLast(alloc) == .empty);
 }
 
@@ -447,7 +433,6 @@ test "undoLast leaves the original file intact when the restore write fails" {
         .timestamp_ms = 1,
     });
 
-    // Fail every write past 4 KiB, without the file-size signal killing the test process.
     const file_size_guard = try limitFileSizeForTest(4096, false);
     defer file_size_guard.restore();
 
@@ -487,8 +472,6 @@ test "undo refuses a file whose directory denies writes and leaves it intact" {
         .timestamp_ms = 1,
     });
 
-    // The file cannot be replaced atomically here, and a direct overwrite could
-    // leave it half replaced, so undo reports that it could not act.
     switch (tracker.undoLast(alloc)) {
         .unavailable => |reported| alloc.free(reported),
         else => return error.ExpectedUnavailable,
@@ -548,8 +531,6 @@ test "a locked directory plus a failing write never leaves a half-replaced file"
     const current = "the bytes the user has right now";
     try writeAbsolute(path, current);
 
-    // Large enough that any direct overwrite would be cut short by the limit
-    // below, which is what would leave a prefix of preimage bytes behind.
     const preimage = try alloc.alloc(u8, 64 * 1024);
     defer alloc.free(preimage);
     @memset(preimage, 'R');
@@ -578,7 +559,6 @@ test "a locked directory plus a failing write never leaves a half-replaced file"
         else => return error.ExpectedUnavailable,
     }
 
-    // Not shortened, not partly rewritten: exactly the bytes that were there.
     const survived = try readAbsolute(alloc, path);
     defer alloc.free(survived);
     try std.testing.expectEqualStrings(current, survived);

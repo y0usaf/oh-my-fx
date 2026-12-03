@@ -1,31 +1,32 @@
 const std = @import("std");
+const self_exe = @import("../shared/self_exe.zig");
 
 const command_admission = @import("../permissions/command_admission.zig");
 const direct_command = @import("../permissions/direct_command.zig");
 const command_runner = @import("../execution/command_runner.zig");
 const command_effect = @import("../shell_command/command_effect.zig");
+const launch = @import("../runner/runner.zig");
 
 pub const RouteKind = enum {
     direct_read_only,
     approved_shell,
 };
 
-/// An admitted foreground command prepared for local execution.
-///
-/// The direct plan owns its allocations. The caller must call `deinit`.
 pub const PreparedCommand = union(enum) {
     direct_read_only: command_effect.DirectReadOnlyPlan,
     approved_shell: struct {
         command_ctx: command_admission.CommandContext,
         reason: command_effect.ApprovalReason,
-        source: command_admission.ShellAuthorizationSource,
+        source: ?command_admission.ShellAuthorizationSource = null,
         grant_epoch: ?u64 = null,
+        run_command: ?[]const u8 = null,
+        termination_grace_ms: ?i64 = null,
     },
 
     pub fn deinit(self: *PreparedCommand, alloc: std.mem.Allocator) void {
         switch (self.*) {
             .direct_read_only => |*plan| plan.deinit(alloc),
-            .approved_shell => {},
+            .approved_shell => |shell| if (shell.run_command) |text| alloc.free(text),
         }
         self.* = undefined;
     }
@@ -36,9 +37,6 @@ pub const CommandResult = struct {
     result: command_runner.CommandExecutionResult,
 };
 
-/// Upper bound for raw callback bytes that can still be represented by the
-/// command's ordinary foreground result. Above this bound execution either
-/// rejects output or promotes it to an unordered command artifact.
 pub fn foregroundResultComparisonLimit(
     command: PreparedCommand,
     approved_shell_limit: usize,
@@ -49,13 +47,17 @@ pub fn foregroundResultComparisonLimit(
     };
 }
 
-fn shellConfig(cfg: command_runner.Config, grant_epoch: ?u64) command_runner.Config {
+fn shellConfig(
+    cfg: command_runner.Config,
+    grant_epoch: ?u64,
+    termination_grace_ms: ?i64,
+) command_runner.Config {
     var bound = cfg;
     bound.shell_grant_epoch = grant_epoch;
+    bound.termination_grace_ms = termination_grace_ms;
     return bound;
 }
 
-/// Executes a prepared foreground command without taking ownership of it.
 pub fn executePreparedCommand(
     cfg: command_runner.Config,
     alloc: std.mem.Allocator,
@@ -66,15 +68,26 @@ pub fn executePreparedCommand(
             .route = .direct_read_only,
             .result = try direct_command.executeDirectReadOnly(cfg, alloc, plan),
         },
-        .approved_shell => |shell| .{
-            .route = .approved_shell,
-            .result = try command_runner.executeCommandInEnvironment(
-                shellConfig(cfg, shell.grant_epoch),
-                alloc,
-                shell.command_ctx.command,
-                shell.command_ctx.resolved_cwd,
-                shell.command_ctx.environment,
-            ),
+        .approved_shell => |shell| blk: {
+            var result = if (shell.run_command) |launch_text|
+                try command_runner.executeRunnerLaunch(
+                    shellConfig(cfg, shell.grant_epoch, shell.termination_grace_ms),
+                    alloc,
+                    launch_text,
+                    shell.command_ctx.resolved_cwd,
+                )
+            else
+                try command_runner.executeCommandInEnvironment(
+                    shellConfig(cfg, shell.grant_epoch, shell.termination_grace_ms),
+                    alloc,
+                    shell.command_ctx.command,
+                    shell.command_ctx.resolved_cwd,
+                    shell.command_ctx.environment,
+                );
+            if (shell.run_command != null) {
+                if (result.command_result) |*foreground| foreground.command = shell.command_ctx.command;
+            }
+            break :blk CommandResult{ .route = .approved_shell, .result = result };
         },
     };
 }
@@ -133,4 +146,53 @@ test "local executor runs an approved shell command with its admitted context" {
     try std.testing.expectEqualStrings(command.approved_shell.command_ctx.command, foreground.command);
     try std.testing.expectEqualStrings(command.approved_shell.command_ctx.resolved_cwd, foreground.cwd);
     try std.testing.expectEqual(@as(?i64, 0), foreground.exit_code);
+}
+
+test "local executor runs a placed command through its provider and names the user command" {
+    try self_exe.requireInstalledForTest();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const provider = [_][]const u8{"/bin/echo"};
+    const sandbox: launch.Launch = .{
+        .provider = &provider,
+        .state_dir = "/tmp/fx-state",
+        .workspace_root = "/tmp",
+        .grace_ms = 1500,
+    };
+    const user_command = "printf local-executor";
+    const run_command = try launch.invocation(std.testing.allocator, &sandbox, user_command, "/tmp", .remote, null, null);
+    defer std.testing.allocator.free(run_command);
+    const command = PreparedCommand{ .approved_shell = .{
+        .command_ctx = .{
+            .command = user_command,
+            .resolved_cwd = "/tmp",
+            .target_os = @import("builtin").target.os.tag,
+            .placement = .remote,
+            .sandbox = &sandbox,
+        },
+        .reason = .dynamic_shell,
+        .run_command = run_command,
+        .termination_grace_ms = 1500,
+    } };
+    const executed = try executePreparedCommand(.{
+        .max_command_output_bytes = 4096,
+    }, arena, command);
+
+    try std.testing.expectEqual(RouteKind.approved_shell, executed.route);
+    try std.testing.expect(std.mem.find(
+        u8,
+        executed.result.output,
+        "run --mode remote --root /tmp --cwd /tmp --state /tmp/fx-state -- printf local-executor",
+    ) != null);
+    const foreground = executed.result.command_result.?;
+    try std.testing.expectEqualStrings(user_command, foreground.command);
+    try std.testing.expectEqual(@as(?i64, 0), foreground.exit_code);
+}
+
+test "approved shell hands its termination grace to the runner config" {
+    const bound = shellConfig(.{ .max_command_output_bytes = 1 }, 7, 1500);
+    try std.testing.expectEqual(@as(?u64, 7), bound.shell_grant_epoch);
+    try std.testing.expectEqual(@as(?i64, 1500), bound.termination_grace_ms);
 }

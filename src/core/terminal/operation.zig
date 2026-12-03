@@ -5,9 +5,6 @@ const io_mod = @import("../shared/io.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Trusted facts accepted only after the caller has completed its own private
-/// admission decision. This module constructs terminal authority; it does not
-/// decide whether that authority should be granted.
 pub const AuthorityPreparation = struct {
     profile_user: []const u8,
     durable_session_id: []const u8,
@@ -20,8 +17,6 @@ pub const AuthorityPreparation = struct {
     lifetime: contracts.TerminalLifetime,
 };
 
-/// Owns every string and the secret embedded in the returned persistence
-/// value. It may be retained only until the start request has copied it.
 pub const PreparedAuthority = struct {
     alloc: Allocator,
     persistence: contracts.StartPersistence,
@@ -40,8 +35,6 @@ pub const PreparedAuthority = struct {
     }
 };
 
-/// An owner-scoped reload result. The proof and principal backing are kept
-/// internal and independently owned by the caller.
 pub const OwnedAuthorityClaim = struct {
     alloc: Allocator,
     value: contracts.AuthorityClaim,
@@ -77,8 +70,6 @@ pub const OwnedOwnerCatalogClaim = struct {
     }
 };
 
-/// Production entropy edge for private terminal-session authority. Durable
-/// storage remains the host/store owner's responsibility.
 pub fn prepareStartPersistence(
     alloc: Allocator,
     input: AuthorityPreparation,
@@ -93,8 +84,6 @@ pub fn prepareStartPersistence(
     return construct_start_persistence(alloc, input, proof);
 }
 
-/// Deterministic construction kept separate from entropy and persistence so
-/// every validation and allocation edge can be tested exhaustively.
 fn construct_start_persistence(
     alloc: Allocator,
     input: AuthorityPreparation,
@@ -339,8 +328,6 @@ pub fn requiresOrderedMutation(request: contracts.ActionRequest) bool {
     };
 }
 
-/// The single private host operation path. The backend owns durable authority
-/// re-resolution because it owns the current session/store state.
 pub fn execute(
     backend: anytype,
     request: contracts.ActionRequest,

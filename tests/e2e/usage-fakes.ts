@@ -1,12 +1,7 @@
-// Loopback fakes for /usage and `fx usage`. One handler answers every usage
-// read fx makes, so a single fake gateway serves chat, models, and usage:
-// AI Gateway's /v1/report, the Vercel usage-report budget, ChatGPT's Codex
-// usage, and the Grok CLI proxy. Every name and token here is synthetic.
 
 import { chmodSync, mkdirSync, writeFileSync } from "fs";
 import { join } from "path";
 
-/** Mon Oct 12 2026 15:30 UTC: the 12th, so the month has finished days. */
 export const USAGE_NOW_MS = Date.UTC(2026, 9, 12, 15, 30);
 export const DAY_MS = 24 * 60 * 60 * 1000;
 
@@ -30,8 +25,7 @@ export type UsageRequest = {
 type Answer = object | Response;
 
 export type UsageFakeOptions = {
-  /** Rows for one `/v1/report` range, by its UTC start and end dates. */
-  report?: (start: string, end: string) => ReportRow[] | Response;
+  report?: (start: string, end: string) => ReportRow[] | Response | Promise<ReportRow[] | Response>;
   budget?: Answer;
   codex?: { usage?: Answer; profile?: Answer; breakdown?: Answer };
   grok?: { billing?: Answer; settings?: Answer };
@@ -45,13 +39,13 @@ export function usageFake(options: UsageFakeOptions = {}) {
       : value instanceof Response
       ? value.clone()
       : Response.json(value);
-  const handler = (url: URL, request: Request): Response | null => {
-    const routes: Record<string, () => Response> = {
-      "/v1/report": () => {
-        const rows = options.report?.(
+  const handler = async (url: URL, request: Request): Promise<Response | null> => {
+    const routes: Record<string, () => Response | Promise<Response>> = {
+      "/v1/report": async () => {
+        const rows = (await options.report?.(
           url.searchParams.get("start_date") ?? "",
           url.searchParams.get("end_date") ?? "",
-        ) ?? [];
+        )) ?? [];
         return rows instanceof Response ? rows : Response.json({ results: rows });
       },
       "/ai-gateway/usage-report": () => reply(options.budget ?? { users: [] }),
@@ -77,7 +71,6 @@ export function usageFake(options: UsageFakeOptions = {}) {
   return {
     handler,
     requests,
-    /** The `start..end` range of every `/v1/report` read, in order. */
     reportRanges() {
       return requests
         .filter((request) => request.path === "/v1/report")
@@ -88,13 +81,12 @@ export function usageFake(options: UsageFakeOptions = {}) {
   };
 }
 
-/** Points every usage origin at `baseUrl` and pins `/usage`'s clock. */
 export function usageEnv(baseUrl: string, clockFile: string) {
   return {
     FX_GATEWAY_BASE_URL: baseUrl,
-    FX_E2E_CHATGPT_ORIGIN: baseUrl,
-    FX_E2E_GROK_ORIGIN: baseUrl,
-    FX_E2E_USAGE_CLOCK_FILE: clockFile,
+    FX_TEST_CHATGPT_ORIGIN: baseUrl,
+    FX_TEST_GROK_ORIGIN: baseUrl,
+    FX_TEST_USAGE_CLOCK_FILE: clockFile,
     FX_DISABLE_KEYCHAIN: "1",
   };
 }
@@ -103,7 +95,6 @@ export function writeUsageClock(path: string, ms: number): void {
   writeFileSync(path, `${ms}\n`);
 }
 
-/** `2026-10-12` for a time in milliseconds. */
 export function utcDate(ms: number): string {
   return new Date(ms).toISOString().slice(0, 10);
 }
@@ -140,7 +131,6 @@ export function writeGrokLogin(home: string, accountId = "acct_grok_e2e"): void 
   });
 }
 
-/** A Pro plan: a 5-hour and a weekly window, credits, no spend limit hit. */
 export function codexUsageBody(nowMs = USAGE_NOW_MS) {
   const seconds = Math.floor(nowMs / 1000);
   return {
@@ -205,7 +195,6 @@ export function codexBreakdownBody(nowMs = USAGE_NOW_MS) {
   };
 }
 
-/** SuperGrok Heavy: 63% of the week, two products, credits, pay as you go. */
 export function grokBillingBody(nowMs = USAGE_NOW_MS) {
   const at = (offsetMs: number) => new Date(nowMs + offsetMs).toISOString();
   return {

@@ -1,17 +1,16 @@
-/**
- * tmux helper for interactive TUI testing.
- *
- * Creates isolated tmux sessions, sends keystrokes, captures pane
- * output, and provides waitForText polling for assertions.
- *
- * Requires: tmux installed and available in PATH.
- */
 import { execFileSync, execSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { FX_BIN, REPO_ROOT, providerVersionTestEnv } from "../evals/eval-helpers";
+import { join, resolve } from "node:path";
+import {
+  CREDENTIAL_ENV_KEYS,
+  DEFAULT_UNSET_ENV_KEYS,
+  FX_BIN,
+  REPO_ROOT,
+} from "../evals/eval-helpers";
+
+export { DEFAULT_UNSET_ENV_KEYS, fxChildEnv } from "../evals/eval-helpers";
 
 let sessionCounter = 0;
 
@@ -19,24 +18,11 @@ export const FAKE_GATEWAY_MODEL = "openai/gpt-5";
 const TMUX_CAPTURE_MAX_BUFFER = 32 * 1024 * 1024;
 const TMUX_HEX_CHUNK_BYTES = 256;
 const COMPOSER_LINE = /^[ \t]*(?:┃|❯|>)(?:[ \t]|$)/;
-const AUTH_ENV_KEYS = [
-  "AI_GATEWAY_API_KEY",
-  "VERCEL_OIDC_TOKEN",
-] as const;
-const DEFAULT_UNSET_ENV_KEYS = [
-  ...AUTH_ENV_KEYS,
-  "FX_E2E_GATEWAY_CHAT_URL",
-  "FX_E2E_GATEWAY_MODELS_URL",
-  "FX_E2E_GATEWAY_CREDITS_URL",
-  "FX_E2E_UPGRADE_BASE_URL",
-  "FX_PERMISSION_MODE",
-] as const;
 const MIRRORED_ENV_KEYS = [
   "FX_GATEWAY_BASE_URL",
   "FX_GATEWAY_CHAT_URL",
   "FX_MAX_AGENT_STEPS",
   "FX_MODEL",
-  "FX_SESSIONS_V2",
 ] as const;
 
 export function canonicalSubagentIdForStore(childId: string): string {
@@ -50,6 +36,8 @@ export function terminalFixtureShell(): string {
   }
   throw new Error("terminal fixtures require Bash or zsh");
 }
+
+export const TMUX_NO_CONFIG = ["-f", "/dev/null"] as const;
 
 const TMUX_RAW_PASTE_FLAGS = (() => {
   try {
@@ -67,6 +55,38 @@ const TMUX_RAW_PASTE_FLAGS = (() => {
 
 export function tmuxRawPasteFlags(): readonly string[] {
   return TMUX_RAW_PASTE_FLAGS;
+}
+
+export function tmuxReportsServerGone(stderr: string): boolean {
+  return /^no server running on |^error connecting to .* \((?:No such file or directory|Connection refused)\)$/m.test(stderr);
+}
+
+const PANE_STATUS_FORMAT = "#{pane_id}:#{pane_dead}:#{pane_dead_status}";
+
+export type PaneStatusReply = { output: string } | { error: string };
+
+export function paneStatusFromTmux(
+  target: string,
+  reply: PaneStatusReply,
+  recordedStatus: () => number | null,
+): { dead: boolean; status: number | null } {
+  if ("error" in reply) {
+    if (!tmuxReportsServerGone(reply.error)) throw new Error(`tmux could not report pane ${target}: ${reply.error}`);
+    return { dead: true, status: recordedStatus() };
+  }
+  const [paneId, dead, status] = reply.output.trim().split(":");
+  if (!paneId) return { dead: true, status: recordedStatus() };
+  const parsed = status && status.length > 0 ? parseInt(status, 10) : null;
+  const parsedStatus = parsed !== null &&
+      Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 255
+    ? parsed
+    : null;
+  return {
+    dead: dead === "1",
+    status: dead === "1" && parsedStatus === null
+      ? recordedStatus()
+      : parsedStatus,
+  };
 }
 
 export function paneExitMatches(
@@ -96,17 +116,29 @@ export function parseSingleChildPid(output: string, parentPid: number): number {
   return pid;
 }
 
+function processCommandLine(pid: number): string {
+  try {
+    return execFileSync("ps", ["-ww", "-o", "args=", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+  } catch {
+    return "";
+  }
+}
+
 export function buildObservedCommand(
   command: string,
   stderrPath: string | undefined,
   exitStatusPath: string,
+  cwd: string,
 ): string {
   const childCommand = stderrPath
     ? `/bin/sh -c ${shellQuote(`exec ${command} 2>${shellQuote(stderrPath)}`)}`
     : command;
+  const changeDirectory = `cd -- ${shellQuote(resolve(cwd))}${stderrPath ? ` 2>${shellQuote(stderrPath)}` : ""}`;
   const observer = `/bin/sh -c ${shellQuote([
-    childCommand,
-    "status=$?",
+    `if ${changeDirectory}; then ${childCommand}; status=$?; else status=125; fi`,
     `printf '%s\\n' \"$status\" > ${shellQuote(exitStatusPath)}`,
     'exit "$status"',
   ].join("; "))}`;
@@ -127,6 +159,83 @@ export function composerContains(pane: string, text: string): boolean {
 
 export function hasEmptyComposer(pane: string): boolean {
   return pane.split("\n").some(isEmptyComposerLine);
+}
+
+const LIVE_TURN_STATUS_ROW =
+  /^(?:•\s+|\s*)(?:Thinking|Generating|Running|Compacting \d+%|Stopping compaction)(?: \(|…|[ \t]*$)/m;
+const LIVE_TURN_RECOVERY_ROWS = [
+  /^(?:•\s+|\s*)(?:Conversation too long ·(?:\s+(?:compacting|retrying)|[ \t]*$)|Resuming the interrupted\b|Signed in · retrying\b|Retrying (?:· retrying\b|\(try \d+\))|Retrying without the effort\b|Blocked by the content filter(?:\s+·|[ \t]*$)|(?:Offline|Connection lost|Unreadable reply|Gateway error|Rate limited) · retrying\b|Gateway refused the login ·(?:\s+retrying|[ \t]*$))/m,
+  /^⚠ (?:Offline · next try\b|(?:Connection lost|Unreadable reply|Gateway error|Rate limited|Conversation too long|Retrying) · next\b|Gateway refused the login ·(?: next\b|[ \t]*$)|Sign-in expired · waiting\b)/m,
+];
+
+const MAX_STATUS_ROW_LINES = 3;
+const STEERING_BANNER_LINE = /^┋(?: |$)/;
+const LIVE_CAUSE_ROW_ENDINGS = [
+  /· next try in \d+/,
+  /\bin \d+(?:s|m(?: \d+s)?|h(?: \d+m)?) · attempt \d+/,
+  /· retrying \(try \d+\)/,
+];
+const LIVE_EXPIRED_WAIT_START = /^(?:• |  )[A-Za-z][A-Za-z0-9_-]* did not send a(?:\s*first|\.\.\.|\s*$)/;
+const TERMINAL_CAUSE_ROW = /\bin settings\b|stopped after \d+ attempt/;
+
+function statusRowAboveComposer(pane: string): string[] {
+  const lines = pane.split("\n");
+  let composerTop = -1;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (isComposerLine(lines[i]!)) {
+      composerTop = i;
+      while (composerTop > 0 && isComposerLine(lines[composerTop - 1]!)) {
+        composerTop -= 1;
+      }
+      break;
+    }
+  }
+  let end = composerTop - 1;
+  while (end >= 0) {
+    while (end >= 0 && lines[end]!.trim().length === 0) {
+      end -= 1;
+    }
+    if (end < 0) return [];
+    let start = end;
+    while (start > 0 && lines[start - 1]!.trim().length > 0) {
+      start -= 1;
+    }
+    let rowEnd = end;
+    while (rowEnd >= start && STEERING_BANNER_LINE.test(lines[rowEnd]!)) {
+      rowEnd -= 1;
+    }
+    if (rowEnd < start) {
+      end = start - 1;
+      continue;
+    }
+    if (rowEnd - start + 1 > MAX_STATUS_ROW_LINES) return [];
+    return lines.slice(start, rowEnd + 1);
+  }
+  return [];
+}
+
+function isLiveCauseStatusRow(row: string[]): boolean {
+  const first = row[0];
+  if (first === undefined || !/^(?:⚠ |• |  )/.test(first)) return false;
+  let joined = [first];
+  for (const line of row.slice(1)) {
+    const continuation = line.replace(/^  /, "");
+    joined = joined.flatMap((text) => [`${text} ${continuation}`, text + continuation]);
+  }
+  if (joined.some((text) => TERMINAL_CAUSE_ROW.test(text))) return false;
+  return joined.some(
+    (text) => LIVE_EXPIRED_WAIT_START.test(text) || LIVE_CAUSE_ROW_ENDINGS.some((ending) => ending.test(text)),
+  );
+}
+
+export function turnSettled(pane: string): boolean {
+  if (
+    LIVE_TURN_STATUS_ROW.test(pane) ||
+    LIVE_TURN_RECOVERY_ROWS.some((pattern) => pattern.test(pane))
+  ) {
+    return false;
+  }
+  return !isLiveCauseStatusRow(statusRowAboveComposer(pane));
 }
 
 export function fakeGatewaySse(events: object[]) {
@@ -170,16 +279,68 @@ export function fakeShellRun(
   });
 }
 
+const HELD_REVIEW_HEADER = "x-fake-review-held";
+
 export function fakeGatewayPermissionDecision(
   decision: "clear" | "caution" = "clear",
   toolCallId = "permission_decision_1",
   rationale = "test fixture",
+  evidence?: string,
+  category: "prompt_injection" | "system_harm" = "system_harm",
 ) {
-  return fakeGatewayToolCall(toolCallId, "permission_decision", {
+  const response = fakeGatewayToolCall(toolCallId, "permission_decision", {
     risk: decision === "clear" ? "low" : "high",
     decision,
     rationale,
+    ...(evidence === undefined ? {} : { category, evidence }),
   });
+  if (decision === "caution" && evidence !== undefined) response.headers.set(HELD_REVIEW_HEADER, "1");
+  return response;
+}
+
+export function fakeGatewayHeldDecision(
+  toolCallId = "permission_decision_1",
+  rationale = "test fixture",
+) {
+  return (body: string) =>
+    fakeGatewayPermissionDecision("caution", toolCallId, rationale, reviewedActionEvidence(body));
+}
+
+export function confirmationReplay() {
+  let held: { body: string; response: Response } | undefined;
+  return {
+    replay(body: string): Response | undefined {
+      if (held?.body !== body) return undefined;
+      const { response } = held;
+      held = undefined;
+      return response;
+    },
+    record(body: string, response: Response): Response {
+      held = response.headers.has(HELD_REVIEW_HEADER) ? { body, response: response.clone() } : undefined;
+      return response;
+    },
+  };
+}
+
+export function reviewedActionEvidence(body: string): string {
+  const texts: string[] = [];
+  const collect = (value: unknown) => {
+    if (typeof value === "string") texts.push(value);
+    else if (Array.isArray(value)) value.forEach(collect);
+    else if (value && typeof value === "object") Object.values(value).forEach(collect);
+  };
+  collect(JSON.parse(body));
+  const instruction = texts.find((text) => text.includes("<permission_review>"));
+  if (!instruction) throw new Error("review request has no permission_review instruction");
+  const action = instruction.slice(instruction.lastIndexOf("\naction: "));
+  const line = action.split("\n").find((entry) => /^(command|arguments_json|path): /.test(entry));
+  if (!line) throw new Error("review request has no reviewed action line");
+  return line
+    .slice(line.indexOf(": ") + 2)
+    .replaceAll("&lt;", "<")
+    .replaceAll("&gt;", ">")
+    .replaceAll("&amp;", "&")
+    .slice(0, 160);
 }
 
 export function fakeGatewaySerializedToolCall(
@@ -226,6 +387,7 @@ export function heldFakeGatewayFinalText() {
   let timer: ReturnType<typeof setInterval> | undefined;
   let response: Response | undefined;
   let pendingText: string | undefined;
+  const pendingParts: string[] = [];
 
   const stopTimer = () => {
     if (timer) clearInterval(timer);
@@ -257,6 +419,15 @@ export function heldFakeGatewayFinalText() {
     ));
     close();
   };
+  const send = (text: string) => {
+    if (closed) return;
+    const frame = `data: ${JSON.stringify({ type: "text-delta", id: "answer_1", delta: text })}\n\n`;
+    if (!controller) {
+      pendingParts.push(frame);
+      return;
+    }
+    controller.enqueue(encoder.encode(frame));
+  };
   const createResponse = () => new Response(
     new ReadableStream<Uint8Array>({
       start(value) {
@@ -270,6 +441,7 @@ export function heldFakeGatewayFinalText() {
         };
         keepAlive();
         timer = setInterval(keepAlive, 50);
+        for (const frame of pendingParts.splice(0)) value.enqueue(encoder.encode(frame));
         if (pendingText !== undefined) finish(pendingText);
       },
       cancel() {
@@ -284,6 +456,7 @@ export function heldFakeGatewayFinalText() {
       response ??= createResponse();
       return response;
     },
+    send,
     release: finish,
     dispose: close,
   };
@@ -293,9 +466,14 @@ export type FakeGatewayResponse =
   | Response
   | ((body: string) => Response | Promise<Response>);
 
+export type FakeGatewayTitleResponse =
+  | Response
+  | ((body: string, headers: Headers) => Response | Promise<Response>);
+
 export type FakeGatewayModel = {
   id: string;
   type?: string;
+  token_pass?: boolean;
   owned_by?: string;
   released?: number;
   tags?: string[];
@@ -311,6 +489,7 @@ export type FakeGatewayModel = {
     type: string;
     [key: string]: unknown;
   }>;
+  fast_variant_of?: string;
 };
 
 export type FakeGatewayModelRequest = {
@@ -327,22 +506,11 @@ export type FakeGatewayOptions = {
       | Promise<FakeGatewayModel[] | Response>);
   classifierDecision?: "clear" | "caution";
   classifierResponses?: FakeGatewayResponse[];
-  titleResponses?: FakeGatewayResponse[];
-  // Answers usage GETs (`/v1/report`, `/ai-gateway/usage-report`, ChatGPT's
-  // `/backend-api/wham/...`, Grok's `/billing` and `/settings`); see
-  // usage-fakes.ts. Null falls through to the routes below.
-  usage?: (url: URL, request: Request) => Response | null;
-  // Response for the /v4/ai/evaluation-model endpoint (TypeSafe Jev through
-  // the gateway). Defaults to a clear Jev decision.
+  titleResponses?: FakeGatewayTitleResponse[];
+  usage?: (url: URL, request: Request) => Response | null | Promise<Response | null>;
   evaluationResponse?: FakeGatewayResponse;
 };
 
-// Session title generation calls carry this instruction regardless of the
-// provider protocol. Fake servers route them to their own channel so they
-// never consume queued completion responses; the default is a finish-only
-// stream so the call completes without text deltas (which would pollute
-// SSE trace assertions) and without a usable title, leaving the locally
-// derived title in place for tests that do not opt in.
 export const TITLE_GENERATION_MARKER = "Generate a short title";
 
 export function fakeGatewayTitleDefault() {
@@ -353,9 +521,6 @@ export function fakeGatewayTitleDefault() {
   }]);
 }
 
-// Finish-only Responses-protocol stream for title generation side calls at
-// Codex/Grok fake servers: completes without text deltas and without usable
-// title content, leaving the locally derived session title in place.
 export function fakeResponsesTitleDefault() {
   return new Response(
     'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":2,"output_tokens":0}}}\n\n',
@@ -369,8 +534,10 @@ function serveFakeGateway(
 ) {
   const requests: Array<{ body: string; headers: Headers }> = [];
   const classifierRequests: Array<{ body: string; headers: Headers }> = [];
+  const confirmationRequests: Array<{ body: string; headers: Headers }> = [];
   const evaluationRequests: Array<{ body: string; headers: Headers }> = [];
   const classifierResponses = [...(options.classifierResponses ?? [])];
+  const confirmations = confirmationReplay();
   const titleRequests: Array<{ body: string; headers: Headers }> = [];
   const titleResponses = [...(options.titleResponses ?? [])];
   const modelRequests: FakeGatewayModelRequest[] = [];
@@ -393,7 +560,7 @@ function serveFakeGateway(
         });
       }
       if (req.method === "GET" && options.usage) {
-        const answer = options.usage(new URL(req.url), req);
+        const answer = await options.usage(new URL(req.url), req);
         if (answer) return answer;
       }
       if (
@@ -404,8 +571,6 @@ function serveFakeGateway(
           body: await req.text(),
           headers: new Headers(req.headers),
         });
-        // Mirrors the real AI Gateway evaluation-model envelope: camelCase
-        // usage and confidence under providerMetadata.typesafe.
         const evaluationResponse = options.evaluationResponse ??
           Response.json({
             answers: {
@@ -430,15 +595,24 @@ function serveFakeGateway(
       const body = await req.text();
       const headers = new Headers(req.headers);
       if (body.includes("\"permission_decision\"")) {
+        const confirmation = confirmations.replay(body);
+        if (confirmation) {
+          confirmationRequests.push({ body, headers });
+          return confirmation;
+        }
         classifierRequests.push({ body, headers });
         const next = classifierResponses.shift();
-        if (next) return typeof next === "function" ? await next(body) : next;
-        return fakeGatewayPermissionDecision(options.classifierDecision ?? "clear");
+        const response = next
+          ? typeof next === "function" ? await next(body) : next
+          : options.classifierDecision === "caution"
+            ? fakeGatewayHeldDecision()(body)
+            : fakeGatewayPermissionDecision("clear");
+        return confirmations.record(body, response);
       }
       if (body.includes(TITLE_GENERATION_MARKER)) {
         titleRequests.push({ body, headers });
         const next = titleResponses.shift();
-        if (next) return typeof next === "function" ? await next(body) : next;
+        if (next) return typeof next === "function" ? await next(body, headers) : next;
         return fakeGatewayTitleDefault();
       }
       requests.push({ body, headers });
@@ -450,6 +624,7 @@ function serveFakeGateway(
     chatUrl: `http://127.0.0.1:${server.port}/v4/ai/language-model`,
     requests,
     classifierRequests,
+    confirmationRequests,
     evaluationRequests,
     titleRequests,
     modelRequests,
@@ -475,10 +650,23 @@ export function startFakeGateway(
   }, options);
 }
 
-// Same server and classifier handling as startFakeGateway, but every
-// completion request is answered by the supplied callback instead of a
-// finite queue. For suites that replay one response indefinitely or switch
-// on their own state.
+export function tokenPassCatalog(hasPass: boolean): FakeGatewayModel[] {
+  return [
+    { id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] },
+    ...["moonshotai/kimi-k3", "zai/glm-5.3", "zai/glm-5.3-flash", "deepseek/deepseek-v4.1-flash"].map((id) => ({
+      id,
+      type: "language",
+      tags: ["tool-use"],
+      ...(hasPass ? { token_pass: true } : {}),
+    })),
+  ];
+}
+
+export function localCreditsEnv(env: Record<string, string | undefined>): Record<string, string | undefined> {
+  if (env.FX_GATEWAY_BASE_URL || env.FX_TEST_GATEWAY_CREDITS_URL) return env;
+  return { ...env, FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits" };
+}
+
 export function startDynamicFakeGateway(
   response: (body: string) => Response | Promise<Response>,
   options: FakeGatewayOptions = {},
@@ -486,21 +674,35 @@ export function startDynamicFakeGateway(
   return serveFakeGateway(response, options);
 }
 
-// Serves a fake update channel whose "new" artifact is a wrapper script that
-// logs its argv to argvLogPath and execs the real FX_BIN, so upgrade relaunch
-// tests can drive the handoff without shipping a second binary.
 export function startUpgradeServer(
   root: string,
   argvLogPath: string,
   options: {
     revision?: string;
+    build?: number;
+    relaunchEnv?: Record<string, string>;
   } = {},
-): { baseUrl: string; stop: () => void } {
-  const artifactDir = join(root, "release-artifact");
-  const wrapperPath = join(artifactDir, "fx");
-  const archivePath = join(root, "fx.tar.gz");
-  mkdirSync(artifactDir);
-  const script = `#!/bin/sh
+): {
+  baseUrl: string;
+  setRevision: (revision: string, build?: number) => void;
+  devChecks: () => number;
+  stop: () => void;
+} {
+  const relaunchExports = Object.entries(options.relaunchEnv ?? {})
+    .map(([name, value]) => {
+      if (!/^[A-Z_][A-Z0-9_]*$/.test(name)) throw new Error(`relaunchEnv name ${name} is not a shell variable name`);
+      return `export ${name}=${shellQuote(value)}\n`;
+    })
+    .join("");
+  const archives = new Map<string, { archive: Buffer; checksum: string }>();
+  const archiveFor = (revision: string) => {
+    const built = archives.get(revision);
+    if (built) return built;
+    const artifactDir = join(root, `release-artifact-${revision}`);
+    const archivePath = join(root, `fx-${revision}.tar.gz`);
+    mkdirSync(artifactDir);
+    const script = `#!/bin/sh
+# fake fx release ${revision}
 {
   printf '%s' "$0"
   for arg in "$@"; do
@@ -508,53 +710,86 @@ export function startUpgradeServer(
   done
   printf '\\n'
 } >> ${shellQuote(argvLogPath)}
-exec ${shellQuote(FX_BIN)} "$@"
+${relaunchExports}exec ${shellQuote(FX_BIN)} "$@"
 `;
-  writeFileSync(wrapperPath, script);
-  chmodSync(wrapperPath, 0o755);
-  const tar = Bun.spawnSync(["tar", "-czf", archivePath, "-C", artifactDir, "fx"]);
-  if (tar.exitCode !== 0) throw new Error(tar.stderr.toString());
+    writeFileSync(join(artifactDir, "fx"), script);
+    chmodSync(join(artifactDir, "fx"), 0o755);
+    const tar = Bun.spawnSync(["tar", "-czf", archivePath, "-C", artifactDir, "fx"]);
+    if (tar.exitCode !== 0) throw new Error(tar.stderr.toString());
+    const archive = readFileSync(archivePath);
+    const entry = { archive, checksum: createHash("sha256").update(archive).digest("hex") };
+    archives.set(revision, entry);
+    return entry;
+  };
 
-  const archive = readFileSync(archivePath);
-  const checksum = createHash("sha256").update(archive).digest("hex");
   const platform = `${process.platform === "darwin" ? "macos" : "linux"}-${process.arch === "arm64" ? "aarch64" : "x86_64"}`;
-  const revision = options.revision ?? "abcdef0123456789abcdef0123456789abcdef01";
+  let revision = options.revision ?? "abcdef0123456789abcdef0123456789abcdef01";
+  let build = options.build;
+  let devChecks = 0;
+  const stableRevision = revision;
+  archiveFor(revision);
   const stableArchiveRoute = `/v9.9.9/fx-${platform}.tar.gz`;
-  const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
     fetch(request) {
       const path = new URL(request.url).pathname;
+      const devArchiveRoute = `/dev/${revision}/fx-${platform}.tar.gz`;
       if (path === "/latest.txt") return new Response("v9.9.9\n");
       if (path === "/dev.json") {
-        return Response.json({ version: "9.9.9", commit: revision });
+        devChecks += 1;
+        return Response.json(build === undefined ? { version: "9.9.9", commit: revision } : { version: "9.9.9", commit: revision, build });
       }
-      if (path === stableArchiveRoute || path === devArchiveRoute) {
-        return new Response(archive);
-      }
-      if (path === `${stableArchiveRoute}.sha256` || path === `${devArchiveRoute}.sha256`) {
-        return new Response(`${checksum}\n`);
-      }
+      if (path === stableArchiveRoute) return new Response(archiveFor(stableRevision).archive);
+      if (path === devArchiveRoute) return new Response(archiveFor(revision).archive);
+      if (path === `${stableArchiveRoute}.sha256`) return new Response(`${archiveFor(stableRevision).checksum}\n`);
+      if (path === `${devArchiveRoute}.sha256`) return new Response(`${archiveFor(revision).checksum}\n`);
       return new Response("not found", { status: 404 });
     },
   });
   return {
     baseUrl: `http://127.0.0.1:${server.port}`,
+    setRevision: (next: string, nextBuild?: number) => {
+      archiveFor(next);
+      revision = next;
+      build = nextBuild;
+    },
+    devChecks: () => devChecks,
     stop: () => server.stop(true),
   };
 }
+
+const liveSessions = new Set<TmuxSession>();
 
 export class TmuxSession {
   readonly name: string;
   private readonly socketName?: string;
   private readonly exitStatusPath: string;
+  private readonly stderrPath?: string;
   private killed = false;
 
-  private constructor(name: string, exitStatusPath: string, socketName?: string) {
+  private constructor(name: string, exitStatusPath: string, socketName?: string, stderrPath?: string) {
     this.name = name;
     this.exitStatusPath = exitStatusPath;
     this.socketName = socketName;
+    this.stderrPath = stderrPath;
+  }
+
+  private endedNote(): string {
+    if (this.isAlive()) return "";
+    let status = "not recorded";
+    try {
+      status = readFileSync(this.exitStatusPath, "utf8").trim() || status;
+    } catch {}
+    let stderrTail = "";
+    if (this.stderrPath) {
+      try {
+        const stderr = readFileSync(this.stderrPath);
+        stderrTail = stderr.subarray(Math.max(0, stderr.length - 2000)).toString("utf8");
+      } catch {}
+    }
+    return `\nThe tmux session has ended; its program's exit status: ${status}.` +
+      (this.stderrPath ? `\nIts stderr (last 2000 bytes):\n${stderrTail}` : "");
   }
 
   static async create(opts?: {
@@ -571,7 +806,7 @@ export class TmuxSession {
     socketName?: string;
   }): Promise<TmuxSession> {
     const {
-      cmd = FX_BIN,
+      cmd = shellQuote(FX_BIN),
       cwd = REPO_ROOT,
       env: requestedEnv = {},
       width = 120,
@@ -583,7 +818,7 @@ export class TmuxSession {
       isolated = false,
       socketName,
     } = opts ?? {};
-    const env = providerVersionTestEnv(requestedEnv);
+    const env = localCreditsEnv(requestedEnv);
 
     if (
       minimumHistoryLines !== undefined &&
@@ -603,7 +838,7 @@ export class TmuxSession {
     const exitStatusPath = join(tmpdir(), `${name}.exit-status`);
     rmSync(exitStatusPath, { force: true });
 
-    const authEnvKeys = new Set<string>(AUTH_ENV_KEYS);
+    const authEnvKeys = new Set<string>(CREDENTIAL_ENV_KEYS);
     const unsetArgs = Object.entries(env).flatMap(([key, value]) =>
       value === undefined ? ["-u", shellQuote(key)] : []
     );
@@ -629,8 +864,9 @@ export class TmuxSession {
     );
     const defaultArgs = [
       ["FX_DISABLE_KEYCHAIN", "1"],
-      ["FX_SKIP_ONBOARDING", "1"],
+      ["FX_TEST_SKIP_ONBOARDING", "1"],
       ["FX_SOUND", "0"],
+      ["FX_TEST_INPUT_LOOP_NETWORK_GUARD", "1"],
     ].flatMap(([key, value]) =>
       Object.prototype.hasOwnProperty.call(env, key) ? [] : [shellQuote(`${key}=${value}`)]
     );
@@ -648,11 +884,11 @@ export class TmuxSession {
       command,
       stderrPath,
       exitStatusPath,
+      cwd,
     );
     const processEnv = {
       ...process.env,
       FX_DISABLE_KEYCHAIN: "1",
-      FX_SKIP_ONBOARDING: "1",
       FX_SOUND: process.env.FX_SOUND ?? "0",
     };
     for (const key of DEFAULT_UNSET_ENV_KEYS) delete processEnv[key];
@@ -661,7 +897,7 @@ export class TmuxSession {
     const tmuxCommand = gatedLaunch
       ? `tmux wait-for ${shellQuote(startGate)} && exec ${observedCmd}`
       : observedCmd;
-    const tmuxPrefix = resolvedSocketName ? ["-L", resolvedSocketName] : [];
+    const tmuxPrefix = [...(resolvedSocketName ? ["-L", resolvedSocketName] : []), ...TMUX_NO_CONFIG];
     const setupSessionName = `${name}-setup`;
     const killSetupSession = () => {
       try {
@@ -788,9 +1024,10 @@ export class TmuxSession {
       rmSync(exitStatusPath, { force: true });
       throw err;
     }
-    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName);
+    const session = new TmuxSession(name, exitStatusPath, resolvedSocketName, stderrPath);
+    liveSessions.add(session);
     try {
-      for (const key of AUTH_ENV_KEYS) {
+      for (const key of CREDENTIAL_ENV_KEYS) {
         try {
           execFileSync(
             "tmux",
@@ -848,10 +1085,6 @@ export class TmuxSession {
     await sleep(100);
   }
 
-  // Interrupt active work: the first Escape arms the interrupt gesture, and a
-  // confirming press within the one-second window cancels. The confirm press
-  // is retried once when a runner stall let the arm expire between presses
-  // (the hint reappearing means the second press re-armed instead of firing).
   async sendInterruptEscapePair(hintTimeoutMs = 15_000): Promise<void> {
     await this.sendKeys("Escape");
     await this.waitForText("esc again to interrupt", hintTimeoutMs);
@@ -1004,11 +1237,6 @@ export class TmuxSession {
     }
   }
 
-  /**
-   * Complete pane history including the ANSI sequences emitted by fx.
-   * Keep this separate from the viewport capture so transcript-order tests
-   * inspect all committed output rather than only the visible rows.
-   */
   async captureFullScrollbackEscapes(): Promise<string> {
     try {
       return execFileSync(
@@ -1025,10 +1253,6 @@ export class TmuxSession {
     }
   }
 
-  /**
-   * Current pane title, which is what a terminal renders as the tab label.
-   * fx sets it through OSC 2, so this reads back what the user would see.
-   */
   async paneTitle(): Promise<string> {
     try {
       return execFileSync(
@@ -1044,11 +1268,6 @@ export class TmuxSession {
     }
   }
 
-  /**
-   * Resize the tmux window. Delivers a real SIGWINCH to fx, exercising the
-   * resize pipeline end-to-end. Default post-resize sleep covers the 100 ms
-   * debounce in src/main.zig.
-   */
   async resizeWindow(cols: number, rows: number, settleMs = 250): Promise<void> {
     execSync(`${this.tmuxCommand()} resize-window -t ${this.name} -x ${cols} -y ${rows}`, {
       stdio: "pipe",
@@ -1056,10 +1275,6 @@ export class TmuxSession {
     await sleep(settleMs);
   }
 
-  /**
-   * Capture pane output including raw ANSI escape sequences. Use when you
-   * need to assert on color/style or confirm specific escapes were emitted.
-   */
   async capturePaneEscapes(): Promise<string> {
     try {
       return execSync(`${this.tmuxCommand()} capture-pane -t ${this.name} -e -p -J`, {
@@ -1072,10 +1287,6 @@ export class TmuxSession {
     }
   }
 
-  /**
-   * Copy subsequent raw pane output to a file. Unlike capture-pane, this
-   * preserves control bytes such as BEL before tmux applies them to its grid.
-   */
   startPaneOutputCapture(path: string): void {
     execFileSync(
       "tmux",
@@ -1090,20 +1301,12 @@ export class TmuxSession {
     );
   }
 
-  /**
-   * Grid snapshot of the pane as an array of row strings (ANSI stripped).
-   * Rows are right-padded to the pane width so positional assertions are
-   * stable.
-   */
   async capturePaneGrid(): Promise<string[]> {
     const raw = await this.capturePane();
     if (raw.length === 0) return [];
     return raw.replace(/\n$/, "").split("\n");
   }
 
-  /**
-   * Full snapshot for golden-style assertions.
-   */
   async snapshot(): Promise<{ grid: string[]; escapes: string; alive: boolean }> {
     return {
       grid: await this.capturePaneGrid(),
@@ -1112,10 +1315,6 @@ export class TmuxSession {
     };
   }
 
-  /**
-   * Current pane dimensions as tmux sees them. Handy for sanity checks after
-   * resizeWindow().
-   */
   paneSize(): { cols: number; rows: number } {
     const raw = execSync(
       `${this.tmuxCommand()} display-message -t ${this.name} -p "#{pane_width}x#{pane_height}"`,
@@ -1145,15 +1344,20 @@ export class TmuxSession {
   }
 
   processPid(): number {
-    const panePid = this.panePid();
-    let children = "";
-    try {
-      children = execFileSync("pgrep", ["-P", String(panePid)], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-    } catch {}
-    return parseSingleChildPid(children, panePid);
+    let parent = this.panePid();
+    for (let depth = 0; depth < 4; depth += 1) {
+      let children = "";
+      try {
+        children = execFileSync("pgrep", ["-P", String(parent)], {
+          encoding: "utf8",
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch {}
+      const child = parseSingleChildPid(children, parent);
+      if (!processCommandLine(child).includes(this.exitStatusPath)) return child;
+      parent = child;
+    }
+    throw new Error(`no command process under tmux pane ${this.panePid()}`);
   }
 
   historyLimit(): number {
@@ -1176,26 +1380,33 @@ export class TmuxSession {
   }
 
   paneStatus(): { dead: boolean; status: number | null } {
+    const target = `${this.name}:0.0`;
+    let reply: PaneStatusReply;
     try {
-      const raw = execSync(
-        `${this.tmuxCommand()} display-message -t ${this.name}:0.0 -p "#{pane_dead}:#{pane_dead_status}"`,
-        { stdio: "pipe", encoding: "utf-8" },
-      ).trim();
-      const [dead, status] = raw.split(":");
-      const parsed = status && status.length > 0 ? parseInt(status, 10) : null;
-      const parsedStatus = parsed !== null &&
-          Number.isSafeInteger(parsed) && parsed >= 0 && parsed <= 255
-        ? parsed
-        : null;
-      return {
-        dead: dead === "1",
-        status: dead === "1" && parsedStatus === null
-          ? this.recordedExitStatus()
-          : parsedStatus,
+      reply = {
+        output: execFileSync(
+          "tmux",
+          this.tmuxArgs(["display-message", "-t", target, "-p", PANE_STATUS_FORMAT]),
+          { stdio: "pipe", encoding: "utf-8" },
+        ),
       };
-    } catch {
-      return { dead: true, status: this.recordedExitStatus() };
+    } catch (err) {
+      const stderr = String((err as { stderr?: unknown }).stderr ?? "").trim();
+      reply = { error: stderr || String(err) };
     }
+    return paneStatusFromTmux(target, reply, () => this.recordedExitStatus());
+  }
+
+  remainOnExitFormat(): string {
+    const target = `${this.name}:0.0`;
+    const raw = execFileSync(
+      "tmux",
+      this.tmuxArgs(["display-message", "-t", target, "-p", "#{pane_id}|#{remain-on-exit-format}"]),
+      { stdio: "pipe", encoding: "utf-8" },
+    ).replace(/\n$/, "");
+    const separator = raw.indexOf("|");
+    if (separator <= 0) throw new Error(`tmux found no pane ${target}: ${JSON.stringify(raw)}`);
+    return raw.slice(separator + 1);
   }
 
   isPaneAlive(): boolean {
@@ -1230,7 +1441,14 @@ export class TmuxSession {
     let lastObserved: { row: number; col: number } | null = null;
     let stableMatches = 0;
     while (Date.now() - start < timeoutMs) {
-      const position = this.cursorPosition();
+      let position: { row: number; col: number };
+      try {
+        position = this.cursorPosition();
+      } catch (err) {
+        const note = this.endedNote();
+        if (!note) throw err;
+        throw new Error(`Cannot read the cursor in ${this.name}; last=${JSON.stringify(lastObserved)}${note}`);
+      }
       lastObserved = position;
       const key = `${position.row}:${position.col}`;
       if (predicate(position)) {
@@ -1244,7 +1462,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}`,
+      `Timed out waiting for cursor predicate in ${this.name}; last=${JSON.stringify(lastObserved)}${this.endedNote()}`,
     );
   }
 
@@ -1261,7 +1479,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for pane predicate in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
   }
 
@@ -1283,7 +1501,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}`,
+      `Timed out waiting for stable terminal grid.\nExpected:\n${expected.join("\n")}\nActual:\n${latest.join("\n")}${this.endedNote()}`,
     );
   }
 
@@ -1295,6 +1513,13 @@ export class TmuxSession {
       (pane) => typeof pattern === "string"
         ? pane.includes(pattern)
         : pattern.test(pane),
+      timeoutMs,
+    );
+  }
+
+  async waitForReplyAndTurnEnd(text: string, timeoutMs = 15_000): Promise<string> {
+    return this.waitForPane(
+      (pane) => pane.includes(text) && turnSettled(pane),
       timeoutMs,
     );
   }
@@ -1328,7 +1553,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}`,
+      `Timed out waiting for stable composer in ${this.name}.\nLast pane:\n${lastPane}${this.endedNote()}`,
     );
   }
 
@@ -1358,7 +1583,7 @@ export class TmuxSession {
       await sleep(25);
     }
     throw new Error(
-      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}`,
+      `Timed out waiting for stable scrollback in ${this.name}.\nLast scrollback:\n${lastScrollback}${this.endedNote()}`,
     );
   }
 
@@ -1384,6 +1609,7 @@ export class TmuxSession {
   }
 
   async kill(): Promise<void> {
+    liveSessions.delete(this);
     if (this.killed) return;
     this.killed = true;
     try {
@@ -1409,7 +1635,10 @@ export class TmuxSession {
     rmSync(this.exitStatusPath, { force: true });
   }
 
-  /// The fx process's exit status once the pane has ended, or null.
+  killPane(): void {
+    execFileSync("tmux", this.tmuxArgs(["kill-pane", "-t", this.name]), { stdio: "pipe" });
+  }
+
   recordedExitStatus(): number | null {
     try {
       const value = Number.parseInt(readFileSync(this.exitStatusPath, "utf8").trim(), 10);
@@ -1430,7 +1659,11 @@ export class TmuxSession {
   }
 }
 
-function shellQuote(value: string): string {
+export async function killLiveTmuxSessions(): Promise<void> {
+  for (const session of [...liveSessions]) await session.kill();
+}
+
+export function shellQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
@@ -1445,4 +1678,12 @@ export function tmuxAvailable(): boolean {
   } catch {
     return false;
   }
+}
+
+export function lastComposerLine(pane: string): string | undefined {
+  const barLines = pane
+    .split("\n")
+    .map((line) => line.trimEnd())
+    .filter((line) => line.startsWith("┃"));
+  return barLines.at(-1);
 }

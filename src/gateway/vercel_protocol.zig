@@ -1,4 +1,5 @@
 const std = @import("std");
+const text_utils = @import("../core/shared/text_utils.zig");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
@@ -21,6 +22,12 @@ pub const StructuredResponseFormat = struct {
 
 const pending_tool_review_result_text = "Tool call has not executed; it is pending permission review.";
 
+const anthropic_cache_breakpoint = ",\"providerOptions\":{\"anthropic\":{\"cacheControl\":{\"type\":\"ephemeral\"}}}";
+
+const openai_cache_breakpoint = ",\"providerOptions\":{\"openai\":{\"promptCacheBreakpoint\":{\"mode\":\"explicit\"}}}";
+
+const bedrock_cache_breakpoint = ",\"providerOptions\":{\"bedrock\":{\"cachePoint\":{\"type\":\"default\"}}}";
+
 pub fn roleName(role: ChatRole) []const u8 {
     return switch (role) {
         .system => "system",
@@ -35,7 +42,7 @@ fn writeChatMessageJson(
     writer: *std.Io.Writer,
     message: ChatMessage,
 ) !void {
-    writeChatMessageJsonInner(scratch_alloc, writer, message, null, null, &.{}) catch |err| return err;
+    writeChatMessageJsonInner(scratch_alloc, writer, message, null, null, &.{}, .none) catch |err| return err;
 }
 
 pub fn buildGatewayRequestBody(
@@ -190,6 +197,7 @@ pub fn buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
     tools_json: []const u8,
     instructions: []const ChatMessage,
     messages: []const ChatMessage,
+    follow_up: []const ChatMessage,
     target_call_id: []const u8,
     options: model_capabilities.ResolvedProviderOptions,
     max_output_tokens: u32,
@@ -208,11 +216,14 @@ pub fn buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
     );
     defer alloc.free(expanded);
 
-    const prompt_len = try std.math.add(usize, instructions.len, expanded.len);
+    const expanded_end = try std.math.add(usize, instructions.len, expanded.len);
+    const prompt_len = try std.math.add(usize, expanded_end, follow_up.len);
     const prompt = try alloc.alloc(ChatMessage, prompt_len);
     defer alloc.free(prompt);
     @memcpy(prompt[0..instructions.len], instructions);
-    @memcpy(prompt[instructions.len..], expanded);
+    @memcpy(prompt[instructions.len..expanded_end], expanded);
+    @memcpy(prompt[expanded_end..], follow_up);
+    try validateToolMessageHistory(alloc, prompt);
 
     return buildGatewayRequestBodyValidated(
         alloc,
@@ -227,8 +238,6 @@ pub fn buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
     );
 }
 
-/// Returns an owned message slice that closes the pending tool call. Message
-/// contents remain borrowed from `messages`.
 pub fn expandPendingToolReviewMessages(
     alloc: std.mem.Allocator,
     messages: []const ChatMessage,
@@ -261,6 +270,19 @@ pub fn expandPendingToolReviewMessages(
     try validateToolMessageHistory(alloc, expanded);
     try budget.check();
     return expanded;
+}
+
+pub fn pendingToolReviewContext(
+    alloc: std.mem.Allocator,
+    messages: []const ChatMessage,
+    target_call_id: []const u8,
+    deadline: std.Io.Clock.Timestamp,
+    cancel_flag: *std.atomic.Value(bool),
+) ![]const ChatMessage {
+    const budget = BuildBudget{ .deadline = deadline, .cancel_flag = cancel_flag };
+    try validatePendingToolReviewMessages(alloc, messages, target_call_id, budget);
+    try budget.check();
+    return messages[0 .. messages.len - 1];
 }
 
 fn buildGatewayRequestBodyWithSettings(
@@ -300,12 +322,22 @@ pub const BuildBudget = struct {
     }
 };
 
-/// The language-model route validates reasoning effort against its own tier
-/// names and rejects "max", which the model catalog still advertises for some
-/// models. Map it to the highest accepted tier.
-fn reasoningWireValue(label: []const u8) []const u8 {
-    if (std.mem.eql(u8, label, "max")) return "xhigh";
-    return label;
+fn writeJoinedLeadingSystem(alloc: std.mem.Allocator, writer: *std.Io.Writer, messages: []const ChatMessage) !usize {
+    var end: usize = 0;
+    while (end < messages.len and messages[end].role == .system and !messages[end].context_note) end += 1;
+    if (end == 0) return 0;
+    var parts: std.ArrayList([]const u8) = .empty;
+    defer parts.deinit(alloc);
+    for (messages[0..end]) |message| {
+        const content = message.content orelse continue;
+        if (content.len > 0) try parts.append(alloc, content);
+    }
+    const joined = try std.mem.join(alloc, "\n\n", parts.items);
+    defer alloc.free(joined);
+    try writer.writeAll("{\"role\":\"system\",\"content\":");
+    try text_utils.writeJsonCompact(joined, writer);
+    try writer.writeByte('}');
+    return end;
 }
 
 fn buildGatewayRequestBodyValidated(
@@ -323,7 +355,7 @@ fn buildGatewayRequestBodyValidated(
     var saw_conversation = false;
     for (messages) |message| {
         if (message.role == .system) {
-            if (saw_conversation) return error.InvalidGatewayHistory;
+            if (saw_conversation and !message.context_note) return error.InvalidGatewayHistory;
         } else {
             saw_conversation = true;
         }
@@ -336,10 +368,17 @@ fn buildGatewayRequestBodyValidated(
 
     try out.writer.writeAll("{\"prompt\":[");
     var i: usize = 0;
+    if (options.single_system_message) i = try writeJoinedLeadingSystem(alloc, &out.writer, messages);
     while (i < messages.len) {
         const message = messages[i];
         if (budget) |active| try active.check();
         if (i > 0) try out.writer.writeByte(',');
+        if (options.effort_updates) |*updates| if (message.effort_update) |*update| {
+            if (updates.sends(update.*)) {
+                try writeEffortUpdate(&out.writer, update);
+                try out.writer.writeByte(',');
+            }
+        };
         if (message.role == .tool) {
             const results = tool_result_prefix(messages[i..]);
             try write_tool_result_group(alloc, &out.writer, results, budget, &ids);
@@ -359,6 +398,7 @@ fn buildGatewayRequestBodyValidated(
             budget,
             verified_images,
             &ids,
+            if (options.prompt_caching and !message.context_note) options.cache_markers else .none,
         );
         if (budget) |active| try active.check();
         i += 1;
@@ -366,7 +406,7 @@ fn buildGatewayRequestBodyValidated(
     try out.writer.writeAll("],\"tools\":");
     try out.writer.writeAll(tools_json);
     try out.writer.writeAll(",\"toolChoice\":{\"type\":");
-    try std.json.Stringify.value(tool_choice, .{}, &out.writer);
+    try text_utils.writeJsonCompact(tool_choice, &out.writer);
     try out.writer.writeByte('}');
 
     if (response_format) |format| {
@@ -379,7 +419,7 @@ fn buildGatewayRequestBodyValidated(
 
     if (options.reasoning) |*reasoning| {
         try out.writer.writeAll(",\"reasoning\":");
-        try std.json.Stringify.value(reasoningWireValue(reasoning.label()), .{}, &out.writer);
+        try text_utils.writeJsonCompact(reasoning.label(), &out.writer);
     }
     try writeProviderOptions(&out.writer, options);
 
@@ -388,8 +428,12 @@ fn buildGatewayRequestBodyValidated(
     return try out.toOwnedSlice();
 }
 
-/// Returns a new request body with the provider-visible user agent added.
-/// The caller retains ownership of `body` and owns the returned slice.
+fn writeEffortUpdate(writer: *std.Io.Writer, effort: *const types.ReasoningEffort) !void {
+    try writer.writeAll("{\"role\":\"system\",\"content\":\"\",\"providerOptions\":{\"openai\":{\"reasoningEffortUpdate\":");
+    try text_utils.writeJsonCompact(effort.label(), writer);
+    try writer.writeAll("}}}");
+}
+
 pub fn withRequestUserAgent(
     alloc: std.mem.Allocator,
     body: []const u8,
@@ -401,7 +445,7 @@ pub fn withRequestUserAgent(
     errdefer out.deinit();
     try out.writer.writeAll(body[0 .. body.len - 1]);
     try out.writer.writeAll(",\"headers\":{\"user-agent\":");
-    try std.json.Stringify.value(user_agent, .{}, &out.writer);
+    try text_utils.writeJsonCompact(user_agent, &out.writer);
     try out.writer.writeAll("}}");
     return try out.toOwnedSlice();
 }
@@ -415,11 +459,11 @@ fn writeStructuredResponseFormat(
     if (format.schema != .object) return error.InvalidStructuredResponseSchema;
 
     try writer.writeAll(",\"responseFormat\":{\"type\":\"json\",\"name\":");
-    try std.json.Stringify.value(format.name, .{}, writer);
+    try text_utils.writeJsonCompact(format.name, writer);
     try writer.writeAll(",\"description\":");
-    try std.json.Stringify.value(format.description, .{}, writer);
+    try text_utils.writeJsonCompact(format.description, writer);
     try writer.writeAll(",\"schema\":");
-    try std.json.Stringify.value(format.schema, .{}, writer);
+    try text_utils.writeJsonCompact(format.schema, writer);
     try writer.writeByte('}');
 }
 
@@ -461,7 +505,10 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
         if (!allows_openai) return error.UltrafastProviderRestricted;
     }
     const gateway_options = options.fast or options.ultrafast or options.prompt_caching or routing;
-    if (!gateway_options and options.parallel_tool_calls == null) return;
+    const openai_compaction = options.compaction == .openai;
+    const anthropic_options = options.compaction == .anthropic;
+    const openai_options = options.ultrafast or options.skip_cache_writes or openai_compaction;
+    if (!gateway_options and !openai_options and !anthropic_options and options.parallel_tool_calls == null) return;
 
     try writer.writeAll(",\"providerOptions\":{");
     if (gateway_options) {
@@ -484,22 +531,72 @@ pub fn writeProviderOptions(writer: *std.Io.Writer, options: model_capabilities.
             try writer.writeAll(if (options.provider_strict) "\"only\":[" else "\"order\":[");
             for (options.provider_order, 0..) |slug, index| {
                 if (index > 0) try writer.writeByte(',');
-                try std.json.Stringify.value(slug, .{}, writer);
+                try text_utils.writeJsonCompact(slug, writer);
             }
             try writer.writeByte(']');
         }
         try writer.writeByte('}');
     }
-    if (options.ultrafast) {
-        try writer.writeAll(",\"openai\":{\"serviceTier\":\"ultrafast\"}");
+    if (openai_options) {
+        if (gateway_options) try writer.writeByte(',');
+        try writer.writeAll("\"openai\":{");
+        if (options.ultrafast) try writer.writeAll("\"serviceTier\":\"ultrafast\"");
+        if (options.skip_cache_writes) {
+            if (options.ultrafast) try writer.writeByte(',');
+            try writer.writeAll("\"promptCacheOptions\":{\"mode\":\"explicit\"}");
+        }
+        if (openai_compaction) {
+            if (options.ultrafast or options.skip_cache_writes) try writer.writeByte(',');
+            try writer.writeAll("\"compactionTrigger\":true");
+        }
+        try writer.writeByte('}');
+    }
+    if (anthropic_options) {
+        if (gateway_options or openai_options) try writer.writeByte(',');
+        try writer.writeAll("\"anthropic\":{\"compaction\":{\"type\":\"summarize\"}}");
     }
     if (options.parallel_tool_calls) |parallel_tool_calls| {
-        if (gateway_options) try writer.writeByte(',');
+        if (gateway_options or openai_options or anthropic_options) try writer.writeByte(',');
         try writer.writeAll("\"xai\":{\"parallelToolCalls\":");
         try writer.writeAll(if (parallel_tool_calls) "true" else "false");
         try writer.writeByte('}');
     }
     try writer.writeByte('}');
+}
+
+test "a compaction request asks the provider for its own compaction block" {
+    var anthropic: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer anthropic.deinit();
+    try writeProviderOptions(&anthropic.writer, .{ .compaction = .anthropic });
+    try std.testing.expectEqualStrings(",\"providerOptions\":{\"anthropic\":{\"compaction\":{\"type\":\"summarize\"}}}", anthropic.written());
+
+    var openai: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer openai.deinit();
+    try writeProviderOptions(&openai.writer, .{ .compaction = .openai, .skip_cache_writes = true, .prompt_caching = true });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, openai.written()[",\"providerOptions\":".len..], .{});
+    defer parsed.deinit();
+    const options = parsed.value.object.get("openai").?.object;
+    try std.testing.expect(options.get("compactionTrigger").?.bool);
+    try std.testing.expectEqualStrings("explicit", options.get("promptCacheOptions").?.object.get("mode").?.string);
+    try std.testing.expect(parsed.value.object.get("gateway") != null);
+    try std.testing.expect(parsed.value.object.get("anthropic") == null);
+}
+
+test "skipping cache writes asks OpenAI for explicit caching with no breakpoints" {
+    var alone: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer alone.deinit();
+    try writeProviderOptions(&alone.writer, .{ .skip_cache_writes = true });
+    try std.testing.expectEqualStrings(",\"providerOptions\":{\"openai\":{\"promptCacheOptions\":{\"mode\":\"explicit\"}}}", alone.written());
+
+    var combined: std.Io.Writer.Allocating = .init(std.testing.allocator);
+    defer combined.deinit();
+    try writeProviderOptions(&combined.writer, .{ .ultrafast = true, .skip_cache_writes = true, .parallel_tool_calls = false });
+    var parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, combined.written()[",\"providerOptions\":".len..], .{});
+    defer parsed.deinit();
+    const openai = parsed.value.object.get("openai").?.object;
+    try std.testing.expectEqualStrings("ultrafast", openai.get("serviceTier").?.string);
+    try std.testing.expectEqualStrings("explicit", openai.get("promptCacheOptions").?.object.get("mode").?.string);
+    try std.testing.expect(parsed.value.object.get("xai") != null);
 }
 
 test "Ultrafast serializes only the OpenAI tier and strict OpenAI routing" {
@@ -678,11 +775,6 @@ fn write_tool_result_group(
 
 const tool_image_followup_text = "Attached image(s) from the tool result.";
 
-// Retained tool images ride in a user message following the contiguous tool
-// run: user-position file parts are the one image position every gateway
-// provider route renders as vision input, while tool-result-position images
-// are ignored by several routes (and the legacy "image-data" part type was
-// removed from the gateway spec). Writes nothing when the run has no images.
 fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMessage, budget: ?BuildBudget) !void {
     var has_images = false;
     for (results) |result| {
@@ -695,20 +787,18 @@ fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMe
     }
     if (!has_images) return;
     try writer.writeAll(",{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":");
-    try std.json.Stringify.value(tool_image_followup_text, .{}, writer);
+    try text_utils.writeJsonCompact(tool_image_followup_text, writer);
     try writer.writeByte('}');
     for (results) |result| {
-        // Mirror the tool-result gate: images from permission-denied results
-        // never leave the process.
         const failed = if (result.tool_result_status) |status| status == .failure else false;
         if (failed and tool_result_errors.toolPermissionDenialReason(result.content orelse "") != null) continue;
         const memory = result.tool_result_memory orelse continue;
         for (memory.tool_images) |image| {
             if (budget) |active| try active.check();
             try writer.writeAll(",{\"type\":\"file\",\"mediaType\":");
-            try std.json.Stringify.value(image.mime_type, .{}, writer);
+            try text_utils.writeJsonCompact(image.mime_type, writer);
             try writer.writeAll(",\"data\":{\"type\":\"data\",\"data\":");
-            try std.json.Stringify.value(image.data, .{}, writer);
+            try text_utils.writeJsonCompact(image.data, writer);
             try writer.writeAll("}}");
         }
     }
@@ -717,9 +807,9 @@ fn write_tool_image_user_message(writer: *std.Io.Writer, results: []const ChatMe
 
 fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writer, message: ChatMessage, ids: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"type\":\"tool-result\",\"toolCallId\":");
-    try std.json.Stringify.value(ids.resolve(message.tool_call_id orelse ""), .{}, writer);
+    try text_utils.writeJsonCompact(ids.resolve(message.tool_call_id orelse ""), writer);
     try writer.writeAll(",\"toolName\":");
-    try std.json.Stringify.value(message.tool_name orelse "unknown", .{}, writer);
+    try text_utils.writeJsonCompact(message.tool_name orelse "unknown", writer);
     const content = message.content orelse "";
     const failed = if (message.tool_result_status) |status|
         status == .failure
@@ -728,15 +818,11 @@ fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writ
     const denied = failed and tool_result_errors.toolPermissionDenialReason(content) != null;
     const tool_images = if (message.tool_result_memory) |memory| memory.tool_images else &.{};
     if (tool_images.len > 0 and !denied) {
-        // Retained tool images are delivered in a follow-up user message (see
-        // write_tool_image_user_message). Tool-result-position image parts are
-        // ignored by several gateway provider routes, so only the text
-        // acknowledgment stays here.
         try writer.writeAll(",\"output\":{\"type\":\"content\",\"value\":[");
         const text = if (failed) try scratch_alloc.print("Tool error: {s}", .{content}) else content;
         defer if (failed) scratch_alloc.free(text);
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try std.json.Stringify.value(text, .{}, writer);
+        try text_utils.writeJsonCompact(text, writer);
         try writer.writeAll("}]}}");
         return;
     }
@@ -747,7 +833,7 @@ fn write_tool_result_part(scratch_alloc: std.mem.Allocator, writer: *std.Io.Writ
     } else {
         try writer.writeAll(",\"output\":{\"type\":\"text\",\"value\":");
     }
-    try std.json.Stringify.value(content, .{}, writer);
+    try text_utils.writeJsonCompact(content, writer);
     try writer.writeAll("}}");
 }
 
@@ -758,9 +844,10 @@ fn writeChatMessageJsonInner(
     budget: ?BuildBudget,
     verified_images: ?[]const image_attachments.VerifiedSnapshot,
     ids: *const tool_call_ids.Projection,
+    cache_markers: model_capabilities.CacheMarkers,
 ) !void {
     try writer.writeAll("{\"role\":");
-    try std.json.Stringify.value(roleName(message.role), .{}, writer);
+    try text_utils.writeJsonCompact(roleName(message.role), writer);
 
     if (message.role == .assistant) if (message.provider_replay) |replay| {
         try writeReplayContent(scratch_alloc, writer, message, replay, ids, budget);
@@ -772,10 +859,16 @@ fn writeChatMessageJsonInner(
         .system => {
             try writer.writeAll(",\"content\":");
             if (message.content) |content| {
-                try std.json.Stringify.value(content, .{}, writer);
+                try text_utils.writeJsonCompact(content, writer);
             } else {
                 try writer.writeAll("\"\"");
             }
+            if (message.cache_breakpoint) try writer.writeAll(switch (cache_markers) {
+                .none => "",
+                .anthropic => anthropic_cache_breakpoint,
+                .openai => openai_cache_breakpoint,
+                .bedrock => bedrock_cache_breakpoint,
+            });
         },
         .user => {
             try writer.writeAll(",\"content\":[");
@@ -783,7 +876,7 @@ fn writeChatMessageJsonInner(
             if (message.content) |content| {
                 if (content.len > 0) {
                     try writer.writeAll("{\"type\":\"text\",\"text\":");
-                    try std.json.Stringify.value(content, .{}, writer);
+                    try text_utils.writeJsonCompact(content, writer);
                     try writer.writeByte('}');
                     wrote_part = true;
                 }
@@ -828,7 +921,7 @@ fn writeChatMessageJsonInner(
             if (message.content) |content| {
                 if (content.len > 0) {
                     try writer.writeAll("{\"type\":\"text\",\"text\":");
-                    try std.json.Stringify.value(content, .{}, writer);
+                    try text_utils.writeJsonCompact(content, writer);
                     try writer.writeByte('}');
                     wrote_part = true;
                 }
@@ -852,9 +945,9 @@ fn writeChatMessageJsonInner(
 
 fn writeToolCallPart(writer: *std.Io.Writer, call: ToolCall, metadata: ?std.json.Value, ids: *const tool_call_ids.Projection) !void {
     try writer.writeAll("{\"type\":\"tool-call\",\"toolCallId\":");
-    try std.json.Stringify.value(ids.resolve(call.id), .{}, writer);
+    try text_utils.writeJsonCompact(ids.resolve(call.id), writer);
     try writer.writeAll(",\"toolName\":");
-    try std.json.Stringify.value(call.name, .{}, writer);
+    try text_utils.writeJsonCompact(call.name, writer);
     try writer.writeAll(",\"input\":");
     try writer.writeAll(call.arguments_json);
     try writeReplayMetadata(writer, metadata);
@@ -866,11 +959,9 @@ fn writeReplayMetadata(writer: *std.Io.Writer, metadata: ?std.json.Value) !void 
     if (value != .object) return error.InvalidProviderState;
     for (value.object.values()) |options| if (options != .object) return error.InvalidProviderState;
     try writer.writeAll(",\"providerOptions\":");
-    try std.json.Stringify.value(value, .{}, writer);
+    try text_utils.writeJsonCompact(value, writer);
 }
 
-/// Borrows unchanged replay, otherwise uses the caller's request arena. Selects
-/// metadata for the assistant unit after core splits a provider-executed reply.
 pub fn selectReplayParts(
     arena: std.mem.Allocator,
     replay: ?types.ProviderReplay,
@@ -893,7 +984,7 @@ pub fn selectReplayParts(
         if (part != .object) return error.InvalidProviderState;
         const kind = part.object.get("type") orelse return error.InvalidProviderState;
         if (kind != .string) return error.InvalidProviderState;
-        const keep = if (std.mem.eql(u8, kind.string, "text")) include_text else if (std.mem.eql(u8, kind.string, "reasoning")) include_reasoning else if (std.mem.eql(u8, kind.string, "tool-call")) blk: {
+        const keep = if (std.mem.eql(u8, kind.string, "custom")) true else if (std.mem.eql(u8, kind.string, "text")) include_text else if (std.mem.eql(u8, kind.string, "reasoning")) include_reasoning else if (std.mem.eql(u8, kind.string, "tool-call")) blk: {
             const id = part.object.get("toolCallId") orelse return error.InvalidProviderState;
             if (id != .string) return error.InvalidProviderState;
             break :blk findToolCallIndex(calls, id.string) != null;
@@ -904,7 +995,7 @@ pub fn selectReplayParts(
     if (selected.items.len == parsed.value.array.items.len) return source;
     var out: std.Io.Writer.Allocating = .init(arena);
     errdefer out.deinit();
-    try std.json.Stringify.value(selected.items, .{}, &out.writer);
+    try text_utils.writeJsonCompact(selected.items, &out.writer);
     return .{ .source = source.source, .parts_json = try out.toOwnedSlice() };
 }
 
@@ -926,6 +1017,127 @@ test "split provider completion retains metadata with each canonical assistant u
     try std.testing.expectEqualStrings("signed", prompt[0].object.get("content").?.array.items[1].object.get("providerOptions").?.object.get("vertex").?.object.get("thoughtSignature").?.string);
     try std.testing.expectEqual(@as(usize, 1), prompt[2].object.get("content").?.array.items.len);
     try std.testing.expectEqualStrings("text", prompt[2].object.get("content").?.array.items[0].object.get("providerOptions").?.object.get("openai").?.object.get("itemId").?.string);
+}
+
+pub fn holdsCompactionBlock(alloc: std.mem.Allocator, parts_json: []const u8) bool {
+    if (parts_json.len > types.ProviderReplay.max_bytes) return false;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), parts_json, .{}) catch return false;
+    if (parsed != .array or parsed.array.items.len != 1) return false;
+    const part = parsed.array.items[0];
+    if (part != .object) return false;
+    const kind = part.object.get("type") orelse return false;
+    const options = part.object.get("providerOptions") orelse return false;
+    if (kind != .string or options != .object) return false;
+    if (std.mem.eql(u8, kind.string, "text")) {
+        const anthropic = options.object.get("anthropic") orelse return false;
+        if (anthropic != .object) return false;
+        const block_type = anthropic.object.get("type") orelse return false;
+        const signature = anthropic.object.get("signature") orelse return false;
+        return block_type == .string and std.mem.eql(u8, block_type.string, "compaction") and signature == .string and signature.string.len > 0;
+    }
+    if (std.mem.eql(u8, kind.string, "custom")) {
+        const custom_kind = part.object.get("kind") orelse return false;
+        const openai = options.object.get("openai") orelse return false;
+        if (custom_kind != .string or !std.mem.eql(u8, custom_kind.string, types.ProviderReplay.openai_compaction_kind) or openai != .object) return false;
+        const item = openai.object.get("itemId") orelse return false;
+        return item == .string and item.string.len > 0;
+    }
+    return false;
+}
+
+test "only one provider compaction block counts as a block" {
+    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]"));
+    try std.testing.expect(holdsCompactionBlock(std.testing.allocator, "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]"));
+    for ([_][]const u8{
+        "[]",
+        "not json",
+        "[{\"type\":\"text\",\"offset\":0,\"length\":4}]",
+        "[{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"\"}}}]",
+        "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.other\",\"providerOptions\":{\"openai\":{\"itemId\":\"x\"}}}]",
+        "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"a\"}}},{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"itemId\":\"b\"}}}]",
+    }) |parts| try std.testing.expect(!holdsCompactionBlock(std.testing.allocator, parts));
+}
+
+test "a provider compaction block fx accepts goes back whole on fuzzed parts" {
+    try std.testing.fuzz({}, fuzzCompactionBlock, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "[{\"type\":\"text\",\"offset\":0,\"length\":12,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"sig\"}}}]",
+            "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"type\":\"compaction\",\"itemId\":\"cmp_1\",\"encryptedContent\":\"x\"}}}]",
+            "[{\"type\":\"text\",\"offset\":4,\"length\":40,\"providerOptions\":{\"anthropic\":{\"type\":\"compaction\",\"signature\":\"s\"}}}]",
+            "[{\"type\":\"reasoning\",\"text\":\"r\",\"providerOptions\":{\"anthropic\":{\"signature\":\"s\"}}}]",
+            "[]",
+            "\xff{",
+        }) ++ @import("fuzz_corpus").provider_compaction_block.*),
+    });
+}
+
+test "every saved input of the provider_compaction_block fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").provider_compaction_block);
+}
+
+fn fuzzCompactionBlock(_: void, smith: *std.testing.Smith) anyerror!void {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buffer: [2048]u8 = undefined;
+    const parts = buffer[0..@intCast(smith.slice(&buffer))];
+    if (!holdsCompactionBlock(arena, parts)) return;
+    const block = (try std.json.parseFromSliceLeaky(std.json.Value, arena, parts, .{})).array.items[0].object;
+    const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "fixture/model" }, .parts_json = parts };
+    const selected = selectReplayParts(arena, replay, &.{}, true, false) catch |err| switch (err) {
+        error.InvalidProviderState, error.ProviderStateTooLarge => return,
+        else => return err,
+    };
+    const messages = [_]ChatMessage{
+        .{ .role = .assistant, .content = "summary text", .provider_replay = selected },
+        .{ .role = .user, .content = "next" },
+    };
+    const body = buildGatewayRequestBody(arena, "[]", &messages) catch |err| switch (err) {
+        error.InvalidProviderState, error.ProviderStateTooLarge => return,
+        else => return err,
+    };
+    const sent = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    const content = sent.object.get("prompt").?.array.items[0].object.get("content").?.array.items;
+    const kind = block.get("type").?.string;
+    const custom = std.mem.eql(u8, kind, "custom");
+    const provider_key = if (custom) "openai" else "anthropic";
+    const id_key = if (custom) "itemId" else "signature";
+    const id = block.get("providerOptions").?.object.get(provider_key).?.object.get(id_key).?.string;
+    for (content) |part| {
+        if (part != .object) continue;
+        const part_kind = part.object.get("type") orelse continue;
+        if (part_kind != .string or !std.mem.eql(u8, part_kind.string, kind)) continue;
+        const options = part.object.get("providerOptions") orelse continue;
+        if (options != .object) continue;
+        const provider = options.object.get(provider_key) orelse continue;
+        if (provider != .object) continue;
+        const sent_id = provider.object.get(id_key) orelse continue;
+        if (sent_id == .string and std.mem.eql(u8, sent_id.string, id)) return;
+    }
+    return error.TestUnexpectedResult;
+}
+
+test "an OpenAI compaction block replays as the custom part it came as" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+    const replay = types.ProviderReplay{ .source = .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"custom\",\"kind\":\"openai.compaction\",\"providerOptions\":{\"openai\":{\"type\":\"compaction\",\"itemId\":\"cmp_1\",\"encryptedContent\":\"sealed\"}}}]" };
+    const messages = [_]ChatMessage{
+        .{ .role = .assistant, .content = "", .provider_replay = try selectReplayParts(alloc, replay, &.{}, true, false) },
+        .{ .role = .user, .content = "next" },
+    };
+    const body = try buildGatewayRequestBody(alloc, "[]", &messages);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    const content = parsed.value.object.get("prompt").?.array.items[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), content.len);
+    try std.testing.expectEqualStrings("custom", content[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("openai.compaction", content[0].object.get("kind").?.string);
+    const options = content[0].object.get("providerOptions").?.object.get("openai").?.object;
+    try std.testing.expectEqualStrings("cmp_1", options.get("itemId").?.string);
+    try std.testing.expectEqualStrings("sealed", options.get("encryptedContent").?.string);
 }
 
 fn writeReplayContent(
@@ -962,7 +1174,7 @@ fn writeReplayContent(
             const text_value = part.object.get("text") orelse return error.InvalidProviderState;
             if (text_value != .string) return error.InvalidProviderState;
             try writer.writeAll("{\"type\":\"reasoning\",\"text\":");
-            try std.json.Stringify.value(text_value.string, .{}, writer);
+            try text_utils.writeJsonCompact(text_value.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "text")) {
@@ -975,7 +1187,14 @@ fn writeReplayContent(
             if (offset != text_end and !separatesReplayText(content, text_end, offset)) return error.InvalidProviderState;
             text_end = offset + length;
             try writer.writeAll("{\"type\":\"text\",\"text\":");
-            try std.json.Stringify.value(content[offset..text_end], .{}, writer);
+            try text_utils.writeJsonCompact(content[offset..text_end], writer);
+            try writeReplayMetadata(writer, metadata);
+            try writer.writeByte('}');
+        } else if (std.mem.eql(u8, kind.string, "custom")) {
+            const custom_kind = part.object.get("kind") orelse return error.InvalidProviderState;
+            if (custom_kind != .string or metadata == null) return error.InvalidProviderState;
+            try writer.writeAll("{\"type\":\"custom\",\"kind\":");
+            try text_utils.writeJsonCompact(custom_kind.string, writer);
             try writeReplayMetadata(writer, metadata);
             try writer.writeByte('}');
         } else if (std.mem.eql(u8, kind.string, "tool-call")) {
@@ -991,7 +1210,7 @@ fn writeReplayContent(
     if (text_end < content.len) {
         if (wrote_part) try writer.writeByte(',');
         try writer.writeAll("{\"type\":\"text\",\"text\":");
-        try std.json.Stringify.value(content[text_end..], .{}, writer);
+        try text_utils.writeJsonCompact(content[text_end..], writer);
         try writer.writeByte('}');
         wrote_part = true;
     }
@@ -1004,7 +1223,6 @@ fn writeReplayContent(
     try writer.writeByte(']');
 }
 
-/// Separator-joined messages replay as their own text, without the separator.
 fn separatesReplayText(content: []const u8, text_end: usize, offset: usize) bool {
     return text_end > 0 and offset > text_end and
         std.mem.eql(u8, content[text_end..offset], types.ProviderReplay.message_separator);
@@ -1478,10 +1696,8 @@ test "Gateway request replays separated messages as their own text" {
     try std.testing.expectEqualStrings("final_answer", parts[1].object.get("providerOptions").?.object.get("openai").?.object.get("phase").?.string);
 
     for ([_]struct { content: []const u8, parts_json: []const u8 }{
-        // Only the exact separator may sit between replayed spans.
         .{ .content = "Checking.\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":10,\"length\":5}]" },
         .{ .content = "Checking.xxDone.", .parts_json = "[{\"type\":\"text\",\"offset\":0,\"length\":9},{\"type\":\"text\",\"offset\":11,\"length\":5}]" },
-        // A separator never precedes the first message.
         .{ .content = "\n\nDone.", .parts_json = "[{\"type\":\"text\",\"offset\":2,\"length\":5}]" },
     }) |case| {
         const invalid = [_]ChatMessage{.{ .role = .assistant, .content = case.content, .provider_replay = .{
@@ -1561,7 +1777,7 @@ test "buildGatewayRequestBodyWithOptions keeps Anthropic default silent and name
     try std.testing.expect(named_parsed.value.object.get("providerOptions") == null);
 }
 
-test "buildGatewayRequestBodyWithOptions maps max effort to the highest accepted tier" {
+test "buildGatewayRequestBodyWithOptions sends max effort unchanged" {
     const alloc = std.testing.allocator;
     const messages = [_]ChatMessage{
         .{ .role = .user, .content = "question" },
@@ -1573,7 +1789,84 @@ test "buildGatewayRequestBodyWithOptions maps max effort to the highest accepted
     defer alloc.free(body);
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
     defer parsed.deinit();
-    try std.testing.expectEqualStrings("xhigh", parsed.value.object.get("reasoning").?.string);
+    try std.testing.expectEqualStrings("max", parsed.value.object.get("reasoning").?.string);
+}
+
+fn withEffortUpdateBefore(alloc: std.mem.Allocator, body: []const u8, user_text: []const u8, label: []const u8) ![]u8 {
+    const user = try alloc.print("{{\"role\":\"user\",\"content\":[{{\"type\":\"text\",\"text\":\"{s}\"", .{user_text});
+    defer alloc.free(user);
+    const at = std.mem.find(u8, body, user) orelse return error.TestUnexpectedResult;
+    const update = try alloc.print("{{\"role\":\"system\",\"content\":\"\",\"providerOptions\":{{\"openai\":{{\"reasoningEffortUpdate\":\"{s}\"}}}}}},", .{label});
+    defer alloc.free(update);
+    return std.mem.concat(alloc, u8, &.{ body[0..at], update, body[at..] });
+}
+
+test "a request prints each turn's saved update right before its message, and nothing else moves" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("medium"), effort("high"), effort("xhigh") };
+    const messages = [_]ChatMessage{
+        .{ .role = .system, .content = "instructions", .cache_breakpoint = true },
+        .{ .role = .user, .content = "q1" },
+        .{ .role = .assistant, .content = "a1" },
+        .{ .role = .user, .content = "q2", .effort_update = effort("low") },
+        .{ .role = .assistant, .content = "a2" },
+        .{ .role = .user, .content = "q3" },
+        .{ .role = .assistant, .content = "a3" },
+        .{ .role = .user, .content = "q4", .effort_update = effort("medium") },
+    };
+    const without_updates: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("high"), .prompt_caching = true, .cache_markers = .openai };
+    var with_updates = without_updates;
+    with_updates.effort_updates = .{ .listed = .fromSlice(&listed) };
+
+    const plain = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, without_updates, .auto);
+    defer alloc.free(plain);
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, with_updates, .auto);
+    defer alloc.free(body);
+
+    const turn_two = try withEffortUpdateBefore(alloc, plain, "q2", "low");
+    defer alloc.free(turn_two);
+    const expected = try withEffortUpdateBefore(alloc, turn_two, "q4", "medium");
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, body);
+    try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":\"high\"") != null);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "promptCacheBreakpoint"));
+}
+
+test "a request without effort updates prints none, whatever its turns saved" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "q1" },
+        .{ .role = .assistant, .content = "a1" },
+        .{ .role = .user, .content = "q2", .effort_update = effort("low") },
+    };
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .reasoning = effort("low") }, .auto);
+    defer alloc.free(body);
+    try std.testing.expect(std.mem.find(u8, body, "reasoningEffortUpdate") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"role\":\"system\"") == null);
+    try std.testing.expect(std.mem.find(u8, body, "\"reasoning\":\"low\"") != null);
+}
+
+test "a saved update the current model does not list is left out" {
+    const alloc = std.testing.allocator;
+    const effort = types.ReasoningEffort.literal;
+    const listed = [_]types.ReasoningEffort{ effort("low"), effort("high") };
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "q1", .effort_update = effort("medium") },
+        .{ .role = .assistant, .content = "a1" },
+        .{ .role = .user, .content = "q2", .effort_update = effort("low") },
+    };
+    const without_updates: model_capabilities.ResolvedProviderOptions = .{ .reasoning = effort("high") };
+    var with_updates = without_updates;
+    with_updates.effort_updates = .{ .listed = .fromSlice(&listed) };
+    const plain = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, without_updates, .auto);
+    defer alloc.free(plain);
+    const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, with_updates, .auto);
+    defer alloc.free(body);
+    const expected = try withEffortUpdateBefore(alloc, plain, "q2", "low");
+    defer alloc.free(expected);
+    try std.testing.expectEqualStrings(expected, body);
 }
 
 test "required gateway request serializes required tool choice and max output" {
@@ -1636,6 +1929,7 @@ test "pending tool review closes the exact assistant step with synthetic pending
         "[]",
         &instructions,
         &messages,
+        &.{},
         "install",
         .{ .reasoning = types.ReasoningEffort.literal("minimal") },
         2048,
@@ -1660,6 +1954,66 @@ test "pending tool review closes the exact assistant step with synthetic pending
     try std.testing.expectError(
         error.InvalidGatewayHistory,
         buildGatewayRequestBody(std.testing.allocator, "[]", &messages),
+    );
+}
+
+test "pending tool review puts the reviewer's read turns after the placeholder results" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1000),
+    });
+    const instructions = [_]ChatMessage{.{ .role = .system, .content = "Review only install." }};
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "Install dependencies." },
+        .{ .role = .assistant, .tool_calls = &.{
+            .{ .id = "install", .name = "run_command", .arguments_json = "{\"command\":\"pnpm install\"}" },
+        } },
+    };
+    const read_calls = [_]types.ToolCall{
+        .{ .id = "read_1", .name = "read_prior_result", .arguments_json = "{\"handle\":\"answers-1\",\"start_byte\":1,\"byte_count\":100}" },
+    };
+    const read_turns = [_]ChatMessage{
+        .{ .role = .assistant, .tool_calls = &read_calls },
+        .{ .role = .tool, .content = "read-result-marker", .tool_call_id = "read_1", .tool_name = "read_prior_result" },
+    };
+
+    const body = try buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
+        std.testing.allocator,
+        "[]",
+        &instructions,
+        &messages,
+        &read_turns,
+        "install",
+        .{},
+        2048,
+        deadline,
+        &cancel,
+    );
+    defer std.testing.allocator.free(body);
+
+    const placeholder = std.mem.find(u8, body, "Tool call has not executed").?;
+    const read_call = std.mem.find(u8, body, "read_prior_result").?;
+    const read_result = std.mem.find(u8, body, "read-result-marker").?;
+    try std.testing.expect(placeholder < read_call);
+    try std.testing.expect(read_call < read_result);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "read-result-marker"));
+
+    const orphan_result = [_]ChatMessage{read_turns[1]};
+    try std.testing.expectError(
+        error.InvalidGatewayHistory,
+        buildGatewayPendingToolReviewRequestBodyWithMaxOutputTokens(
+            std.testing.allocator,
+            "[]",
+            &instructions,
+            &messages,
+            &orphan_result,
+            "install",
+            .{},
+            2048,
+            deadline,
+            &cancel,
+        ),
     );
 }
 
@@ -1697,6 +2051,7 @@ test "pending review and model requests enforce the same prompt lanes" {
                 "[]",
                 &.{instruction},
                 &messages,
+                &.{},
                 "read",
                 .{},
                 2048,
@@ -1729,6 +2084,7 @@ test "pending tool review rejects missing or duplicate target ids" {
             "[]",
             &instructions,
             &messages,
+            &.{},
             "duplicate",
             .{},
             2048,
@@ -1743,6 +2099,7 @@ test "pending tool review rejects missing or duplicate target ids" {
             "[]",
             &instructions,
             &messages,
+            &.{},
             "missing",
             .{},
             2048,
@@ -1750,6 +2107,67 @@ test "pending tool review rejects missing or duplicate target ids" {
             &cancel,
         ),
     );
+}
+
+test "pending tool review context leaves out the pending call and keeps its shape checks" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const deadline = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{
+        .clock = .awake,
+        .raw = .fromMilliseconds(1000),
+    });
+    const user = ChatMessage{ .role = .user, .content = "Install dependencies." };
+    const messages = [_]ChatMessage{
+        user,
+        .{ .role = .assistant, .tool_calls = &.{
+            .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"package.json\"}" },
+            .{ .id = "install", .name = "run_command", .arguments_json = "{\"command\":\"pnpm install\"}" },
+        } },
+    };
+    const context = try pendingToolReviewContext(std.testing.allocator, &messages, "install", deadline, &cancel);
+    try std.testing.expectEqual(@as(usize, 1), context.len);
+    try std.testing.expectEqual(ChatRole.user, context[0].role);
+    try std.testing.expect(context[0].content.?.ptr == user.content.?.ptr);
+
+    const call = [_]ToolCall{.{ .id = "run", .name = "run_command", .arguments_json = "{}" }};
+    const no_pending = [_]ChatMessage{ user, .{ .role = .user, .content = "Run it." } };
+    const no_calls = [_]ChatMessage{ user, .{ .role = .assistant, .content = "I will run it." } };
+    const one_call = [_]ChatMessage{ user, .{ .role = .assistant, .tool_calls = &call } };
+    const shared = [_]ChatMessage{ user, .{ .role = .assistant, .tool_calls = &.{
+        .{ .id = "run", .name = "run_command", .arguments_json = "{}" },
+        .{ .id = "run", .name = "read_file", .arguments_json = "{}" },
+    } } };
+    const cases = [_]struct { messages: []const ChatMessage, target: []const u8 }{
+        .{ .messages = &.{}, .target = "run" },
+        .{ .messages = &no_pending, .target = "run" },
+        .{ .messages = &no_calls, .target = "run" },
+        .{ .messages = &one_call, .target = "missing" },
+        .{ .messages = &one_call, .target = "" },
+        .{ .messages = &shared, .target = "run" },
+    };
+    for (cases) |case| {
+        try std.testing.expectError(
+            error.InvalidGatewayHistory,
+            pendingToolReviewContext(std.testing.allocator, case.messages, case.target, deadline, &cancel),
+        );
+        try std.testing.expectError(
+            error.InvalidGatewayHistory,
+            expandPendingToolReviewMessages(std.testing.allocator, case.messages, case.target, deadline, &cancel),
+        );
+    }
+}
+
+test "pending tool review context stops at its deadline and on cancel" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const messages = [_]ChatMessage{
+        .{ .role = .user, .content = "Run this." },
+        .{ .role = .assistant, .tool_calls = &.{.{ .id = "run", .name = "run_command", .arguments_json = "{}" }} },
+    };
+    const ahead = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(60_000) });
+    const reached = std.Io.Clock.Timestamp.fromNow(io_mod.getIo(), .{ .clock = .awake, .raw = .fromMilliseconds(0) });
+    try std.testing.expectEqual(@as(usize, 1), (try pendingToolReviewContext(std.testing.allocator, &messages, "run", ahead, &cancel)).len);
+    try std.testing.expectError(error.TimedOut, pendingToolReviewContext(std.testing.allocator, &messages, "run", reached, &cancel));
+    cancel.store(true, .seq_cst);
+    try std.testing.expectError(error.Cancelled, pendingToolReviewContext(std.testing.allocator, &messages, "run", ahead, &cancel));
 }
 
 test "buildGatewayRequestBodyWithOptions serializes Gateway Fast provider options" {
@@ -1872,6 +2290,85 @@ test "formatGatewayRequestShapeSummary reports content kinds without request con
 
     try std.testing.expect(std.mem.find(u8, mutated_summary, "prompt.0 role=system content=array") != null);
     try std.testing.expect(std.mem.find(u8, mutated_summary, "SECRET_MUTATED_SYSTEM") == null);
+}
+
+test "a model that takes one system message gets the leading instructions joined, in order" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{.{ .id = "call_1", .name = "read_file", .arguments_json = "{}" }};
+    const messages = [_]ChatMessage{
+        .{ .role = .system, .content = "stable base" },
+        .{ .role = .system, .content = "" },
+        .{ .role = .system, .content = "turn context" },
+        .{ .role = .user, .content = "hello" },
+        .{ .role = .assistant, .tool_calls = &calls },
+        .{ .role = .tool, .content = "ok", .tool_call_id = "call_1", .tool_name = "read_file" },
+    };
+    for ([_]bool{ true, false }) |single| {
+        const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .single_system_message = single }, .auto);
+        defer alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        var systems: usize = 0;
+        for (prompt) |entry| systems += @intFromBool(std.mem.eql(u8, entry.object.get("role").?.string, "system"));
+        try std.testing.expectEqual(@as(usize, if (single) 1 else 3), systems);
+        if (single) {
+            try std.testing.expectEqualStrings("stable base\n\nturn context", prompt[0].object.get("content").?.string);
+            try std.testing.expectEqualStrings("user", prompt[1].object.get("role").?.string);
+            try std.testing.expectEqual(@as(usize, 4), prompt.len);
+        }
+    }
+}
+
+test "Gateway request marks flagged system messages in the requested syntax only when it asks for caching" {
+    const alloc = std.testing.allocator;
+    const messages = [_]ChatMessage{
+        .{ .role = .system, .content = "stable base", .cache_breakpoint = true },
+        .{ .role = .system, .content = "workspace rules" },
+        .{ .role = .system, .content = "stable end", .cache_breakpoint = true },
+        .{ .role = .system, .content = "turn context" },
+        .{ .role = .user, .content = "hello", .cache_breakpoint = true },
+    };
+
+    for ([_]model_capabilities.CacheMarkers{ .anthropic, .openai, .bedrock }) |markers| {
+        const cached = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .prompt_caching = true, .cache_markers = markers }, .auto);
+        defer alloc.free(cached);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, cached, .{});
+        defer parsed.deinit();
+        const prompt = parsed.value.object.get("prompt").?.array.items;
+        try std.testing.expectEqual(@as(usize, messages.len), prompt.len);
+        for (prompt, [_]bool{ true, false, true, false, false }) |entry, marked| {
+            const options = entry.object.get("providerOptions");
+            try std.testing.expectEqual(marked, options != null);
+            if (options) |value| {
+                try std.testing.expectEqual(@as(usize, 1), value.object.count());
+                const marker, const field, const key, const expected = switch (markers) {
+                    .anthropic => .{ "anthropic", "cacheControl", "type", "ephemeral" },
+                    .openai => .{ "openai", "promptCacheBreakpoint", "mode", "explicit" },
+                    .bedrock => .{ "bedrock", "cachePoint", "type", "default" },
+                    .none => unreachable,
+                };
+                const provider = value.object.get(marker) orelse return error.TestExpectedCacheMarkerSyntax;
+                const setting = provider.object.get(field) orelse return error.TestExpectedCacheMarkerSyntax;
+                const kind = setting.object.get(key) orelse return error.TestExpectedCacheMarkerSyntax;
+                try std.testing.expectEqualStrings(expected, kind.string);
+            }
+        }
+        try std.testing.expectEqualStrings("auto", parsed.value.object.get("providerOptions").?.object.get("gateway").?.object.get("caching").?.string);
+    }
+
+    for ([_]model_capabilities.ResolvedProviderOptions{
+        .{ .prompt_caching = true },
+        .{ .cache_markers = .anthropic },
+        .{ .cache_markers = .openai },
+        .{ .cache_markers = .bedrock },
+    }) |options| {
+        const body = try buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, options, .auto);
+        defer alloc.free(body);
+        try std.testing.expect(std.mem.find(u8, body, "cacheControl") == null);
+        try std.testing.expect(std.mem.find(u8, body, "promptCacheBreakpoint") == null);
+        try std.testing.expect(std.mem.find(u8, body, "cachePoint") == null);
+    }
 }
 
 test "buildGatewayRequestBodyWithOptions leaves one-shot caching to the provider" {
@@ -2046,7 +2543,6 @@ fn check_grouped_request_allocations(alloc: std.mem.Allocator) !void {
         .{ .role = .tool, .tool_call_id = "b", .tool_name = "read_file", .content = "second" },
     };
     const body = buildGatewayRequestBodyWithOptions(alloc, "[]", &messages, .{ .prompt_caching = true }, .auto) catch |err| switch (err) {
-        // The allocation checker expects OOM; this writer has no other failure source.
         error.WriteFailed => return error.OutOfMemory,
         else => return err,
     };
@@ -2282,4 +2778,26 @@ test "freeGatewayCompletion frees parsed completions under testing allocator" {
 
     const completion = try parseGatewayCompletion(alloc, body);
     freeGatewayCompletion(alloc, completion);
+}
+
+test "eb03: ChatMessage.input_id leaves Vercel Gateway request body byte-identical" {
+    const alloc = std.testing.allocator;
+    const tool_call = ToolCall{ .id = "call_1", .name = "read_file", .arguments_json = "{}" };
+    const without_id = [_]ChatMessage{
+        .{ .role = .system, .content = "Be concise.", .cache_breakpoint = true },
+        .{ .role = .user, .content = "initial prompt" },
+        .{ .role = .assistant, .tool_calls = &.{tool_call} },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "ok", .tool_result_status = .success },
+        .{ .role = .user, .content = "follow up steer", .restored_steering = true },
+    };
+    var with_id = without_id;
+    with_id[1].input_id = 42;
+    with_id[4].input_id = 43;
+
+    const body_without = try buildGatewayRequestBodyWithOptions(alloc, "[]", &without_id, .{ .prompt_caching = true }, .auto);
+    defer alloc.free(body_without);
+    const body_with = try buildGatewayRequestBodyWithOptions(alloc, "[]", &with_id, .{ .prompt_caching = true }, .auto);
+    defer alloc.free(body_with);
+
+    try std.testing.expectEqualStrings(body_without, body_with);
 }

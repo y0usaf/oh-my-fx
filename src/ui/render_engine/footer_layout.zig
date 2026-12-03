@@ -1,11 +1,8 @@
 const std = @import("std");
 
 pub const FooterRows = struct {
-    /// Outer top of the footer. Matches `banner` when a banner is
-    /// active, otherwise matches `top_divider`.
     top: u16,
     top_divider: u16,
-    /// Row that sits above the top divider for state banners.
     banner: u16,
     banner_active: bool = false,
     banner_rows: u16 = 0,
@@ -34,6 +31,13 @@ pub const Input = struct {
 
 pub fn reservedBaseRows(input_visible: bool, composer_top_chrome_rows: u16) u16 {
     return if (input_visible) 2 +| composer_top_chrome_rows else 3;
+}
+
+pub const transcript_viewer_rows: u16 = 1;
+pub const transcript_viewer_gap_rows: u16 = 1;
+
+pub fn surfaceBaseRows(transcript_viewer: bool, input_visible: bool, composer_top_chrome_rows: u16) u16 {
+    return if (transcript_viewer) transcript_viewer_rows else reservedBaseRows(input_visible, composer_top_chrome_rows);
 }
 
 pub fn resolve(input: Input) FooterRows {

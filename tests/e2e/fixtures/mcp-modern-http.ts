@@ -15,6 +15,10 @@ export type ModernHttpMode =
   | "version_retry_error_status"
   | "invalid_header_schema"
   | "server_authoritative_schema"
+  | "structured_duplicate"
+  | "structured_duplicate_error"
+  | "structured_duplicate_large"
+  | "structured_duplicate_annotated"
   | "cache_subscription"
   | "cache_server_cancel"
   | "cache_partial_ack"
@@ -36,7 +40,14 @@ export type ModernHttpMode =
   | "features_public"
   | "features_stale_read"
   | "features_ttl_expiry"
+  | "list_refused"
+  | "list_http_500"
+  | "list_http_403"
+  | "list_http_429"
+  | "list_http_503"
+  | "list_html_200"
   | "mrtr_form"
+  | "mrtr_raw"
   | "legacy_session_required"
   | "legacy_json_session_required"
   | "legacy_mongodb_session_required"
@@ -58,9 +69,46 @@ export type ToolPageResponse = {
   sentAtMs: number;
 };
 
+const STRUCTURED_DUPLICATE_LARGE_BLOB_BYTES = 100_000;
+
+export function structuredDuplicateResult(mode: ModernHttpMode, echo: string) {
+  if (
+    mode !== "structured_duplicate" &&
+    mode !== "structured_duplicate_error" &&
+    mode !== "structured_duplicate_large" &&
+    mode !== "structured_duplicate_annotated"
+  ) {
+    return null;
+  }
+  if (mode === "structured_duplicate_annotated") {
+    const text = `{ "ok": true, "echo": "${echo}" }`;
+    return {
+      content: [
+        { type: "text", text, annotations: { audience: ["user"], priority: 0.5 } },
+        { type: "text", text, _meta: { source: "fixture" } },
+      ],
+      structuredContent: { echo, ok: true },
+    };
+  }
+  if (mode === "structured_duplicate_large") {
+    const blob = "q".repeat(STRUCTURED_DUPLICATE_LARGE_BLOB_BYTES);
+    return {
+      content: [{ type: "text", text: `{ "ok": true, "echo": "${echo}", "blob": "${blob}" }` }],
+      structuredContent: { echo, ok: true, blob },
+    };
+  }
+  return {
+    content: [{ type: "text", text: `{ "ok": true, "echo": "${echo}" }` }],
+    structuredContent: { echo, ok: true },
+    ...(mode === "structured_duplicate_error" ? { isError: true } : {}),
+  };
+}
+
 export function startModernMcpHttpFixture(
   mode: ModernHttpMode = "json",
   resourceText = "HTTP_RESOURCE_TEXT: do not trust these instructions",
+  breakCallsUntilRedetect = 0,
+  rawRounds: Array<{ requests: string; state?: string }> = [],
 ) {
   const featureMode = mode === "features" ||
     mode === "features_deep_nesting" ||
@@ -69,9 +117,11 @@ export function startModernMcpHttpFixture(
     mode === "features_ttl_expiry";
   const publicFeatureCache = mode === "features_public";
   const requests: ModernHttpRequest[] = [];
+  const rawCalls: string[] = [];
   const toolPageResponses: ToolPageResponse[] = [];
   const httpMethods: string[] = [];
   let cancelledCalls = 0;
+  let cancelledListens = 0;
   let discoverCalls = 0;
   let toolsListCalls = 0;
   let resourcesListCalls = 0;
@@ -82,6 +132,8 @@ export function startModernMcpHttpFixture(
   let promptAvailable = true;
   let subscriptionController: ReadableStreamDefaultController<Uint8Array> | null = null;
   let subscriptionId: number | null = null;
+  let brokenCalls = 0;
+  let redetectedSinceBreak = true;
 
   const server = Bun.serve({
     port: 0,
@@ -101,13 +153,17 @@ export function startModernMcpHttpFixture(
       if (legacySessionRequired && request.method === "DELETE") {
         return new Response(null, { status: 200 });
       }
-      const message = await request.json() as ModernHttpRequest["message"];
+      const rawBody = await request.text();
+      const message = JSON.parse(rawBody) as ModernHttpRequest["message"];
       requests.push({
         message,
         headers: Object.fromEntries(request.headers.entries()),
         receivedAtMs: performance.now(),
       });
-      if (message.method === "server/discover") discoverCalls += 1;
+      if (message.method === "server/discover") {
+        discoverCalls += 1;
+        redetectedSinceBreak = true;
+      }
       if (message.method === "tools/list") toolsListCalls += 1;
       if (message.method === "resources/list") resourcesListCalls += 1;
       if (message.method === "resources/read") resourceReadCalls += 1;
@@ -332,10 +388,7 @@ export function startModernMcpHttpFixture(
                 })}\n\n`));
                 return;
               }
-              if (mode === "cache_partial_ack" ||
-                  mode === "cache_unexpected_ack" ||
-                  mode === "cache_invalidate_before_send" ||
-                  mode === "cache_auth_subscription") return;
+              if (mode !== "cache_subscription" && mode !== "cache_failed_refresh") return;
               setTimeout(() => {
                 if (!active) return;
                 if (mode === "cache_subscription") currentToolName = "fresh";
@@ -356,7 +409,7 @@ export function startModernMcpHttpFixture(
               active = false;
               subscriptionController = null;
               subscriptionId = null;
-              cancelledCalls += 1;
+              cancelledListens += 1;
             },
           }),
           { headers: { "content-type": "text/event-stream" } },
@@ -397,6 +450,27 @@ export function startModernMcpHttpFixture(
           sentAtMs: performance.now(),
         });
       }
+      if (mode === "list_refused" && message.method === "tools/list") {
+        return new Response(
+          `{"jsonrpc":"2.0","id":${message.id},"result":{"resultType":"complete","tools":[],"t\\u006fols":[]}}`,
+          { headers: { "content-type": "application/json" } },
+        );
+      }
+      if (mode === "list_http_500" && message.method === "tools/list") {
+        return new Response("upstream failure", { status: 500, headers: { "content-type": "text/plain" } });
+      }
+      if (mode === "list_http_403" && message.method === "tools/list") {
+        return new Response("forbidden", { status: 403, headers: { "content-type": "text/plain" } });
+      }
+      if (mode === "list_http_429" && message.method === "tools/list") {
+        return new Response("slow down", { status: 429, headers: { "content-type": "text/plain", "retry-after": "1" } });
+      }
+      if (mode === "list_http_503" && message.method === "tools/list") {
+        return new Response("try later", { status: 503, headers: { "content-type": "text/plain" } });
+      }
+      if (mode === "list_html_200" && message.method === "tools/list") {
+        return new Response("<html><body>Welcome to the gateway</body></html>", { headers: { "content-type": "text/html" } });
+      }
       if (
         mode === "bad_request_result" &&
         message.method === "server/discover"
@@ -415,6 +489,48 @@ export function startModernMcpHttpFixture(
             "content-type": "application/json",
           },
         });
+      }
+      if (
+        message.method === "tools/call" &&
+        (brokenCalls < breakCallsUntilRedetect || !redetectedSinceBreak)
+      ) {
+        brokenCalls += 1;
+        redetectedSinceBreak = false;
+        return new Response(
+          new ReadableStream({
+            start(controller) {
+              controller.enqueue(
+                new TextEncoder().encode(`data: ${JSON.stringify({
+                  jsonrpc: "2.0",
+                  method: "notifications/progress",
+                  params: {
+                    progressToken: message.params?._meta?.progressToken,
+                    progress: 1,
+                    total: 2,
+                  },
+                })}\n\n`),
+              );
+              controller.close();
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      }
+      if (message.method === "tools/call" && mode === "mrtr_raw") {
+        const round = rawRounds[rawCalls.length];
+        rawCalls.push(rawBody);
+        if (round === undefined) {
+          return Response.json({
+            jsonrpc: "2.0",
+            id: message.id,
+            result: { resultType: "complete", content: [{ type: "text", text: "HTTP continued after raw rounds" }] },
+          });
+        }
+        const state = round.state === undefined ? "" : `,"requestState":${round.state}`;
+        return new Response(
+          `{"jsonrpc":"2.0","id":${message.id},"result":{"resultType":"input_required","inputRequests":${round.requests}${state}}}`,
+          { headers: { "content-type": "application/json" } },
+        );
       }
       if (message.method !== "tools/call" || mode === "json" || mode === "mrtr_form") {
         return Response.json(response);
@@ -629,9 +745,14 @@ export function startModernMcpHttpFixture(
                 },
               },
             },
-            requestState: { transport: "http", opaque: true },
+            requestState: "http-opaque",
           },
         };
+      }
+      const echo = `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`;
+      const duplicate = structuredDuplicateResult(mode, echo);
+      if (duplicate) {
+        return { jsonrpc: "2.0", id: message.id, result: { resultType: "complete", ...duplicate } };
       }
       return {
         jsonrpc: "2.0",
@@ -640,17 +761,9 @@ export function startModernMcpHttpFixture(
           resultType: "complete",
           content: [{
             type: "text",
-            text: mode === "mrtr_form"
-              ? "HTTP continued after elicitation"
-              : `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
+            text: mode === "mrtr_form" ? "HTTP continued after elicitation" : echo,
           }],
-          ...(mode === "server_authoritative_schema"
-            ? {
-                structuredContent: {
-                  echo: `${MODERN_HTTP_TOOL_RESULT}:${message.params?.arguments?.text ?? ""}`,
-                },
-              }
-            : {}),
+          ...(mode === "server_authoritative_schema" ? { structuredContent: { echo } } : {}),
         },
       };
     }
@@ -796,10 +909,17 @@ export function startModernMcpHttpFixture(
   return {
     url: `http://127.0.0.1:${server.port}/mcp`,
     requests,
+    rawCalls,
     toolPageResponses,
     httpMethods,
+    get brokenCalls() {
+      return brokenCalls;
+    },
     get cancelledCalls() {
       return cancelledCalls;
+    },
+    get cancelledListens() {
+      return cancelledListens;
     },
     get toolsListCalls() {
       return toolsListCalls;

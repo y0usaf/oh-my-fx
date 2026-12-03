@@ -29,7 +29,6 @@ pub const AttemptSnapshot = struct {
 };
 
 pub const BeginAttemptError = error{AttemptInProgress};
-/// Owns the captured request until commit. Deinit restores unfinished work.
 pub const FrameAttempt = struct {
     state: *RenderRequestState,
     snapshot: AttemptSnapshot,
@@ -63,25 +62,21 @@ pub const FrameAttempt = struct {
 };
 
 pub const animation_padding: i16 = 8;
-// Fixed 40-frame cycle (-8..31): two 20-frame marker pulses per wrap, so the
-// pulse phase stays seamless regardless of the animated label's length.
 const animation_max_phase: i16 = 31;
 pub const animation_interval_ms: i64 = 50;
 pub const max_consecutive_input_pending_aborts: u8 = 4;
-/// Marker blink half-period: 10 frames on, 10 frames off at the 50ms cadence,
-/// matching the 1s period of the wall-clock-synced activity blink.
 pub const blink_half_period_frames: i16 = 10;
 
 comptime {
-    // The blink must complete whole on/off periods within one phase cycle or
-    // the marker visibly stutters at the wrap.
     const cycle = animation_max_phase + animation_padding + 1;
     std.debug.assert(@mod(cycle, 2 * blink_half_period_frames) == 0);
-    // Frame-phase blink (tool markers) and the wall-clock activity blink must
-    // share one tempo or the two markers drift visibly apart.
     std.debug.assert(
         blink_half_period_frames * animation_interval_ms == activity_status.activity_blink_half_period_ms,
     );
+}
+
+pub fn markerBlinkVisible(phase: i16) bool {
+    return @mod(phase + animation_padding, 2 * blink_half_period_frames) < blink_half_period_frames;
 }
 
 fn nextAnimationPhase(phase: i16) i16 {
@@ -187,8 +182,6 @@ pub const RenderRequestState = struct {
         });
     }
 
-    /// Drop deferred row ranges without clearing other pending reasons.
-    /// Used when a full terminal reset makes prior geometry obsolete.
     pub fn clearPendingInvalidations(self: *RenderRequestState) void {
         self.pending_invalidations = paint_plan.FrameInvalidationSet.empty();
     }
@@ -234,10 +227,14 @@ pub const RenderRequestState = struct {
         self.frame_admission_block_depth -= 1;
     }
 
-    pub fn requestAnimationDue(self: *RenderRequestState, now_ms: i64) bool {
+    pub fn animationDue(self: *const RenderRequestState, now_ms: i64) bool {
         if (!self.animation_visible or self.animation_next_deadline_ms == 0) return false;
         if (now_ms < self.animation_next_deadline_ms) return false;
-        if (self.animation_candidate_in_flight or self.animation_candidate_len > 0) return false;
+        return !self.animation_candidate_in_flight and self.animation_candidate_len == 0;
+    }
+
+    pub fn requestAnimationDue(self: *RenderRequestState, now_ms: i64) bool {
+        if (!self.animationDue(now_ms)) return false;
 
         self.animation_candidates[0] = .{
             .generation = self.next_animation_generation,
@@ -333,7 +330,6 @@ pub const RenderRequestState = struct {
             _ = self.pending_invalidations.appendOrCollapse(range);
         }
         if (snapshot.animation_candidate) |candidate| {
-            // Capture removes one slot; resets during the attempt only replace the remaining slot.
             std.debug.assert(self.animation_candidate_len < self.animation_candidates.len);
             var i: usize = self.animation_candidate_len;
             while (i > 0) : (i -= 1) {
@@ -361,10 +357,19 @@ pub const RenderRequestState = struct {
 };
 
 fn reasonsAffectApproval(reasons: ReasonSet) bool {
-    var relevant = reasons;
-    relevant.remove(.animation);
-    relevant.remove(.notification);
-    return relevant.count() > 0;
+    return reasons.contains(.modal) or reasons.contains(.resize) or
+        reasons.contains(.external_damage) or reasons.contains(.first_frame);
+}
+
+test "marker blink is on and off for equal halves of the 40-frame cycle" {
+    var on: usize = 0;
+    var pos: i16 = -8;
+    while (pos <= 31) : (pos += 1) {
+        if (markerBlinkVisible(pos)) on += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 20), on);
+    try std.testing.expect(!markerBlinkVisible(31));
+    try std.testing.expect(markerBlinkVisible(-8));
 }
 
 test "compaction revisions request footer repaint without restarting animation" {
@@ -378,6 +383,18 @@ test "compaction revisions request footer repaint without restarting animation" 
     state.observeCompactionRevision(2);
     try std.testing.expect(state.hasReason(.footer));
     try std.testing.expectEqual(@as(i64, 100), state.animation_next_deadline_ms);
+}
+
+test "animationDue answers what requestAnimationDue would do without requesting" {
+    var state: RenderRequestState = .{};
+    try std.testing.expect(!state.animationDue(1_000));
+    state.animation_visible = true;
+    state.animation_next_deadline_ms = 1_000;
+    try std.testing.expect(!state.animationDue(999));
+    try std.testing.expect(state.animationDue(1_000));
+    try std.testing.expect(!state.hasPending());
+    try std.testing.expect(state.requestAnimationDue(1_000));
+    try std.testing.expect(!state.animationDue(1_050));
 }
 
 test "render request state exposes the transaction operations" {
@@ -621,6 +638,24 @@ test "approval settlement ignores animation and notification presentation work" 
     try std.testing.expect(state.settledForApproval());
 
     state.observeResizeSignal(1_200, 80);
+    try std.testing.expect(!state.settledForApproval());
+}
+
+test "approval settlement ignores footer, transcript, and subagent panel work" {
+    var state = RenderRequestState{};
+    for ([_]Reason{ .footer, .transcript, .subagent_panel }) |reason| {
+        state.request(reason);
+        try std.testing.expect(state.settledForApproval());
+        state.clearReason(reason);
+    }
+    for ([_]Reason{ .modal, .resize, .external_damage, .first_frame }) |reason| {
+        state.request(reason);
+        try std.testing.expect(!state.settledForApproval());
+        state.clearReason(reason);
+    }
+
+    state.request(.footer);
+    state.request(.modal);
     try std.testing.expect(!state.settledForApproval());
 }
 

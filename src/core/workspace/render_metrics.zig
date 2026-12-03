@@ -1,5 +1,3 @@
-//! Bounded, always-on renderer breadcrumbs for the user-initiated /trace report.
-//! Callers supply internal state and counters, never transcript or input payloads.
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 
@@ -54,7 +52,6 @@ const Ring = struct {
 };
 
 var mutex: std.Io.Mutex = .init;
-// Zero-initialized storage stays in .bss; unused slots are never read.
 var ring: Ring = std.mem.zeroes(Ring);
 
 pub fn record(kind: Kind, comptime fmt: []const u8, args: anytype) void {
@@ -119,4 +116,15 @@ test "render diagnostics are bounded and reset without enabling file tracing" {
     record(.reset, "terminal_reset", .{});
     try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
     try std.testing.expectEqual(@as(u64, 1), events[0].sequence);
+}
+
+test "render diagnostics keep the frame_error line for the crash report" {
+    reset();
+    defer reset();
+    record(.commit, "frame_error err={s} reasons={s} pending_reasons={d}", .{ "TestPreparationFailure", "footer", 2 });
+    var events: [1]Event = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
+    try std.testing.expectEqual(Kind.commit, events[0].kind);
+    try std.testing.expect(!events[0].truncated);
+    try std.testing.expectEqualStrings("frame_error err=TestPreparationFailure reasons=footer pending_reasons=2", events[0].detail());
 }

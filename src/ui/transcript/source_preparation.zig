@@ -12,6 +12,8 @@ const user_message_card = @import("../assistant/user_message_card.zig");
 const ui_render = @import("../render.zig");
 const types = @import("../../core/shared/types.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
+const builtin = @import("builtin");
+const frozen_prefix = @import("frozen_prefix.zig");
 
 const Allocator = std.mem.Allocator;
 const transcript_blocks = render_engine.transcript_blocks;
@@ -62,10 +64,6 @@ fn entryHiddenByActions(
     return entry_actions[index] == .hide;
 }
 
-/// Nominate the entries whose rendered start bytes bound the final flow
-/// prefix: the first entry carrying a live mutation pin, the first rendered
-/// entry of each live tool turn, and a trailing assistant entry. Omitted and
-/// hidden entries contribute no flow bytes and are skipped.
 fn collectFinalityNominations(
     self: anytype,
     alloc: Allocator,
@@ -75,9 +73,9 @@ fn collectFinalityNominations(
     var nominations: std.ArrayList(FinalityNomination) = .empty;
     errdefer nominations.deinit(alloc);
 
-    const assistant_tail_entry_id: ?u32 = if (self.entries.items.len > 0) tail: {
-        const tail_index = self.entries.items.len - 1;
-        const tail_entry = self.entries.items[tail_index];
+    const assistant_tail_entry_id: ?u32 = if (self.notebook.entries.items.len > 0) tail: {
+        const tail_index = self.notebook.entries.items.len - 1;
+        const tail_entry = self.notebook.entries.items[tail_index];
         if (tail_entry != .assistant_turn or
             omitted_entry_id == tail_entry.id() or
             entryHiddenByActions(entry_actions, tail_index))
@@ -89,7 +87,7 @@ fn collectFinalityNominations(
 
     var group_terminality: std.AutoHashMapUnmanaged(types.ToolPresentationGroupId, bool) = .empty;
     defer group_terminality.deinit(alloc);
-    for (self.tool_details.items) |detail| {
+    for (self.notebook.tool_details.items) |detail| {
         if (detail.origin == .recorded) continue;
         const group = detail.presentation_group_id orelse continue;
         const result = try group_terminality.getOrPut(alloc, group);
@@ -99,7 +97,7 @@ fn collectFinalityNominations(
 
     var entry_tool_identities: std.AutoHashMapUnmanaged(u32, ToolFinalityIdentity) = .empty;
     defer entry_tool_identities.deinit(alloc);
-    for (self.tool_details.items) |detail| {
+    for (self.notebook.tool_details.items) |detail| {
         if (detail.origin == .recorded) continue;
         const identity: ToolFinalityIdentity = if (detail.presentation_group_id) |group|
             .{
@@ -121,7 +119,7 @@ fn collectFinalityNominations(
     var mutation_pin_entry_id: ?u32 = null;
     var turn_nominations: std.AutoHashMapUnmanaged(u64, ToolTurnNomination) = .empty;
     defer turn_nominations.deinit(alloc);
-    for (self.entries.items, 0..) |entry, index| {
+    for (self.notebook.entries.items, 0..) |entry, index| {
         const entry_id = entry.id();
         if (omitted_entry_id == entry_id) continue;
         if (entryHiddenByActions(entry_actions, index)) continue;
@@ -170,7 +168,7 @@ fn collectFinalityNominations(
         }
     }
 
-    for (self.entries.items, 0..) |entry, index| {
+    for (self.notebook.entries.items, 0..) |entry, index| {
         const entry_id = entry.id();
         if (omitted_entry_id == entry_id) continue;
         if (entryHiddenByActions(entry_actions, index)) continue;
@@ -184,9 +182,6 @@ fn collectFinalityNominations(
         const identity = entry_tool_identities.get(entry_id) orelse continue;
         const turn = turn_nominations.get(identity.turn_id).?;
         if (turn.selected_entry_id != entry_id) continue;
-        // A later assistant entry closes a concrete group once all of its
-        // tools are terminal. Any subsequent tool start after visible text
-        // receives a new presentation-group identity.
         if (assistant_tail_entry_id != null and
             turn.selected_group_id != null and
             turn.selected_group_terminal)
@@ -208,8 +203,6 @@ fn collectFinalityNominations(
     return nominations;
 }
 
-/// Coordinates for the one committed/attempted source, not another text history.
-/// Text remains owned by the recorded entries and the existing committed flow.
 pub const RetentionIdentity = struct {
     pub const TextExtent = struct { entry_id: u32, bytes: usize };
     lines: []const transcript_blocks.LineProvenance = &.{},
@@ -232,8 +225,6 @@ pub const RetentionIdentity = struct {
         return .{ .lines = lines, .text_extents = text_extents, .publication_entries = try alloc.dupe(u32, self.publication_entries), .publication_release_floor = self.publication_release_floor };
     }
 
-    /// Restricts the receipt to the source prefix materialized by a held frame.
-    /// Unpainted entries, including later bytes in the last entry, stay producer-owned.
     pub fn retainPrefix(identity: *RetentionIdentity, alloc: Allocator, entries: []const transcript_blocks.TranscriptEntry, prefix: []const u8, cols: u16) !u32 {
         const hard_lines = try buildHardLineStarts(alloc, prefix);
         defer hard_lines.deinit(alloc);
@@ -295,7 +286,7 @@ pub const RetentionIdentity = struct {
     pub fn capture(self: anytype, alloc: Allocator, source: *const TranscriptPreparationSource) !RetentionIdentity {
         var extents: std.ArrayList(TextExtent) = .empty;
         errdefer extents.deinit(alloc);
-        for (self.entries.items) |entry| {
+        for (self.notebook.entries.items) |entry| {
             const bytes = switch (entry) {
                 .assistant_turn => |value| value.segments.text.items.len,
                 .raw_bytes => |value| value.bytes.len,
@@ -464,7 +455,6 @@ pub fn prepareTranscriptSource(
     };
 }
 
-/// Retention needs entry identity even when diagnostic observation is disabled.
 pub fn prepareRetentionSource(self: anytype, alloc: Allocator) !TranscriptPreparationSource {
     var source = try prepareTranscriptSourceInternal(self, alloc, null, null, null, null);
     errdefer source.deinit(alloc);
@@ -472,9 +462,6 @@ pub fn prepareRetentionSource(self: anytype, alloc: Allocator) !TranscriptPrepar
     return source;
 }
 
-/// Entry projections own their following separators and boundary blanks;
-/// other provenance ends publication ownership. Folded command output's optional
-/// entry ID identifies its summary, not a retained conversation projection.
 pub fn publication_owner(previous: ?u32, line: transcript_blocks.LineProvenance) ?u32 {
     return switch (line) {
         .entry => |entry| entry.entry_id,
@@ -548,8 +535,6 @@ fn publicationLineAt(source: *const TranscriptPreparationSource, byte: usize) us
     return line;
 }
 
-/// Keeps only projections already owned by the committed flow. The recorded
-/// store remains capped; successful frame receipts own their eventual release.
 pub fn preservePublicationEntries(
     alloc: Allocator,
     before: *const TranscriptPreparationSource,
@@ -679,6 +664,7 @@ pub fn preservePublicationEntries(
     replacement.finality = try next.finality.clone(alloc);
     if (replacement.finality.mutation_pin_start) |byte| replacement.finality.mutation_pin_start = remapPublicationByte(next, positions, byte);
     if (replacement.finality.assistant_tail_start) |byte| replacement.finality.assistant_tail_start = remapPublicationByte(next, positions, byte);
+    if (replacement.finality.tail_start) |byte| replacement.finality.tail_start = remapPublicationByte(next, positions, byte);
     for (@constCast(replacement.finality.tool_turn_floors)) |*floor| floor.start_byte = remapPublicationByte(next, positions, floor.start_byte);
     next.deinit(alloc);
     next.* = replacement;
@@ -736,7 +722,7 @@ test "rewrite publication preserves preceding gaps without committing a new sepa
         .{ .raw_bytes = .{ .id = 1, .bytes = "live", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 3, .bytes = "new", .class = .unknown_raw } },
     };
-    const host = .{ .entries = .{ .items = &entries } };
+    const host = .{ .notebook = .{ .entries = .{ .items = &entries } } };
     var identity = try RetentionIdentity.capture(&host, alloc, &next);
     defer identity.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 4), identity.publication_release_floor);
@@ -760,7 +746,7 @@ test "rewrite publication prefix receipts exclude unpainted raw and assistant te
         const prefix = source.bytes[0..source.hard_line_starts[1]];
         var identity = try RetentionIdentity.capture(&runtime, alloc, &source);
         defer identity.deinit(alloc);
-        _ = try identity.retainPrefix(alloc, runtime.entries.items, prefix, 80);
+        _ = try identity.retainPrefix(alloc, runtime.notebook.entries.items, prefix, 80);
         const extent = for (identity.text_extents) |extent| {
             if (extent.entry_id == id) break extent;
         } else return error.MissingPublishedExtent;
@@ -773,30 +759,16 @@ test "rewrite publication projection preserves preview and finality across alloc
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkPublicationProjectionAllocation, .{});
 }
 
-/// Maps boundaries through the producer's retained version of the same source.
-/// Entry identity, not rendered text equality, determines which rows survive.
-pub const RetentionEntryRows = struct {
-    entry_id: u32,
-    removed_bytes: usize,
-    before: []const usize,
-    retained: []const usize,
-    raw_before: ?[]const u8 = null,
-    raw_retained: []const u8 = &.{},
-    assistant_before: ?assistant_wrap.RetentionSourceMap = null,
-    assistant_retained: ?assistant_wrap.RetentionSourceMap = null,
-};
-
 pub const RetentionRebase = struct {
     before: *const TranscriptPreparationSource,
     retained: *const TranscriptPreparationSource,
-    entry_rows: []const RetentionEntryRows = &.{},
     retained_ranges: std.AutoHashMapUnmanaged(EntryIdentity, Range) = .empty,
 
     const EntryIdentity = @FieldType(transcript_blocks.LineProvenance, "entry");
     const Range = struct { start: usize, end: usize };
 
-    pub fn init(alloc: Allocator, before: *const TranscriptPreparationSource, retained: *const TranscriptPreparationSource, entry_rows: []const RetentionEntryRows) !RetentionRebase {
-        var result = RetentionRebase{ .before = before, .retained = retained, .entry_rows = entry_rows };
+    pub fn init(alloc: Allocator, before: *const TranscriptPreparationSource, retained: *const TranscriptPreparationSource) !RetentionRebase {
+        var result = RetentionRebase{ .before = before, .retained = retained };
         errdefer result.deinit(alloc);
         for (retained.line_provenance, 0..) |identity, index| {
             if (identity != .entry) continue;
@@ -817,8 +789,6 @@ pub const RetentionRebase = struct {
             const identity = self.before.line_provenance[probe];
             if (identity != .entry) continue;
             const range = self.retained_ranges.get(identity.entry) orelse {
-                // Skip the entire absent entry, not a retained-document scan for
-                // each of its old rendered rows.
                 while (probe + 1 < self.before.line_provenance.len and
                     std.meta.eql(self.before.line_provenance[probe + 1], identity)) : (probe += 1)
                 {}
@@ -837,17 +807,6 @@ pub const RetentionRebase = struct {
             var old_start = probe;
             while (old_start > 0 and std.meta.eql(self.before.line_provenance[old_start - 1], identity)) : (old_start -= 1) {}
             const ordinal = old_line - old_start;
-            for (self.entry_rows) |rows| {
-                if (rows.entry_id != identity.entry.entry_id) continue;
-                if (ordinal >= rows.before.len or rows.retained.len == 0) return new_end;
-                const retained_byte = rows.before[ordinal] -| rows.removed_bytes;
-                var retained_row: usize = 0;
-                for (rows.retained, 0..) |source_byte, row| {
-                    if (source_byte > retained_byte) break;
-                    retained_row = row;
-                }
-                return @min(new_end, start + retained_row);
-            }
             return @min(new_end, start + ordinal);
         }
         return self.retained.hard_line_starts.len;
@@ -865,35 +824,6 @@ pub const RetentionRebase = struct {
         if (old_line < self.before.line_provenance.len and new_line < self.retained.line_provenance.len and
             !std.meta.eql(self.before.line_provenance[old_line], self.retained.line_provenance[new_line])) return base;
         const partial = old_offset -| offsets[old_line];
-        if (old_line < self.before.line_provenance.len) {
-            const identity = self.before.line_provenance[old_line];
-            if (identity == .entry) for (self.entry_rows) |rows| {
-                const text = rows.raw_before orelse continue;
-                if (rows.entry_id != identity.entry.entry_id) continue;
-                var old_start = old_line;
-                while (old_start > 0 and std.meta.eql(self.before.line_provenance[old_start - 1], identity)) : (old_start -= 1) {}
-                const ordinal = old_line - old_start;
-                if (ordinal >= rows.before.len) return base;
-                const raw_start = rows.before[ordinal];
-                const raw_end = if (ordinal + 1 < rows.before.len) rows.before[ordinal + 1] else text.len;
-                const point = (raw_start + transcript_blocks.skipVisualRowsInLine(text[raw_start..raw_end], self.before.cols, @intCast(partial))) -| rows.removed_bytes;
-                var new_ordinal: usize = 0;
-                for (rows.retained, 0..) |start, index| {
-                    if (start > point) break;
-                    new_ordinal = index;
-                }
-                if (rows.retained.len == 0 or new_line >= self.retained.transcript_line_visual_rows.len) return base;
-                const start = rows.retained[new_ordinal];
-                const end = if (new_ordinal + 1 < rows.retained.len) rows.retained[new_ordinal + 1] else rows.raw_retained.len;
-                var lo: u16 = 0;
-                var hi = self.retained.transcript_line_visual_rows[new_line];
-                while (lo + 1 < hi) {
-                    const mid = lo + (hi - lo) / 2;
-                    if (transcript_blocks.skipVisualRowsInLine(rows.raw_retained[start..end], self.retained.cols, mid) <= point -| start) lo = mid else hi = mid;
-                }
-                return base + lo;
-            };
-        }
         return base + if (new_line < self.retained.transcript_line_visual_rows.len)
             @min(partial, self.retained.transcript_line_visual_rows[new_line] -| 1)
         else
@@ -911,28 +841,6 @@ pub const RetentionRebase = struct {
         if (new_line >= self.retained.hard_line_starts.len) return self.retained.bytes.len;
         const start = self.retained.hard_line_starts[new_line];
         const end = if (new_line + 1 < self.retained.hard_line_starts.len) self.retained.hard_line_starts[new_line + 1] else self.retained.bytes.len;
-        if (old_line < self.before.line_provenance.len and self.before.line_provenance[old_line] == .entry) {
-            const identity = self.before.line_provenance[old_line];
-            for (self.entry_rows) |rows| {
-                if (rows.entry_id != identity.entry.entry_id) continue;
-                var old_start = old_line;
-                while (old_start > 0 and std.meta.eql(self.before.line_provenance[old_start - 1], identity)) : (old_start -= 1) {}
-                if (rows.assistant_before) |old_map| {
-                    const new_map = rows.assistant_retained.?;
-                    const source_point = old_map.sourceAt(old_offset - self.before.hard_line_starts[old_start]) -| rows.removed_bytes;
-                    const new_entry_start = self.line(old_start);
-                    return @min(self.retained.bytes.len, self.retained.hard_line_starts[new_entry_start] + new_map.renderedAt(source_point));
-                }
-                if (rows.raw_before == null) continue;
-                const point = (rows.before[old_line - old_start] + old_offset - self.before.hard_line_starts[old_line]) -| rows.removed_bytes;
-                var retained_start: usize = 0;
-                for (rows.retained) |source_byte| {
-                    if (source_byte > point) break;
-                    retained_start = source_byte;
-                }
-                return start + @min(point - retained_start, end - start);
-            }
-        }
         if (old_line < self.before.line_provenance.len and new_line < self.retained.line_provenance.len and
             !std.meta.eql(self.before.line_provenance[old_line], self.retained.line_provenance[new_line])) return start;
         return start + @min(old_offset - self.before.hard_line_starts[old_line], end - start);
@@ -953,7 +861,7 @@ test "retention rebase uses entry identity for duplicate content" {
     };
     before.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, &provenance);
     retained.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, provenance[2..]);
-    var mapping = try RetentionRebase.init(alloc, &before, &retained, &.{});
+    var mapping = try RetentionRebase.init(alloc, &before, &retained);
     defer mapping.deinit(alloc);
     for ([_]u32{ 0, 0, 0, 1, 2 }, 0..) |expected, offset| {
         try std.testing.expectEqual(expected, mapping.visual(@intCast(offset)));
@@ -976,7 +884,7 @@ test "retention rebase deleted soft wrapped entry does not transfer partial rows
     };
     before.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, &provenance);
     after.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, provenance[1..]);
-    var mapping = try RetentionRebase.init(alloc, &before, &after, &.{});
+    var mapping = try RetentionRebase.init(alloc, &before, &after);
     defer mapping.deinit(alloc);
     for (0..4) |offset| try std.testing.expectEqual(@as(u32, 0), mapping.visual(@intCast(offset)));
     try std.testing.expectEqual(@as(usize, 0), mapping.byte(6));
@@ -992,37 +900,12 @@ test "retention rebase indexes a large removed entry run once" {
     before.line_provenance = old_lines;
     for (old_lines, 0..) |*identity, index| identity.* = .{ .entry = .{ .entry_id = if (index < 10_000) 1 else 2, .entry_class = .unknown_raw } };
     after.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, old_lines[10_000..]);
-    var mapping = try RetentionRebase.init(alloc, &before, &after, &.{});
+    var mapping = try RetentionRebase.init(alloc, &before, &after);
     defer mapping.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 1), mapping.retained_ranges.count());
     for ([_]usize{ 0, 9_999, 10_000, 19_999, 20_000 }) |line_index| {
         try std.testing.expectEqual(line_index -| 10_000, mapping.line(line_index));
     }
-}
-
-test "retention rebase maps raw soft wraps and byte endpoints" {
-    const alloc = std.testing.allocator;
-    const text = "abcdefghi\njkl";
-    var before = try prepareIndexedFullTranscriptWindowSourceInterruptible(alloc, try alloc.dupe(u8, text), 3, null);
-    defer before.deinit(alloc);
-    var after = try prepareIndexedFullTranscriptWindowSourceInterruptible(alloc, try alloc.dupe(u8, text[2..]), 3, null);
-    defer after.deinit(alloc);
-    const provenance: [2]transcript_blocks.LineProvenance = @splat(.{ .entry = .{ .entry_id = 1, .entry_class = .unknown_raw } });
-    before.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, &provenance);
-    after.line_provenance = try alloc.dupe(transcript_blocks.LineProvenance, &provenance);
-    const entries = [_]RetentionEntryRows{.{
-        .entry_id = 1,
-        .removed_bytes = 2,
-        .before = &.{ 0, 10 },
-        .retained = &.{ 0, 8 },
-        .raw_before = text,
-        .raw_retained = text[2..],
-    }};
-    var mapping = try RetentionRebase.init(alloc, &before, &after, &entries);
-    defer mapping.deinit(alloc);
-    for ([_]u32{ 0, 0, 1, 3, 4 }, 0..) |expected, offset| try std.testing.expectEqual(expected, mapping.visual(@intCast(offset)));
-    try std.testing.expectEqual(@as(usize, 1), mapping.byte(3));
-    try std.testing.expectEqual(@as(usize, 8), mapping.byte(10));
 }
 
 pub fn prepareTranscriptSourceWithFocusedEntry(
@@ -1082,16 +965,13 @@ pub fn renderCompactTranscriptBytes(
     defer projection.deinit(alloc);
     return transcript_blocks.renderEntriesWithProjectionToBytes(
         alloc,
-        self.entries.items,
+        self.notebook.entries.items,
         self.layout.cols,
         styles,
         projection.entry_actions.items,
     );
 }
 
-/// Takes ownership of a bounded full-transcript visual window and prepares it
-/// for the ordinary transcript surface painter. Ctrl-O uses this only after
-/// the full document source has selected its current visual window.
 pub fn prepareFullTranscriptViewportSource(
     self: anytype,
     alloc: Allocator,
@@ -1115,7 +995,7 @@ pub fn prepareFullTranscriptViewportSourceInterruptible(
     else
         &.{};
     errdefer if (line_provenance.len > 0) alloc.free(line_provenance);
-    const tail_kind = tailVisibleBlockKind(self.entries.items);
+    const tail_kind = tailVisibleBlockKind(self.notebook.entries.items);
     const preview = try transcriptFlowPreviewFromSourceInterruptible(
         self,
         alloc,
@@ -1124,6 +1004,7 @@ pub fn prepareFullTranscriptViewportSourceInterruptible(
         0,
         false,
         tail_kind,
+        null,
         checkpoint,
     );
     return .{
@@ -1143,8 +1024,6 @@ pub fn prepareFullTranscriptViewportSourceInterruptible(
     };
 }
 
-/// Takes ownership of one bounded width-rendered full-transcript window and
-/// builds its reusable line index once on the page worker.
 pub fn prepareIndexedFullTranscriptWindowSourceInterruptible(
     alloc: Allocator,
     bytes: []u8,
@@ -1196,12 +1075,17 @@ fn prepareTranscriptSourceInternal(
     var tracked_entry_start_line: ?usize = null;
     var replaceable_entry_start_byte: ?usize = null;
     var rendered_from_entries = false;
+    var prefix_store: ?*frozen_prefix.FrozenPrefix = null;
+    var prefix_lines: ?*const frozen_prefix.Lines = null;
+    var captured: ?transcript_blocks.PreparationResume = null;
+    defer if (captured) |*value| value.deinit(alloc);
+    var captured_key: u64 = 0;
 
     var command_overrides = try buildCommandOutputOverridesInterruptible(self, alloc, checkpoint);
     defer command_overrides.deinit(alloc);
     var compact_projection: ?tool_group_projection.Projection = null;
     defer if (compact_projection) |*projection| projection.deinit(alloc);
-    if (self.entries.items.len > 0 and self.layout.cols > 0) {
+    if (self.notebook.entries.items.len > 0 and self.layout.cols > 0) {
         compact_projection = try buildCompactTranscriptProjectionInterruptible(
             self,
             alloc,
@@ -1215,7 +1099,7 @@ fn prepareTranscriptSourceInternal(
         try buildCommandOutputActions(
             alloc,
             &command_overrides,
-            self.entries.items.len,
+            self.notebook.entries.items.len,
         )
     else
         &.{};
@@ -1228,12 +1112,13 @@ fn prepareTranscriptSourceInternal(
 
     var finality: transcript_release.Candidates = .{};
     errdefer finality.deinit(alloc);
-    if (self.entries.items.len > 0 and self.layout.cols > 0) {
+    if ((self.notebook.entries.items.len > 0 or self.assistant_tail.items.len > 0) and self.layout.cols > 0) {
         rendered_from_entries = true;
         const capture_provenance = true;
-        const replaceable_entry_id: ?u32 = if (self.replaceable_last_line and
-            self.entries.items[self.entries.items.len - 1] == .raw_bytes)
-            self.entries.items[self.entries.items.len - 1].raw_bytes.id
+        const replaceable_entry_id: ?u32 = if (self.notebook.replaceable_last_line and
+            self.notebook.entries.items.len > 0 and
+            self.notebook.entries.items[self.notebook.entries.items.len - 1] == .raw_bytes)
+            self.notebook.entries.items[self.notebook.entries.items.len - 1].raw_bytes.id
         else
             null;
         var finality_nominations = try collectFinalityNominations(
@@ -1251,29 +1136,46 @@ fn prepareTranscriptSourceInternal(
             finality_entry_ids[index] = nomination.entry_id;
             finality_entry_floor_bytes[index] = null;
         }
-        const summary_entry_ids = try alloc.alloc(?u32, self.folded_command_blocks.items.len);
+        const summary_entry_ids = try alloc.alloc(?u32, self.notebook.folded_command_blocks.items.len);
         defer alloc.free(summary_entry_ids);
-        for (self.folded_command_blocks.items, 0..) |block, index| {
+        for (self.notebook.folded_command_blocks.items, 0..) |block, index| {
             summary_entry_ids[index] = block.summary_entry_id;
         }
 
-        const rendered = try transcript_blocks.renderEntriesForPreparationInterruptible(
+        const plan: PrefixPlan = if (focused_entry_id == null and omitted_entry_id == null)
+            planFrozenPrefix(self, .prepared, entry_actions, self.layout.cols)
+        else
+            .{};
+        prefix_store = plan.store;
+        if (plan.resume_from != null) prefix_lines = plan.store.?.lines(.prepared);
+        captured_key = plan.capture_key;
+        const render_options: transcript_blocks.TranscriptPreparationOptions = .{
+            .target_entry_id = tracked_entry_id,
+            .target_byte_entry_id = replaceable_entry_id,
+            .finality_entry_ids = finality_entry_ids,
+            .finality_entry_floor_bytes = finality_entry_floor_bytes,
+            .omitted_entry_id = omitted_entry_id,
+            .folded_summary_entry_ids = summary_entry_ids,
+            .capture_provenance = capture_provenance,
+            .entry_actions = entry_actions,
+            .tail = self.assistant_tail.items,
+        };
+        var resumable_options = render_options;
+        resumable_options.resume_from = plan.resume_from;
+        resumable_options.capture_at = plan.capture_at;
+        resumable_options.captured = if (plan.capture_at != null) &captured else null;
+        var rendered = try transcript_blocks.renderEntriesForPreparationInterruptible(
             alloc,
-            self.entries.items,
+            self.notebook.entries.items,
             self.layout.cols,
             self.command_output_render.styles,
-            .{
-                .target_entry_id = tracked_entry_id,
-                .target_byte_entry_id = replaceable_entry_id,
-                .finality_entry_ids = finality_entry_ids,
-                .finality_entry_floor_bytes = finality_entry_floor_bytes,
-                .omitted_entry_id = omitted_entry_id,
-                .folded_summary_entry_ids = summary_entry_ids,
-                .capture_provenance = capture_provenance,
-                .entry_actions = entry_actions,
-            },
+            resumable_options,
             checkpoint,
         );
+        if (prefix_oracle and plan.resume_from != null) {
+            errdefer rendered.deinit(alloc);
+            try checkPreparedAgainstFull(self, alloc, &rendered, render_options, checkpoint);
+        }
         bytes = rendered.bytes;
         folded_summary_indices = rendered.folded_summary_indices;
         line_provenance = rendered.line_provenance;
@@ -1284,10 +1186,6 @@ fn prepareTranscriptSourceInternal(
         errdefer tool_turn_floors.deinit(alloc);
         for (finality_nominations.items, 0..) |nomination, index| {
             const floor_byte = finality_entry_floor_bytes[index] orelse blk: {
-                // An empty assistant tail contributes no mutable rendered
-                // bytes, so the complete prepared flow is final. Other empty
-                // nominations remain conservative because their state may
-                // still mutate an earlier rendered entry.
                 const fallback = switch (nomination.kind) {
                     .assistant_tail => bytes.len,
                     .mutation_pin, .tool_turn => 0,
@@ -1308,11 +1206,12 @@ fn prepareTranscriptSourceInternal(
                 }),
             }
         }
+        finality.tail_start = rendered.tail_start_byte;
         finality.tool_turn_floors = try tool_turn_floors.toOwnedSlice(alloc);
     } else {
-        bytes = try alloc.dupe(u8, self.transcript.items);
-        folded_summary_indices = try alloc.alloc(usize, self.folded_command_blocks.items.len);
-        for (self.folded_command_blocks.items, 0..) |block, index| {
+        bytes = try alloc.dupe(u8, self.notebook.transcript.items);
+        folded_summary_indices = try alloc.alloc(usize, self.notebook.folded_command_blocks.items.len);
+        for (self.notebook.folded_command_blocks.items, 0..) |block, index| {
             folded_summary_indices[index] = block.summary_transcript_index;
         }
         if (observationEnabled(self, alloc)) {
@@ -1320,10 +1219,10 @@ fn prepareTranscriptSourceInternal(
         }
     }
 
-    var replaceable_last_line = self.replaceable_last_line;
-    var replaceable_start = self.replaceable_start;
-    if (replaceable_last_line and self.entries.items.len > 0) {
-        const tail = &self.entries.items[self.entries.items.len - 1];
+    var replaceable_last_line = self.notebook.replaceable_last_line;
+    var replaceable_start = self.notebook.replaceable_start;
+    if (replaceable_last_line and self.notebook.entries.items.len > 0) {
+        const tail = &self.notebook.entries.items[self.notebook.entries.items.len - 1];
         switch (tail.*) {
             .raw_bytes => {
                 if (replaceable_entry_start_byte) |start| {
@@ -1343,9 +1242,9 @@ fn prepareTranscriptSourceInternal(
     const tail_start = if (rendered_from_entries)
         0
     else
-        cappedTailStart(bytes, self.max_transcript_bytes);
+        cappedTailStart(bytes, self.notebook.max_transcript_bytes);
     const cache_origin_untrimmed = tail_start == 0 and omitted_entry_id == null and
-        (rendered_from_entries or self.transcript_cache_origin_untrimmed);
+        (rendered_from_entries or self.notebook.transcript_cache_origin_untrimmed);
     const retained_len = bytes.len - tail_start;
     const removed_line_count = std.mem.count(u8, bytes[0..tail_start], "\n");
     const retained_origin_is_line_start =
@@ -1397,11 +1296,27 @@ fn prepareTranscriptSourceInternal(
         bytes = capped;
     }
 
-    const tail_kind = transcript_blocks.compactTailVisibleBlockKindForProjection(
-        self.entries.items,
+    const tail_kind = transcript_blocks.compactTailVisibleBlockKindWithTail(
+        self.notebook.entries.items,
+        self.assistant_tail.items,
         omitted_entry_id,
         entry_actions,
     );
+    var line_index: ?LineIndex = if (rendered_from_entries and bytes.len > 0)
+        try buildLineIndex(alloc, bytes, self.layout.cols, prefix_lines, checkpoint)
+    else
+        null;
+    errdefer if (line_index) |*index| index.deinit(alloc);
+    if (prefix_oracle and prefix_lines != null) {
+        if (line_index) |*index| try checkLineIndexAgainstFull(alloc, bytes, self.layout.cols, index);
+    }
+    if (prefix_store) |store| {
+        if (captured) |value| {
+            store.store(.prepared, captured_key, value, alloc);
+            captured = null;
+        }
+        if (line_index) |*index| try store.attachLines(.prepared, bytes, index.starts, index.visual_rows);
+    }
     const preview = try transcriptFlowPreviewFromSourceInterruptible(
         self,
         alloc,
@@ -1410,12 +1325,13 @@ fn prepareTranscriptSourceInternal(
         trailing_boundary_blank_rows,
         replaceable_last_line,
         tail_kind,
+        if (line_index) |*index| index.visual_rows else null,
         checkpoint,
     );
     const welcome_boundary = if (tail_start == 0)
         try leadingWelcomeBoundary(
             alloc,
-            self.entries.items,
+            self.notebook.entries.items,
             self.layout.cols,
             self.command_output_render.styles,
         )
@@ -1426,7 +1342,7 @@ fn prepareTranscriptSourceInternal(
     else
         try leadingWelcomeCutLine(
             alloc,
-            self.entries.items,
+            self.notebook.entries.items,
             self.layout.cols,
             self.command_output_render.styles,
         );
@@ -1454,6 +1370,14 @@ fn prepareTranscriptSourceInternal(
     line_provenance = &.{};
     finality = .{};
     errdefer source.deinit(alloc);
+    if (line_index) |index| {
+        source.hard_line_starts = index.starts;
+        source.hard_lines_end_with_newline = index.ends_with_newline;
+        source.transcript_line_visual_rows = index.visual_rows;
+        source.transcript_visible_lines = index.visible;
+        source.transcript_visual_row_offsets = index.offsets;
+        line_index = null;
+    }
     if (comptime @hasDecl(@TypeOf(self.*), "committedRetentionIdentity")) {
         if (!self.fullTranscriptActive()) {
             if (self.committedRetentionIdentity()) |identity| {
@@ -1468,6 +1392,103 @@ fn prepareTranscriptSourceInternal(
         }
     }
     return source;
+}
+
+pub const PrefixPlan = struct {
+    store: ?*frozen_prefix.FrozenPrefix = null,
+    resume_from: ?*const transcript_blocks.PreparationResume = null,
+    capture_at: ?usize = null,
+    capture_key: u64 = 0,
+};
+
+pub fn planFrozenPrefix(
+    self: anytype,
+    mode: frozen_prefix.Mode,
+    actions: []const transcript_blocks.EntryRenderAction,
+    cols: u16,
+) PrefixPlan {
+    if (comptime !@hasDecl(@TypeOf(self.*), "borrowedFrozenPrefix")) return .{};
+    const store = self.borrowedFrozenPrefix();
+    const entries = self.notebook.entries.items;
+    const styles = self.command_output_render.styles;
+    const limit = frozen_prefix.boundary(entries);
+    const resume_from = store.valid(mode, entries, actions, cols, styles, limit);
+    if (resume_from != null) store.hits += 1 else if (limit > 0) store.misses += 1;
+    const covered = if (resume_from) |state| state.entry_count else 0;
+    if (limit <= covered) return .{ .store = store, .resume_from = resume_from };
+    return .{
+        .store = store,
+        .resume_from = resume_from,
+        .capture_at = limit,
+        .capture_key = frozen_prefix.key(
+            mode,
+            entries[0..limit],
+            if (actions.len == 0) &.{} else actions[0..limit],
+            cols,
+            styles,
+        ),
+    };
+}
+
+pub const prefix_oracle = builtin.is_test;
+
+fn checkPreparedAgainstFull(
+    self: anytype,
+    alloc: Allocator,
+    rendered: *const transcript_blocks.TranscriptPreparationBytes,
+    options: transcript_blocks.TranscriptPreparationOptions,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !void {
+    const floors = try alloc.dupe(?usize, options.finality_entry_floor_bytes);
+    defer alloc.free(floors);
+    var full_options = options;
+    full_options.finality_entry_floor_bytes = floors;
+    var full = try transcript_blocks.renderEntriesForPreparationInterruptible(
+        alloc,
+        self.notebook.entries.items,
+        self.layout.cols,
+        self.command_output_render.styles,
+        full_options,
+        checkpoint,
+    );
+    defer full.deinit(alloc);
+    const same = std.mem.eql(u8, full.bytes, rendered.bytes) and
+        std.mem.eql(usize, full.folded_summary_indices, rendered.folded_summary_indices) and
+        full.line_provenance.len == rendered.line_provenance.len and
+        full.target_entry_start_line == rendered.target_entry_start_line and
+        full.target_entry_start_byte == rendered.target_entry_start_byte and
+        full.tail_start_byte == rendered.tail_start_byte and
+        full.trailing_boundary_blank_rows == rendered.trailing_boundary_blank_rows and
+        std.mem.eql(?usize, floors, options.finality_entry_floor_bytes) and
+        for (full.line_provenance, rendered.line_provenance) |a, b| {
+            if (!std.meta.eql(a, b)) break false;
+        } else true;
+    if (same) return;
+    debug_trace.logf(
+        "frozen_prefix",
+        "oracle mismatch prepared entries={d} full_bytes={d} resumed_bytes={d}",
+        .{ self.notebook.entries.items.len, full.bytes.len, rendered.bytes.len },
+    );
+    return error.TranscriptOracleMismatch;
+}
+
+fn checkLineIndexAgainstFull(alloc: Allocator, bytes: []const u8, cols: u16, index: *const LineIndex) !void {
+    var full = try buildLineIndex(alloc, bytes, cols, null, null);
+    defer full.deinit(alloc);
+    const same = std.mem.eql(usize, full.starts, index.starts) and
+        full.ends_with_newline == index.ends_with_newline and
+        std.mem.eql(u16, full.visual_rows, index.visual_rows) and
+        std.mem.eql(u32, full.offsets, index.offsets) and
+        for (full.visible, index.visible) |a, b| {
+            if (!std.meta.eql(a, b)) break false;
+        } else true;
+    if (same) return;
+    debug_trace.logf(
+        "frozen_prefix",
+        "oracle mismatch line index bytes={d} full_lines={d} cached_lines={d}",
+        .{ bytes.len, full.starts.len, index.starts.len },
+    );
+    return error.TranscriptOracleMismatch;
 }
 
 const CommandOutputOverrides = struct {
@@ -1532,8 +1553,8 @@ fn buildCompactTranscriptProjectionInterruptible(
 ) !tool_group_projection.Projection {
     var projection = try tool_group_projection.buildStyledFocusedInterruptible(
         alloc,
-        self.entries.items,
-        self.tool_details.items,
+        self.notebook.entries.items,
+        self.notebook.tool_details.items,
         self.layout.cols,
         focused_entry_id,
         collapseToolCalls(self),
@@ -1541,6 +1562,7 @@ fn buildCompactTranscriptProjectionInterruptible(
             .marker_style = user_message_card.promptMarkerStyle(),
             .text_style = ui_render.statusline_style,
             .reset_style = "\x1b[0m",
+            .failure_style = ui_render.failure_style,
         },
         self.command_output_render.styles,
         checkpoint,
@@ -1587,19 +1609,19 @@ fn buildCommandOutputOverridesInterruptible(
     errdefer overrides.deinit(alloc);
     if (self.layout.cols == 0) return overrides;
 
-    if (self.tool_details.items.len > 0 or self.command_output_blocks.items.len > 0) {
-        for (self.entries.items, 0..) |entry, index| {
+    if (self.notebook.tool_details.items.len > 0 or self.notebook.command_output_blocks.items.len > 0) {
+        for (self.notebook.entries.items, 0..) |entry, index| {
             try build_checkpoint.tick(checkpoint);
             const result = try overrides.entry_indices.getOrPut(alloc, entry.id());
             if (!result.found_existing) result.value_ptr.* = index;
         }
     }
 
-    for (self.tool_details.items) |detail| {
+    for (self.notebook.tool_details.items) |detail| {
         try build_checkpoint.tick(checkpoint);
         if (!detail.isCapturedCommand()) continue;
         const entry_index = overrides.entry_indices.get(detail.entry_id) orelse continue;
-        const entry = self.entries.items[entry_index];
+        const entry = self.notebook.entries.items[entry_index];
         const raw = switch (entry) {
             .raw_bytes => |raw| raw,
             else => continue,
@@ -1621,7 +1643,7 @@ fn buildCommandOutputOverridesInterruptible(
         });
     }
 
-    for (self.command_output_blocks.items) |block| {
+    for (self.notebook.command_output_blocks.items) |block| {
         try build_checkpoint.poll(checkpoint);
         var projection = try command_output_runtime.renderCompactCommandOutputWithProcessPresentation(
             alloc,
@@ -1712,6 +1734,79 @@ fn sourceLineCount(alloc: Allocator, bytes: []const u8) !usize {
     return hard_lines.len();
 }
 
+const LineIndex = struct {
+    starts: []usize,
+    ends_with_newline: bool,
+    visual_rows: []u16,
+    visible: []viewport_selection.VisibleTranscriptLine,
+    offsets: []u32,
+
+    fn deinit(self: *LineIndex, alloc: Allocator) void {
+        alloc.free(self.starts);
+        alloc.free(self.visual_rows);
+        alloc.free(self.visible);
+        alloc.free(self.offsets);
+    }
+};
+
+fn buildLineIndex(
+    alloc: Allocator,
+    bytes: []const u8,
+    cols: u16,
+    cached: ?*const frozen_prefix.Lines,
+    checkpoint: ?*build_checkpoint.BuildCheckpoint,
+) !LineIndex {
+    std.debug.assert(bytes.len > 0);
+    var starts: std.ArrayList(usize) = .empty;
+    defer starts.deinit(alloc);
+    var visual_rows: std.ArrayList(u16) = .empty;
+    defer visual_rows.deinit(alloc);
+    var scan_from: usize = 0;
+    if (cached) |lines| {
+        if (lines.starts.len > 0 and lines.complete_end <= bytes.len) {
+            try starts.appendSlice(alloc, lines.starts);
+            try visual_rows.appendSlice(alloc, lines.visual_rows);
+            scan_from = lines.complete_end;
+            if (scan_from < bytes.len) try starts.append(alloc, scan_from);
+        }
+    }
+    if (starts.items.len == 0) try starts.append(alloc, 0);
+    var index = scan_from;
+    while (index < bytes.len) : (index += 1) {
+        try build_checkpoint.tick(checkpoint);
+        if (bytes[index] == '\n' and index + 1 < bytes.len) try starts.append(alloc, index + 1);
+    }
+    const hard_lines: viewport_selection.HardLineStarts = .{
+        .starts = starts.items,
+        .ends_with_newline = bytes[bytes.len - 1] == '\n',
+    };
+    const transcript = TranscriptBuffer{ .bytes = bytes };
+    var line = visual_rows.items.len;
+    while (line < starts.items.len) : (line += 1) {
+        const text = (TranscriptRef{ .ref = hardLineRefAt(hard_lines, bytes.len, line) }).resolve(transcript);
+        try build_checkpoint.consume(checkpoint, text.len);
+        try visual_rows.append(alloc, visualRowsForLine(text, cols));
+    }
+    const visible = try alloc.alloc(viewport_selection.VisibleTranscriptLine, starts.items.len);
+    errdefer alloc.free(visible);
+    const offsets = try alloc.alloc(u32, starts.items.len + 1);
+    errdefer alloc.free(offsets);
+    offsets[0] = 0;
+    for (visible, visual_rows.items, 0..) |*visible_line, rows, at| {
+        visible_line.* = viewport_selection.visibleFromTranscript(hardLineRefAt(hard_lines, bytes.len, at));
+        offsets[at + 1] = offsets[at] + rows;
+    }
+    const owned_rows = try visual_rows.toOwnedSlice(alloc);
+    errdefer alloc.free(owned_rows);
+    return .{
+        .starts = try starts.toOwnedSlice(alloc),
+        .ends_with_newline = hard_lines.ends_with_newline,
+        .visual_rows = owned_rows,
+        .visible = visible,
+        .offsets = offsets,
+    };
+}
+
 fn transcriptFlowPreviewFromSourceInterruptible(
     self: anytype,
     alloc: Allocator,
@@ -1720,10 +1815,23 @@ fn transcriptFlowPreviewFromSourceInterruptible(
     trailing_boundary_blank_rows: u16,
     replaceable_last_line: bool,
     tail_kind: ?transcript_blocks.TranscriptBlockKind,
+    line_rows: ?[]const u16,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !render_engine.frame_layout.TranscriptFlowPreview {
     var natural_rows: u32 = 0;
-    if (bytes.len > 0) {
+    if (bytes.len > 0 and line_rows != null) {
+        for (line_rows.?, 0..) |rows, transcript_index| {
+            if (foldedBlockAtTranscriptLine(self, folded_summary_indices, transcript_index)) |block| {
+                const effective_cols: u16 = if (self.layout.cols > 2) self.layout.cols - 2 else self.layout.cols;
+                for (block.lines.items) |line| {
+                    try build_checkpoint.consume(checkpoint, line.text.len);
+                    natural_rows += visualRowsForLine(stripTrailingNewline(line.text), effective_cols);
+                }
+                continue;
+            }
+            natural_rows += rows;
+        }
+    } else if (bytes.len > 0) {
         const transcript_buf = TranscriptBuffer{ .bytes = bytes };
         const hard_lines = try buildHardLineStartsInterruptible(alloc, transcript_buf.bytes, checkpoint);
         defer hard_lines.deinit(alloc);
@@ -1781,7 +1889,7 @@ pub fn foldedBlockAtTranscriptLine(
     transcript_index: usize,
 ) ?*const FoldedCommandBlock {
     if (!self.fullTranscriptActive()) return null;
-    for (self.folded_command_blocks.items, 0..) |*block, index| {
+    for (self.notebook.folded_command_blocks.items, 0..) |*block, index| {
         if (index < folded_summary_indices.len and
             folded_summary_indices[index] == transcript_index + 1)
         {
@@ -1798,7 +1906,7 @@ pub fn visibleTranscriptLineCountFromSource(
 ) usize {
     var total = transcript_total;
     if (!self.fullTranscriptActive()) return total;
-    for (self.folded_command_blocks.items, 0..) |block, index| {
+    for (self.notebook.folded_command_blocks.items, 0..) |block, index| {
         if (index >= folded_summary_indices.len) continue;
         const summary_index = folded_summary_indices[index];
         if (summary_index == 0 or summary_index > transcript_total) continue;
@@ -1847,18 +1955,20 @@ test "command output override preserves a hidden projection entry" {
 test "minimal projection does not take ownership of command output overrides" {
     const alloc = std.testing.allocator;
     const TestSource = struct {
-        entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
-        tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
-        command_output_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
-        command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+        notebook: struct {
+            entries: std.ArrayList(transcript_blocks.TranscriptEntry) = .empty,
+            tool_details: std.ArrayList(transcript_blocks.ToolDetailRecord) = .empty,
+            command_output_blocks: std.ArrayList(command_output_runtime.CommandOutputBlock) = .empty,
+            command_output_display: transcript_blocks.CommandOutputDisplayState = .{},
+        } = .{},
         layout: struct { cols: u16 = 80 } = .{},
         command_output_render: command_output_runtime.CommandOutputRenderPolicy = .{},
 
         fn deinit(self: *@This(), allocator: Allocator) void {
-            for (self.command_output_blocks.items) |*block| block.deinit(allocator);
-            self.command_output_blocks.deinit(allocator);
-            self.tool_details.deinit(allocator);
-            self.entries.deinit(allocator);
+            for (self.notebook.command_output_blocks.items) |*block| block.deinit(allocator);
+            self.notebook.command_output_blocks.deinit(allocator);
+            self.notebook.tool_details.deinit(allocator);
+            self.notebook.entries.deinit(allocator);
         }
 
         fn fullTranscriptActive(_: *const @This()) bool {
@@ -1868,7 +1978,7 @@ test "minimal projection does not take ownership of command output overrides" {
 
     var source: TestSource = .{};
     defer source.deinit(alloc);
-    try source.entries.append(alloc, .{ .raw_bytes = .{
+    try source.notebook.entries.append(alloc, .{ .raw_bytes = .{
         .id = 1,
         .bytes = @constCast("original\n"),
     } });
@@ -1882,7 +1992,7 @@ test "minimal projection does not take ownership of command output overrides" {
     });
     block.total_lines = 1;
     block.retained_text_bytes = "replacement\n".len;
-    try source.command_output_blocks.append(alloc, block);
+    try source.notebook.command_output_blocks.append(alloc, block);
 
     const bytes = try renderCompactTranscriptBytes(&source, alloc);
     defer alloc.free(bytes);

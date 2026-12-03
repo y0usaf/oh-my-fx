@@ -40,13 +40,9 @@ pub const Source = struct {
     input: []const u8,
     cursor: usize,
     terminal_cols: u16,
-    /// Production invariant: unique positive attachment IDs.
     images: []const types.ImageAttachment = &.{},
-    /// Production invariant: sorted by span start and non-overlapping.
     pasted_blocks: []const paste_blocks.PastedBlock = &.{},
-    /// Production invariant: sorted by raw_start and non-overlapping.
     image_tokens: []const ImageTokenSpan = &.{},
-    /// Production invariant: sorted by raw_start and non-overlapping.
     skill_tokens: []const SkillTokenSpan = &.{},
     selection: ?RawRange = null,
 };
@@ -129,9 +125,6 @@ pub const Iterator = struct {
         return self.consumeRawUnit(raw);
     }
 
-    /// Decides whether the current row soft-wraps before `raw`. Spaces never
-    /// wrap; they hang past the right margin (painters clip them) so
-    /// continuation rows start at the word itself, never a leading space.
     fn shouldBreakBefore(self: *const Iterator, raw: RawUnit) bool {
         if (raw.kind == .text and self.source.input[raw.raw_start] == ' ') return false;
         if (self.shouldSoftWrapWord(raw)) return true;
@@ -258,11 +251,6 @@ pub const Iterator = struct {
         return .{ .unit = unit };
     }
 
-    /// Word-aware wrapping: when a word starts near the right margin and
-    /// does not fit in the remaining cells of the current row, but would fit
-    /// on a fresh continuation row, wrap the whole word instead of splitting
-    /// it per character. Words wider than a full row still fall back to the
-    /// per-character soft wrap.
     fn shouldSoftWrapWord(self: *const Iterator, raw: RawUnit) bool {
         if (raw.kind != .text) return false;
         if (!self.at_word_start) return false;
@@ -280,8 +268,6 @@ pub const Iterator = struct {
         return word_width > remaining and word_width <= next_available;
     }
 
-    /// Measures the cell width of the word starting at `start`, stopping at
-    /// word breaks, atomic units, or once the width exceeds `cap`.
     fn measureWordWidth(self: *const Iterator, start: usize, cap: usize) usize {
         const input = self.source.input;
         var width: usize = 0;
@@ -295,8 +281,6 @@ pub const Iterator = struct {
         return width;
     }
 
-    /// A word ends at a break byte or at the start of an atomic unit
-    /// (paste, skill, or image), mirroring peekRawUnit's boundaries.
     fn wordEndsAt(self: *const Iterator, i: usize) bool {
         const input = self.source.input;
         if (isWordBreakByte(input[i])) return true;
@@ -404,7 +388,6 @@ fn pointAtRowEnd(row: Row) CursorPoint {
     return .{ .raw_offset = row.raw_end, .row_index = row.index, .content_column = row.content_width };
 }
 
-/// Offsets inside a unit snap to the unit start.
 fn pointWithinUnit(unit: Unit, target: usize) ?CursorPoint {
     if (target == unit.raw_start or (target > unit.raw_start and target < unit.raw_end)) {
         return pointAtUnitStart(unit);
@@ -412,7 +395,6 @@ fn pointWithinUnit(unit: Unit, target: usize) ?CursorPoint {
     return null;
 }
 
-/// Soft-wrap boundary offsets belong to the following row.
 fn pendingResolvesAt(point: CursorPoint, row: Row) bool {
     return point.raw_offset < row.raw_end or row.break_kind != .soft_wrap;
 }
@@ -471,8 +453,6 @@ pub fn cursorPointAtPosition(
     return null;
 }
 
-/// Finding the cursor freezes the preferred column and arms the target:
-/// up resolves from the previous row, down collects from the next row.
 const ScanState = struct {
     direction: Direction,
     preferred_column: ?usize,
@@ -923,7 +903,6 @@ test "visual layout treats only registered image placeholders as atomic badges" 
         .unit => |unit| switch (unit.kind) {
             .image_badge => |badge| {
                 badges += 1;
-                // Both placeholders name the same attachment, so both badges are identical.
                 try std.testing.expectEqual(@as(usize, 0), badge.attachment_index);
                 try std.testing.expectEqual(image_attachments.imageBadgeVisibleWidth(5), unit.cell_width);
             },
@@ -1247,10 +1226,6 @@ test "visual layout visibleWindow is defensive and cursor-containing" {
 }
 
 test "visual layout wraps whole words at the soft margin" {
-    // cols = 12, prefix = 2, so 10 content cells per row.
-    // "hello brave world" splits per word: "hello " (6) + "brave" would end
-    // past column 10, so "brave" moves whole to the next row, and "world"
-    // (5 cells after "brave " = 6) wraps whole again.
     const input = "hello brave world";
     const source = testSource(input, input.len, 12);
     try std.testing.expectEqual(@as(usize, 3), summarize(source, null).total_rows);
@@ -1265,16 +1240,12 @@ test "visual layout wraps whole words at the soft margin" {
     const third = rowAt(source, 2).?;
     try std.testing.expectEqualStrings("world", input[third.raw_start..third.raw_end]);
 
-    // The first character of the wrapped word lands at column 0 of row 1.
     try expectPoint(cursorPointAt(source, "hello ".len), "hello ".len, 1, 0);
 }
 
 test "visual layout still splits words wider than a full row per character" {
     const input = "ab cdefghijklm";
     const source = testSource(input, input.len, 12);
-    // "cdefghijklm" is 11 cells wide, wider than the 10 available content
-    // cells, so it must fall back to character splitting instead of leaving
-    // the first row almost empty.
     try std.testing.expectEqual(@as(usize, 2), summarize(source, null).total_rows);
     const first = rowAt(source, 0).?;
     try std.testing.expectEqual(BreakKind.soft_wrap, first.break_kind);
@@ -1282,9 +1253,6 @@ test "visual layout still splits words wider than a full row per character" {
 }
 
 test "visual layout hangs margin spaces so continuation rows never start with a space" {
-    // cols = 12, prefix = 2, so 10 content cells. "abcdefghij" fills row 0
-    // exactly; the following space hangs past the margin instead of wrapping,
-    // so row 1 starts at "kl" with no leading space.
     const input = "abcdefghij kl";
     const source = testSource(input, input.len, 12);
     try std.testing.expectEqual(@as(usize, 2), summarize(source, null).total_rows);
@@ -1296,7 +1264,6 @@ test "visual layout hangs margin spaces so continuation rows never start with a 
     const second = rowAt(source, 1).?;
     try std.testing.expectEqualStrings("kl", input[second.raw_start..second.raw_end]);
 
-    // Multiple margin spaces all hang on the previous row.
     const multi = "abcdefghij   kl";
     const multi_source = testSource(multi, multi.len, 12);
     try std.testing.expectEqual(@as(usize, 2), summarize(multi_source, null).total_rows);
@@ -1305,8 +1272,6 @@ test "visual layout hangs margin spaces so continuation rows never start with a 
 }
 
 test "visual layout word wrap keeps trailing space on the previous row" {
-    // Typing "aaaa bbbb " at cols 12: after the wrap, continuing to type
-    // starts words on the second row rather than mid-split.
     const input = "aaaa bbbbbb cc";
     const source = testSource(input, input.len, 12);
     try std.testing.expectEqual(@as(usize, 2), summarize(source, null).total_rows);

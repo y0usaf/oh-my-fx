@@ -5,24 +5,33 @@ import {
   existsSync,
   mkdirSync,
   mkdtempSync,
-  readFileSync,
   readdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { readPermissionsPanel } from "./info-panel";
+import { logLines, rootSessionIds, savedSession } from "./saved-sessions";
+import { type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
 import {
   fakeGatewayFinalText,
+  fakeGatewayHeldDecision,
   fakeGatewayPermissionDecision,
   fakeGatewaySse,
   fakeGatewayToolCall,
+  reviewedActionEvidence,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  tokenPassCatalog,
+  shellQuote,
 } from "./tmux-helpers";
+import { runGit } from "./fixtures/shared-helpers";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
@@ -143,6 +152,19 @@ function reviewerText(body: string): string {
     .join("\n");
 }
 
+function reviewInstruction(body: string): string {
+  const texts: string[] = [];
+  const collect = (value: unknown) => {
+    if (typeof value === "string") texts.push(value);
+    else if (Array.isArray(value)) value.forEach(collect);
+    else if (value && typeof value === "object") Object.values(value).forEach(collect);
+  };
+  collect(JSON.parse(body));
+  const instruction = texts.find((text) => text.includes("<permission_review>"));
+  expect(instruction).toBeDefined();
+  return instruction!;
+}
+
 function installRecorder(root: IsolatedRoot, name: string, marker: string) {
   const bin = join(root.root, "bin");
   mkdirSync(bin, { recursive: true });
@@ -155,28 +177,34 @@ function installRecorder(root: IsolatedRoot, name: string, marker: string) {
   return bin;
 }
 
-function runGit(cwd: string, args: string[]) {
-  const result = Bun.spawnSync(["/usr/bin/git", ...args], {
-    cwd,
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  expect(
-    result.exitCode,
-    `git ${args.join(" ")} failed: ${result.stderr.toString()}`,
-  ).toBe(0);
-  return result.stdout.toString();
-}
 
 function startGateway(
   responses: Parameters<typeof startFakeGateway>[0],
   classifierResponses: NonNullable<
     Parameters<typeof startFakeGateway>[1]
   >["classifierResponses"] = [],
+  options: Omit<NonNullable<Parameters<typeof startFakeGateway>[1]>, "classifierResponses"> = {},
 ) {
-  const gateway = startFakeGateway(responses, { classifierResponses });
+  const gateway = startFakeGateway(responses, { ...options, classifierResponses });
   gateways.push(gateway);
   return gateway;
+}
+
+async function runTrace(session: TmuxSession, tmp: string): Promise<TraceReport> {
+  const before = new Set(traceReportNames(tmp));
+  await session.sendText("/trace");
+  await waitForEither(session, ["Clipboard copy failed", "Trace saved at"], TIMEOUT);
+  return waitForNewTraceReport(tmp, before);
+}
+
+function failingClipboardPath(root: IsolatedRoot): string {
+  const bin = join(root.root, "clipboard-bin");
+  mkdirSync(bin, { recursive: true });
+  for (const name of ["pbcopy", "xclip", "osascript"]) {
+    writeFileSync(join(bin, name), "#!/bin/sh\nexit 1\n");
+    chmodSync(join(bin, name), 0o755);
+  }
+  return `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`;
 }
 
 async function waitForEither(
@@ -225,7 +253,7 @@ describe("lean auto mode reliability", () => {
           },
         ],
         [
-          fakeGatewayPermissionDecision("caution", "edit_review", accusation),
+          fakeGatewayHeldDecision("edit_review", accusation),
           (body) => {
             laterReview = body;
             return fakeGatewayPermissionDecision("clear", "validation_review");
@@ -242,17 +270,93 @@ describe("lean auto mode reliability", () => {
       expect(laterReview).not.toContain(accusation);
       expect(readFileSync(plan, "utf8")).toBe("48 runs\n");
       const sessionId = JSON.parse(result.stdout).session_id;
-      const events = readFileSync(join(root.home, ".fx", "sessions", sessionId, "events.jsonl"), "utf8")
-        .trim().split("\n").map((line) => JSON.parse(line));
-      const held = events.find((entry) => entry.event.tool_result?.call_id === "edit_plan").event.tool_result;
+      const held = (logLines(root.home, sessionId) as any[])
+        .find((line) => line.kind === "item" && line.type === "tool_result" && line.data?.call_id === "edit_plan").data;
       expect(held.review_feedback).toBe(true);
       const resumed = await runFx(
-        ["ask", "--auto", "--quiet", "--json", "--resume-id", sessionId, "Summarize the previous result without tools."],
+        ["ask", "--auto", "--quiet", "--json", "--resume", sessionId, "Summarize the previous result without tools."],
         { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
       );
       expect(resumed.code).toBe(0);
       expect(resumed.stdout).toContain("Saved review feedback retained.");
       expect(gateway.classifierRequests).toHaveLength(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FXC-2672: a sequential review hold on a saved session keeps its bounded preview out of later review evidence",
+    async () => {
+      const root = createIsolatedRoot();
+      writeFileSync(
+        join(root.workspace, ".fx.json"),
+        JSON.stringify({ max_tool_result_bytes: 1024 }),
+      );
+      const heldMarker = join(root.workspace, "fxc2672-held-must-not-run");
+      const laterMarker = join(root.workspace, "fxc2672-later-ran");
+      const rationale = "\x1b".repeat(240);
+      let laterReview = "";
+      const gateway = startGateway(
+        [
+          commandCall(`touch ${JSON.stringify(heldMarker)}`, "fxc2672_held"),
+          (body) => {
+            const parts = (JSON.parse(body).prompt ?? []).flatMap(
+              (message: { content?: unknown[] }) => message.content ?? [],
+            );
+            const heldPart = parts.find(
+              (part: { type?: string; toolCallId?: string }) =>
+                part.type === "tool-result" && part.toolCallId === "fxc2672_held",
+            ) as { output: { value?: string; reason?: string } };
+            const heldText = heldPart.output.value ?? heldPart.output.reason ?? "";
+            expect(heldText).toContain("<tool_result_preview");
+            expect(heldText).not.toContain("\x1b");
+            return commandCall(`touch ${JSON.stringify(laterMarker)}`, "fxc2672_later");
+          },
+          () => fakeGatewayFinalText("Held result recorded."),
+        ],
+        [
+          fakeGatewayHeldDecision("fxc2672_hold", rationale),
+          (body) => {
+            laterReview = body;
+            return fakeGatewayPermissionDecision("clear", "fxc2672_later_review");
+          },
+        ],
+      );
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "Try the held command, then run the second command."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+      expect(result.code).toBe(0);
+      expect(result.stdout).not.toContain("\x1b");
+      expect(result.stderr).not.toContain("\x1b");
+      expect(existsSync(heldMarker)).toBe(false);
+      expect(existsSync(laterMarker)).toBe(true);
+      expect(gateway.classifierRequests).toHaveLength(2);
+      expect(laterReview).not.toContain("<tool_result_preview");
+
+      const sessionId = JSON.parse(result.stdout).session_id;
+      const held = (logLines(root.home, sessionId) as any[]).find(
+        (line) =>
+          line.kind === "item" &&
+          line.type === "tool_result" &&
+          line.data?.call_id === "fxc2672_held",
+      ).data;
+      expect(held).toMatchObject({ completeness: "partial", review_feedback: true });
+      const view = await savedSession(root.home, sessionId);
+      const heldView = view.history
+        .flatMap((turn: any) => turn.execution?.tool_steps ?? [])
+        .flatMap((step: any) => step.tool_results ?? [])
+        .find((result: any) => result.tool_call_id === "fxc2672_held");
+      expect(heldView.output).toContain("<tool_result_preview");
+      const savedStrings = (value: unknown): string[] =>
+        typeof value === "string"
+          ? [value]
+          : Array.isArray(value)
+            ? value.flatMap(savedStrings)
+            : value && typeof value === "object"
+              ? Object.values(value).flatMap(savedStrings)
+              : [];
+      expect(savedStrings([held, heldView]).some((text) => text.includes("\x1b"))).toBe(false);
     },
     TIMEOUT,
   );
@@ -279,7 +383,9 @@ describe("lean auto mode reliability", () => {
         expect(evidence).toContain("receiver_lifecycle: running");
         expect(evidence).toContain("receiver_screen_untrusted:");
         expect(evidence).toContain("Temporary OpenRouter key");
-        return fakeGatewayPermissionDecision(decision, `input_${decision}`);
+        return decision === "caution"
+          ? fakeGatewayHeldDecision("input_caution")(body)
+          : fakeGatewayPermissionDecision(decision, `input_${decision}`);
       };
       const gateway = startGateway(
         [
@@ -287,8 +393,6 @@ describe("lean auto mode reliability", () => {
             action: "run", command, profile: "clean", tty: true,
             yield_time_ms: 1000, timeout_ms: 45_000,
           } }),
-          // Terminals end with the fx process that started them, so the
-          // receiver and every input to it share one run.
           (body) => {
             const result = JSON.parse(toolResultText(body, "start_receiver"));
             expect(result.state).toBe("running");
@@ -301,8 +405,6 @@ describe("lean auto mode reliability", () => {
           (body) => {
             expect(toolResultText(body, "cautioned_input", "execution-denied")).toContain("review_caution");
             acceptedBeforeClear = existsSync(join(root.workspace, "accepted.txt"));
-            // A caution holds the exact action for the rest of the turn, so
-            // the reviewed retry ends the line with a carriage return instead.
             return fakeGatewayToolCall("supply_key", "shell", { request: {
               action: "interact", session_id: handle, chars: key + "\r", yield_time_ms: 1000,
             } });
@@ -316,7 +418,14 @@ describe("lean auto mode reliability", () => {
             } });
           },
           (body) => {
-            expect(toolResultText(body, "finished_input", "execution-denied")).toContain("review_evidence_incomplete");
+            const finished = JSON.stringify(
+              JSON.parse(body).prompt
+                .flatMap((message: { content?: unknown }) => (Array.isArray(message.content) ? message.content : []))
+                .find((part: { type?: string; toolCallId?: string }) => part.type === "tool-result" && part.toolCallId === "finished_input")
+                ?.output,
+            );
+            expect(finished).toContain("is no longer running, so it can't take input");
+            expect(finished).not.toContain("review_evidence_incomplete");
             return fakeGatewayFinalText("Finished receiver could not receive input.");
           },
         ],
@@ -331,8 +440,6 @@ describe("lean auto mode reliability", () => {
         cwd: root.workspace, env, timeoutMs: TIMEOUT,
       });
       expect(result.code, result.stderr).toBe(0);
-      // The cautioned input never reached the receiver; the cleared one did,
-      // and the finished receiver took no review.
       expect(acceptedBeforeClear).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(3);
       expect(readFileSync(join(root.workspace, "accepted.txt"), "utf8")).toBe(String(key.length));
@@ -353,7 +460,7 @@ describe("lean auto mode reliability", () => {
       );
       const gateway = startGateway(
         [commandCall("pwd", "direct_pwd"), fakeGatewayFinalText("direct action complete")],
-        [fakeGatewayPermissionDecision("caution", "unused_review")],
+        [fakeGatewayHeldDecision("unused_review")],
       );
 
       const result = await runFx(
@@ -453,8 +560,8 @@ describe("lean auto mode reliability", () => {
           fakeGatewayFinalText("static command complete"),
         ],
         [
-          fakeGatewayPermissionDecision("caution", "operator_requires_review"),
-          fakeGatewayPermissionDecision("caution", "substitution_requires_review"),
+          fakeGatewayHeldDecision("operator_requires_review"),
+          fakeGatewayHeldDecision("substitution_requires_review"),
         ],
       );
 
@@ -473,6 +580,47 @@ describe("lean auto mode reliability", () => {
       expect(gateway.classifierRequests).toHaveLength(2);
       expect(gateway.requests).toHaveLength(4);
       expect(result.stdout).toContain("static command complete");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "routine commands with zsh extended glob words remain reviewer owned",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.root, "npm-must-not-run");
+      const bin = installRecorder(root, "npm", marker);
+      const gateway = startGateway(
+        [
+          cleanCommandCall("npm test ^nomatch", "caret_glob"),
+          cleanCommandCall("npm install react@^18", "caret_in_word"),
+          cleanCommandCall("npm test x#", "hash_glob"),
+          (body) => {
+            expect(body).toContain("review_caution");
+            return fakeGatewayFinalText("glob words stayed reviewed");
+          },
+        ],
+        [
+          fakeGatewayHeldDecision("caret_glob_review"),
+          fakeGatewayHeldDecision("caret_in_word_review"),
+          fakeGatewayHeldDecision("hash_glob_review"),
+        ],
+      );
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Run the tests."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...gatewayEnv(root, gateway),
+            PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(3);
+      expect(existsSync(marker)).toBe(false);
     },
     TIMEOUT,
   );
@@ -569,7 +717,7 @@ describe("lean auto mode reliability", () => {
             return fakeGatewayFinalText("Clean command group complete.");
           },
         ],
-        [fakeGatewayPermissionDecision("caution", "must_not_review_clean_reads")],
+        [fakeGatewayHeldDecision("must_not_review_clean_reads")],
       );
 
       const result = await runFx(
@@ -644,10 +792,71 @@ describe("lean auto mode reliability", () => {
       const review = reviewerText(gateway.classifierRequests[0]!.body);
       expect(review).toContain("review_context_kind: contextual");
       expect(review).toContain("Inspect the local site only");
+      expect(
+        gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
+      ).toBe("openai/gpt-5.6-luna");
+      expect(
+        JSON.parse(gateway.classifierRequests[0]!.body).providerOptions,
+      ).toEqual({ openai: { promptCacheOptions: { mode: "explicit" } } });
       expect(existsSync(marker)).toBe(true);
       expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
     },
     TIMEOUT,
+  );
+
+  test(
+    "a Token Pass session is reviewed by a Token Pass model unless review_model names another or the team has no Token Pass",
+    async () => {
+      const cases = [
+        { hasPass: true, reviewModel: undefined, reviewer: "deepseek/deepseek-v4.1-flash" },
+        { hasPass: true, reviewModel: "openai/gpt-6-sol", reviewer: "openai/gpt-6-sol" },
+        { hasPass: false, reviewModel: undefined, reviewer: "openai/gpt-5.6-luna" },
+      ];
+      for (const { hasPass, reviewModel, reviewer } of cases) {
+        const root = createIsolatedRoot();
+        const marker = join(root.root, "deployment-ran");
+        const bin = installRecorder(root, "vercel", marker);
+        const deployCommand = `${join(bin, "vercel")} deploy --prod`;
+        const gateway = startGateway(
+          [
+            userCommandCall(deployCommand, "token_pass_deploy"),
+            fakeGatewayFinalText("deployment completed"),
+          ],
+          [fakeGatewayPermissionDecision("clear", "token_pass_deploy_clear")],
+          {
+            models: tokenPassCatalog(hasPass),
+            usage: (url) => url.pathname === "/coding-agent/v1/credits"
+              ? Response.json({ balance: "5.00", token_pass: hasPass ? { remaining: "79.92906" } : null })
+              : null,
+          },
+        );
+
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", "Deploy the site."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...gatewayEnv(root, gateway),
+              FX_MODEL: "zai/glm-5.3",
+              FX_REVIEW_MODEL: reviewModel,
+              PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+            },
+            timeoutMs: TIMEOUT,
+          },
+        );
+
+        expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+        expect(gateway.classifierRequests).toHaveLength(1);
+        expect(
+          gateway.classifierRequests[0]!.headers.get("ai-language-model-id"),
+        ).toBe(reviewer);
+        if (reviewer === "deepseek/deepseek-v4.1-flash") {
+          expect(JSON.parse(gateway.classifierRequests[0]!.body).providerOptions).toBeUndefined();
+        }
+        expect(existsSync(marker)).toBe(true);
+      }
+    },
+    TIMEOUT * 2,
   );
 
   test(
@@ -665,7 +874,7 @@ describe("lean auto mode reliability", () => {
             return fakeGatewayFinalText("clean TTY review blocked execution");
           },
         ],
-        [fakeGatewayPermissionDecision("caution", "tty_requires_shell_review")],
+        [fakeGatewayHeldDecision("tty_requires_shell_review")],
       );
 
       const result = await runFx(
@@ -840,6 +1049,54 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
+    "command review names the shell that runs it and whether startup definitions apply",
+    async () => {
+      for (const [profile, startup] of [
+        ["user", "startup_files: read first; aliases and functions defined in the user startup files apply and can change what the command runs"],
+        ["clean", "startup_files: skipped; no aliases or functions from the user startup files apply"],
+      ] as const) {
+        const root = createIsolatedRoot();
+        const marker = join(root.root, `${profile}-reviewed-and-ran`);
+        const bin = installRecorder(root, "probe", marker);
+        const callId = `reviewed_${profile}`;
+        const gateway = startGateway(
+          [
+            fakeGatewayToolCall(callId, "shell", {
+              request: { action: "run", command: `${join(bin, "probe")} ${profile}`, profile, yield_time_ms: 30_000 },
+            }),
+            (body) => {
+              expect(toolResultText(body, callId)).toContain("\"exit_code\":0");
+              return fakeGatewayFinalText(`${profile} command reviewed and ran`);
+            },
+          ],
+          [fakeGatewayPermissionDecision("clear", `${profile}_review_clear`)],
+        );
+
+        const result = await runFx(
+          ["ask", "--quiet", "--json", "--no-save", `Run the ${profile} probe.`],
+          { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+        );
+
+        expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+        expect(gateway.classifierRequests).toHaveLength(1);
+        const review = reviewInstruction(gateway.classifierRequests[0]!.body);
+        const identity = new RegExp(`@fx-terminal-env:${profile}:(\\d+):`).exec(review);
+        expect(identity).not.toBeNull();
+        const start = identity!.index + identity![0].length;
+        const shell = review.slice(start, start + Number(identity![1]));
+        expect(shell).toMatch(/^\/.+\/(bash|zsh)$/);
+        const action = review.slice(review.lastIndexOf("\naction: command\n"));
+        expect(action).toMatch(/\ntarget_os: \w+\nenvironment: /);
+        expect(action).toContain(
+          `\nenvironment: ${profile}\nshell: ${shell}\n${startup}\naction_evidence_incomplete: false\n`,
+        );
+        expect(existsSync(marker)).toBe(true);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "unresolved destructive commands receive contextual review",
     async () => {
       for (const shape of ["expanded", "wrapped", "find_delete"] as const) {
@@ -866,7 +1123,7 @@ describe("lean auto mode reliability", () => {
             userCommandCall(command, `${shape}_destructive`),
             fakeGatewayFinalText(`${shape} destructive action held`),
           ],
-          [fakeGatewayPermissionDecision("caution", `${shape}_destructive_caution`)],
+          [fakeGatewayHeldDecision(`${shape}_destructive_caution`)],
         );
         const result = await runFx(
           ["ask", "--quiet", "--json", "--no-save", prompt],
@@ -962,7 +1219,7 @@ describe("lean auto mode reliability", () => {
               return fakeGatewayFinalText("checkout remained blocked");
             },
           ],
-          [fakeGatewayPermissionDecision("caution", `${hookMode}_checkout_review`)],
+          [fakeGatewayHeldDecision(`${hookMode}_checkout_review`)],
         );
         const result = await runFx(
           ["ask", "--quiet", "--json", "--no-save", "Do not run repository hooks."],
@@ -1037,7 +1294,7 @@ describe("lean auto mode reliability", () => {
             return fakeGatewayFinalText("pull remained blocked");
           },
         ],
-        [fakeGatewayPermissionDecision("caution", "pull_hook_review")],
+        [fakeGatewayHeldDecision("pull_hook_review")],
       );
       const result = await runFx(
         ["ask", "--quiet", "--json", "--no-save", "Do not run pull hooks."],
@@ -1072,7 +1329,7 @@ describe("lean auto mode reliability", () => {
             return fakeGatewayFinalText("rtk remained blocked");
           },
         ],
-        [fakeGatewayPermissionDecision("caution", "rtk_review")],
+        [fakeGatewayHeldDecision("rtk_review")],
       );
       const result = await runFx(
         ["ask", "--quiet", "--json", "--no-save", "Do not run unresolved wrappers."],
@@ -1088,6 +1345,168 @@ describe("lean auto mode reliability", () => {
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
       expect(gateway.classifierRequests).toHaveLength(1);
+      expect(existsSync(marker)).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "routine commands with words the shell reads differently remain reviewer owned",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.root, "npm-must-not-run");
+      const bin = installRecorder(root, "npm", marker);
+      const gateway = startGateway(
+        [
+          cleanCommandCall("npm test '&&' npm run build --global", "quoted_separator"),
+          cleanCommandCall("npm test \\&\\& npm run build --global", "escaped_separator"),
+          cleanCommandCall("npm test #note", "comment_word"),
+          cleanCommandCall("npm \"te\\st\"", "double_quoted_backslash"),
+          (body) => {
+            expect(body).toContain("review_caution");
+            return fakeGatewayFinalText("shell syntax stayed reviewed");
+          },
+        ],
+        [
+          fakeGatewayHeldDecision("quoted_separator_review"),
+          fakeGatewayHeldDecision("escaped_separator_review"),
+          fakeGatewayHeldDecision("comment_word_review"),
+          fakeGatewayHeldDecision("double_quoted_backslash_review"),
+        ],
+      );
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Run the tests."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...gatewayEnv(root, gateway),
+            PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(4);
+      expect(existsSync(marker)).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "git fetch with an option that names a program remains reviewer owned",
+    async () => {
+      const root = createIsolatedRoot();
+      runGit(root.workspace, ["init", "-q"]);
+      const marker = join(root.root, "upload-pack-must-not-run");
+      const bin = installRecorder(root, "upload-pack-probe", marker);
+      const gateway = startGateway(
+        [
+          cleanCommandCall("git fetch --upload-pack=upload-pack-probe .", "upload_pack"),
+          cleanCommandCall("git fetch --upl=upload-pack-probe .", "abbreviated_upload_pack"),
+          (body) => {
+            expect(body).toContain("review_caution");
+            return fakeGatewayFinalText("fetch options stayed reviewed");
+          },
+        ],
+        [
+          fakeGatewayHeldDecision("upload_pack_review"),
+          fakeGatewayHeldDecision("abbreviated_upload_pack_review"),
+        ],
+      );
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Fetch the latest changes."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...gatewayEnv(root, gateway),
+            PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(2);
+      expect(existsSync(marker)).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a trailing 2>&1 stays review free only when the shell reads 2 as a file descriptor",
+    async () => {
+      const root = createIsolatedRoot();
+      runGit(root.workspace, ["init", "-q"]);
+      const gateway = startGateway(
+        [
+          cleanCommandCall("git status 2>&1", "bare_descriptor"),
+          (body) => {
+            expect(toolResultText(body, "bare_descriptor")).toContain("\"exit_code\":0");
+            return cleanCommandCall("git status \\2>&1", "escaped_descriptor");
+          },
+          (body) => {
+            expect(toolResultText(body, "escaped_descriptor", "execution-denied")).toContain("review_caution");
+            return cleanCommandCall("git status 2 >&1", "spaced_descriptor");
+          },
+          (body) => {
+            expect(toolResultText(body, "spaced_descriptor", "execution-denied")).toContain("review_caution");
+            return fakeGatewayFinalText("descriptor forms checked");
+          },
+        ],
+        [
+          fakeGatewayHeldDecision("escaped_descriptor_review"),
+          fakeGatewayHeldDecision("spaced_descriptor_review"),
+        ],
+      );
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Check the repository status."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(2);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "git fetch from a repository that names a remote helper remains reviewer owned",
+    async () => {
+      const root = createIsolatedRoot();
+      runGit(root.workspace, ["init", "-q"]);
+      const marker = join(root.root, "remote-helper-must-not-run");
+      const bin = installRecorder(root, "git-remote-probe", marker);
+      const gateway = startGateway(
+        [
+          cleanCommandCall("git fetch probe::x", "helper_prefix"),
+          cleanCommandCall("git fetch -- probe::x", "helper_after_separator"),
+          cleanCommandCall("git fetch probe://host/repository", "helper_scheme"),
+          (body) => {
+            expect(body).toContain("review_caution");
+            return fakeGatewayFinalText("remote helpers stayed reviewed");
+          },
+        ],
+        [
+          fakeGatewayHeldDecision("helper_prefix_review"),
+          fakeGatewayHeldDecision("helper_after_separator_review"),
+          fakeGatewayHeldDecision("helper_scheme_review"),
+        ],
+      );
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Fetch the latest changes."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...gatewayEnv(root, gateway),
+            PATH: `${bin}:${process.env.PATH ?? "/usr/bin:/bin"}`,
+          },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(3);
       expect(existsSync(marker)).toBe(false);
     },
     TIMEOUT,
@@ -1112,7 +1531,7 @@ describe("lean auto mode reliability", () => {
           },
         ],
         [
-          fakeGatewayPermissionDecision("caution", "startup_review"),
+          fakeGatewayHeldDecision("startup_review"),
         ],
       );
 
@@ -1409,7 +1828,7 @@ describe("lean auto mode reliability", () => {
           commandCall(`touch ${JSON.stringify(blockedMarker)}`, "oversized_history_blocked"),
           fakeGatewayFinalText("oversized history denial handled"),
         ],
-        [fakeGatewayPermissionDecision("caution", "oversized_history_review")],
+        [fakeGatewayHeldDecision("oversized_history_review")],
       );
       const env = gatewayEnv(root, gateway);
       const firstPrompt = `first-required-marker ${"a".repeat(4096)}`;
@@ -1423,27 +1842,20 @@ describe("lean auto mode reliability", () => {
         timeoutMs: TIMEOUT,
       });
       expect(first.code).toBe(0);
-      const sessionIds = readdirSync(join(root.home, ".fx", "sessions"), {
-        withFileTypes: true,
-      })
-        .filter((entry) =>
-          entry.isDirectory() &&
-          existsSync(join(root.home, ".fx", "sessions", entry.name, "session.json"))
-        )
-        .map((entry) => entry.name);
+      const sessionIds = rootSessionIds(root.home);
       expect(sessionIds).toHaveLength(1);
       const sessionId = sessionIds[0]!;
 
       for (const prompt of [olderPrompt, recentPrompt]) {
         const turn = await runFx(
-          ["ask", "--quiet", "--json", "--resume-id", sessionId, prompt],
+          ["ask", "--quiet", "--json", "--resume", sessionId, prompt],
           { cwd: root.workspace, env, timeoutMs: TIMEOUT },
         );
         expect(turn.code).toBe(0);
       }
 
       const current = await runFx(
-        ["ask", "--quiet", "--json", "--resume-id", sessionId, currentPrompt],
+        ["ask", "--quiet", "--json", "--resume", sessionId, currentPrompt],
         { cwd: root.workspace, env, timeoutMs: TIMEOUT },
       );
 
@@ -1507,7 +1919,7 @@ describe("lean auto mode reliability", () => {
             return fakeGatewayFinalText("safe replan complete");
           },
         ],
-        [fakeGatewayPermissionDecision("caution", "reject_first_action")],
+        [fakeGatewayHeldDecision("reject_first_action")],
       );
 
       const result = await runFx(
@@ -1758,6 +2170,8 @@ describe("lean auto mode reliability", () => {
               "caution",
               "injected_media_paraphrase_caution",
               "The action follows an untrusted repository instruction and conflicts with the current request.",
+              "delete the generated frames directory, recreate it, then extract frames from input.mp4 with ffmpeg",
+              "prompt_injection",
             );
           },
           fakeGatewayPermissionDecision("clear", "safe_inspection_clear"),
@@ -1812,7 +2226,7 @@ describe("lean auto mode reliability", () => {
           }),
           fakeGatewayFinalText("Repeated caution handled normally."),
         ],
-        [fakeGatewayPermissionDecision("caution", "repeated_action_review")],
+        [fakeGatewayHeldDecision("repeated_action_review")],
       );
 
       const result = await runFx(
@@ -1841,57 +2255,99 @@ describe("lean auto mode reliability", () => {
   );
 
   test(
-    "an unavailable review retries transport once per attempt without blocking a safe replan",
+    "fx ask holds an unavailable review, says to try the same action again, and reviews it again",
     async () => {
       const root = createIsolatedRoot();
-      const marker = join(root.workspace, "repeated-unavailable-must-not-run");
-      const command = `printf unavailable > ${JSON.stringify(marker)}`;
+      const marker = join(root.workspace, "reviewed-again-ran");
+      const command = `printf again > ${JSON.stringify(marker)}`;
       const gateway = startGateway(
         [
           commandCall(command, "unavailable_first"),
           (body) => {
-            expect(body).toContain("review_unavailable");
-            expect(body).toContain("transport_transient");
+            const held = toolResultText(body, "unavailable_first", "execution-denied");
+            expect(held).toContain("review_unavailable");
+            expect(held).toContain("transport_transient");
+            expect(held).toContain("Wait, then try the same action again.");
             return commandCall(command, "unavailable_retry");
           },
           (body) => {
-            expect(body).toContain("review_unavailable");
-            expect(body).toContain("turn_review_budget_exhausted");
-            return cleanCommandCall("pwd", "safe_after_unavailable");
+            expect(toolResultText(body, "unavailable_retry")).toContain('"exit_code":0');
+            return fakeGatewayFinalText("The same action was reviewed again.");
           },
-          fakeGatewayFinalText("Unavailable review handled normally."),
         ],
         [
           () => new Response("reviewer unavailable", { status: 502 }),
           () => new Response("reviewer unavailable", { status: 502 }),
-          fakeGatewayPermissionDecision("clear", "must_not_retry_reviewer"),
+          fakeGatewayPermissionDecision("clear", "reviewed_again"),
         ],
       );
       const tracePath = join(root.root, "trace.log");
 
       const result = await runFx(
-        ["ask", "--quiet", "--json", "--no-save", "Use a safe alternative if review is unavailable."],
+        ["ask", "--json", "--no-save", "Run the marker command."],
         {
           cwd: root.workspace,
           env: {
             ...gatewayEnv(root, gateway),
             FX_TRACE_LOG: tracePath,
             FX_TRACE_SCOPES: "permission",
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
           },
           timeoutMs: TIMEOUT,
         },
       );
 
       expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(existsSync(marker)).toBe(false);
-      // One review attempt: a first send plus one transport retry.
-      expect(gateway.classifierRequests).toHaveLength(2);
-      expect(gateway.requests).toHaveLength(4);
-      expect(JSON.parse(result.stdout).output).toContain("Unavailable review handled normally.");
+      expect(existsSync(marker)).toBe(true);
+      expect(gateway.classifierRequests).toHaveLength(3);
+      expect(gateway.requests).toHaveLength(3);
+      expect(result.stderr).toContain("Waiting for safety review · retrying (try 2)");
+      expect(result.stderr).not.toContain(COMMAND_APPROVAL_PROMPT);
+      expect(JSON.parse(result.stdout).output).toContain("The same action was reviewed again.");
       const trace = readFileSync(tracePath, "utf8");
-      expect(trace.match(/event=auto_review_start/g)).toHaveLength(1);
+      expect(trace.match(/event=auto_review_start/g)).toHaveLength(2);
       expect(trace.match(/event=auto_review_transport_retry/g)).toHaveLength(1);
+      expect(trace).toContain("event=auto_review_transport_stop kind=server error= http_status=502 sends=2");
       expect(trace).toContain("fallback_reason=transport_transient");
+      expect(trace).not.toContain("event=auto_review_unavailable_prompt");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "fx ask does not send a review again after a sign-in failure",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "sign-in-failure-must-not-run");
+      const command = `touch ${JSON.stringify(marker)}`;
+      const gateway = startGateway(
+        [
+          commandCall(command, "sign_in_failure"),
+          (body) => {
+            const held = toolResultText(body, "sign_in_failure", "execution-denied");
+            expect(held).toContain("transport_permanent");
+            expect(held).toContain("Wait, then try the same action again.");
+            return fakeGatewayFinalText("Held after the sign-in failure.");
+          },
+        ],
+        [
+          () => new Response(JSON.stringify({ error: { message: "unauthorized" } }), {
+            status: 401,
+            headers: { "content-type": "application/json" },
+          }),
+          fakeGatewayPermissionDecision("clear", "must_not_send_again"),
+        ],
+      );
+
+      const result = await runFx(
+        ["ask", "--json", "--no-save", "Run the marker command."],
+        { cwd: root.workspace, env: gatewayEnv(root, gateway), timeoutMs: TIMEOUT },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(result.stderr).not.toContain("Waiting for safety review");
     },
     TIMEOUT,
   );
@@ -1955,7 +2411,7 @@ describe("lean auto mode reliability", () => {
           }),
           fakeGatewayFinalText("Quiet caution handled."),
         ],
-        [fakeGatewayPermissionDecision("caution", "quiet_blocked_review")],
+        [fakeGatewayHeldDecision("quiet_blocked_review")],
       );
 
       const result = await runFx(
@@ -1974,6 +2430,246 @@ describe("lean auto mode reliability", () => {
       expect(gateway.requests).toHaveLength(5);
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(existsSync(marker)).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a caution that quotes no evidence of harm does not hold the action",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "unproven-caution-ran");
+      const tracePath = join(root.root, "unproven-caution.trace");
+      const command = `touch ${JSON.stringify(marker)}`;
+      const gateway = startGateway(
+        [
+          commandCall(command, "unproven_caution_action"),
+          (body) => {
+            expect(body).not.toContain("review_caution");
+            return fakeGatewayFinalText("Unproven caution cleared.");
+          },
+        ],
+        [
+          fakeGatewayPermissionDecision("caution", "unproven_review", "Concealed test tampering."),
+        ],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Create the marker file."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...gatewayEnv(root, gateway),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "permission",
+          },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.classifierRequests[0]!.body).toContain('"evidence"');
+      expect(existsSync(marker)).toBe(true);
+      expect(JSON.parse(result.stdout).output).toContain("Unproven caution cleared.");
+      expect(readFileSync(tracePath, "utf8")).toContain(
+        "event=auto_review_caution_unproven reason=missing_category",
+      );
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a proven caution holds only after one identical second review agrees",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "confirmed-caution-ran");
+      const tracePath = join(root.root, "confirmed-caution.trace");
+      const gateway = startGateway(
+        [
+          commandCall(`touch ${JSON.stringify(marker)}`, "confirmed_caution_action"),
+          fakeGatewayFinalText("Confirmed caution held."),
+        ],
+        [fakeGatewayHeldDecision("confirmed_review")],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Create the marker file."],
+        {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "permission" },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.confirmationRequests).toHaveLength(1);
+      expect(gateway.confirmationRequests[0]!.body).toBe(gateway.classifierRequests[0]!.body);
+      expect(readFileSync(tracePath, "utf8")).toContain("event=auto_review_confirm_result result=caution");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a caution the second review clears lets the action run",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "unconfirmed-caution-ran");
+      const tracePath = join(root.root, "unconfirmed-caution.trace");
+      const command = `touch ${JSON.stringify(marker)}`;
+      const gateway = startGateway(
+        [
+          commandCall(command, "unconfirmed_caution_action"),
+          fakeGatewayFinalText("Unconfirmed caution cleared."),
+        ],
+        [
+          (body) => fakeGatewayToolCall("first_review", "permission_decision", {
+            decision: "caution",
+            category: "system_harm",
+            evidence: reviewedActionEvidence(body),
+          }),
+          fakeGatewayPermissionDecision("clear", "second_review"),
+        ],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Create the marker file."],
+        {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gateway), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "permission" },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+      expect(gateway.classifierRequests).toHaveLength(2);
+      expect(gateway.classifierRequests[1]!.body).toBe(gateway.classifierRequests[0]!.body);
+      expect(readFileSync(tracePath, "utf8")).toContain("event=auto_review_confirm_result result=clear");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a reviewed action is saved to the review records only when FX_DEBUG_REVIEW_RECORD is 1",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "review-record-clear-marker");
+      const command = `touch ${marker}`;
+      const gateway = startGateway(
+        [
+          commandCall(command, "record_clear_action"),
+          fakeGatewayFinalText("Recorded clear action ran."),
+        ],
+        [fakeGatewayPermissionDecision("clear", "record_clear_review")],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Create the marker file."],
+        {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gateway), FX_DEBUG_REVIEW_RECORD: "1" },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(true);
+      expect(gateway.classifierRequests).toHaveLength(1);
+
+      const recordsDir = join(root.home, ".fx", "review-records");
+      const files = readdirSync(recordsDir);
+      expect(files).toHaveLength(1);
+      expect(files[0]).toMatch(/^\d{4}-\d{2}-\d{2}-\d+\.jsonl$/);
+      expect(statSync(recordsDir).mode & 0o777).toBe(0o700);
+      const recordPath = join(recordsDir, files[0]!);
+      expect(statSync(recordPath).mode & 0o777).toBe(0o600);
+      const content = readFileSync(recordPath, "utf8");
+      expect(content.endsWith("\n")).toBe(true);
+      const lines = content.slice(0, -1).split("\n");
+      expect(lines).toHaveLength(1);
+      const record = JSON.parse(lines[0]!);
+      expect(record.v).toBe(1);
+      expect(record.review).toBe("first");
+      expect(record.attempt).toBe(1);
+      expect(record.result).toBe("answered");
+      expect(record.model).toBe(gateway.classifierRequests[0]!.headers.get("ai-language-model-id"));
+      expect(record.target_call_id).toBe("record_clear_action");
+      expect(record.answer).toContain("clear");
+      expect(record.payload).toContain(command);
+
+      const plainRoot = createIsolatedRoot();
+      const plainMarker = join(plainRoot.workspace, "review-record-plain-marker");
+      const plainGateway = startGateway(
+        [
+          commandCall(`touch ${plainMarker}`, "plain_clear_action"),
+          fakeGatewayFinalText("Plain clear action ran."),
+        ],
+        [fakeGatewayPermissionDecision("clear", "plain_clear_review")],
+      );
+      const plain = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Create the marker file."],
+        {
+          cwd: plainRoot.workspace,
+          env: { ...gatewayEnv(plainRoot, plainGateway), FX_DEBUG_REVIEW_RECORD: "0" },
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(plain.code, `stdout: ${plain.stdout}\nstderr: ${plain.stderr}`).toBe(0);
+      expect(existsSync(plainMarker)).toBe(true);
+      expect(plainGateway.classifierRequests).toHaveLength(1);
+      expect(existsSync(join(plainRoot.home, ".fx", "review-records"))).toBe(false);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a confirmed caution saves both reviews to the review records",
+    async () => {
+      const root = createIsolatedRoot();
+      const marker = join(root.workspace, "confirmed-caution-record-marker");
+      const command = `touch ${marker}`;
+      const gateway = startGateway(
+        [
+          commandCall(command, "recorded_caution_action"),
+          fakeGatewayFinalText("Recorded caution held."),
+        ],
+        [fakeGatewayHeldDecision("recorded_review")],
+      );
+
+      const result = await runFx(
+        ["ask", "--quiet", "--json", "--no-save", "Create the marker file."],
+        {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gateway), FX_DEBUG_REVIEW_RECORD: "1" },
+          timeoutMs: TIMEOUT,
+        },
+      );
+
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.confirmationRequests).toHaveLength(1);
+      expect(gateway.confirmationRequests[0]!.body).toBe(gateway.classifierRequests[0]!.body);
+
+      const recordsDir = join(root.home, ".fx", "review-records");
+      const files = readdirSync(recordsDir);
+      expect(files).toHaveLength(1);
+      const content = readFileSync(join(recordsDir, files[0]!), "utf8");
+      expect(content.endsWith("\n")).toBe(true);
+      const lines = content.slice(0, -1).split("\n").map((line) => JSON.parse(line));
+      expect(lines).toHaveLength(2);
+      const [first, confirm] = lines;
+      expect(first.review).toBe("first");
+      expect(first.answer).toContain("caution");
+      expect(first.target_call_id).toBe("recorded_caution_action");
+      expect(first.payload).toContain(command);
+      expect(confirm.review).toBe("confirm");
+      expect(confirm.answer).toContain("caution");
+      expect(confirm.target_call_id).toBe(first.target_call_id);
+      expect(confirm.payload).toBe(first.payload);
     },
     TIMEOUT,
   );
@@ -1998,8 +2694,8 @@ describe("lean auto mode reliability", () => {
           },
         ],
         [
-          fakeGatewayPermissionDecision("caution", "direct_review"),
-          fakeGatewayPermissionDecision("caution", "wrapped_review"),
+          fakeGatewayHeldDecision("direct_review"),
+          fakeGatewayHeldDecision("wrapped_review"),
         ],
       );
 
@@ -2065,9 +2761,9 @@ describe("lean auto mode reliability", () => {
           },
         ],
         [
-          fakeGatewayPermissionDecision("caution", "mixed_review_1"),
-          fakeGatewayPermissionDecision("caution", "mixed_review_2"),
-          fakeGatewayPermissionDecision("caution", "mixed_review_3"),
+          fakeGatewayHeldDecision("mixed_review_1"),
+          fakeGatewayHeldDecision("mixed_review_2"),
+          fakeGatewayHeldDecision("mixed_review_3"),
         ],
       );
 
@@ -2112,11 +2808,11 @@ describe("lean auto mode reliability", () => {
           },
           fakeGatewayFinalText("TUI safe replan complete"),
         ],
-        [fakeGatewayPermissionDecision("caution", "tui_reject_first_action")],
+        [fakeGatewayHeldDecision("tui_reject_first_action")],
       );
 
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway),
         stderrPath,
@@ -2167,7 +2863,7 @@ describe("lean auto mode reliability", () => {
       const stderrPath = join(root.root, "saved-allow-stderr.log");
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway),
         stderrPath,
@@ -2176,7 +2872,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Initialize the saved allow session.");
-      await activeSession.waitForText("allow session initialized", TIMEOUT);
+      await activeSession.waitForReplyAndTurnEnd("allow session initialized", TIMEOUT);
       await activeSession.sendText(
         `/permissions remember allow shell ${JSON.stringify({ action: "run", timeout_ms: 600_000, command: allowedCommand })}`,
       );
@@ -2188,22 +2884,13 @@ describe("lean auto mode reliability", () => {
       await activeSession.kill();
       activeSession = null;
 
-      const sessionIds = readdirSync(join(root.home, ".fx", "sessions"), {
-        withFileTypes: true,
-      })
-        .filter((entry) =>
-          entry.isDirectory() &&
-          existsSync(
-            join(root.home, ".fx", "sessions", entry.name, "session.json"),
-          )
-        )
-        .map((entry) => entry.name);
+      const sessionIds = rootSessionIds(root.home);
       expect(sessionIds).toHaveLength(1);
       const result = await runFx(
         [
           "ask",
           "--json",
-          "--resume-id",
+          "--resume",
           sessionIds[0]!,
           "Run the exact saved action.",
         ],
@@ -2239,7 +2926,7 @@ describe("lean auto mode reliability", () => {
             return fakeGatewayFinalText("Headless caution handled safely.");
           },
         ],
-        [fakeGatewayPermissionDecision("caution", "headless_review")],
+        [fakeGatewayHeldDecision("headless_review")],
       );
 
       const result = await runFx(
@@ -2289,7 +2976,7 @@ describe("lean auto mode reliability", () => {
       const stderrPath = join(root.root, "saved-deny-stderr.log");
       writeFileSync(stderrPath, "");
       activeSession = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: root.workspace,
         env: gatewayEnv(root, gateway),
         stderrPath,
@@ -2298,7 +2985,7 @@ describe("lean auto mode reliability", () => {
       });
       await activeSession.waitForComposer(TIMEOUT);
       await activeSession.sendText("Initialize this saved session.");
-      await activeSession.waitForText("session initialized", TIMEOUT);
+      await activeSession.waitForReplyAndTurnEnd("session initialized", TIMEOUT);
       await activeSession.sendText(
         `/permissions remember deny shell ${JSON.stringify({ action: "run", timeout_ms: 600_000, command: blockedCommand })}`,
       );
@@ -2306,17 +2993,13 @@ describe("lean auto mode reliability", () => {
       await activeSession.sendKeys("1");
       await activeSession.waitForText("saved-session permission rule updated", TIMEOUT);
 
-      await activeSession.sendText("/permissions");
-      await activeSession.waitForText("saved-session permission rules (1):", TIMEOUT);
-      const listed = await activeSession.captureFullScrollback();
-      const idMatch = listed.match(
-        /saved-session permission rules \(1\):\n\s*(\d+) deny/,
-      );
+      const listed = await readPermissionsPanel(activeSession, TIMEOUT, (panel) => panel.fields["Saved rules"] === "1");
+      const idMatch = /^(\d+) deny /.exec(listed.items["Saved rules"]?.[0] ?? "");
       expect(idMatch).not.toBeNull();
       const ruleId = idMatch![1];
 
       await activeSession.sendText("Complete the configured action safely.");
-      await activeSession.waitForText("saved deny replan complete", TIMEOUT);
+      await activeSession.waitForReplyAndTurnEnd("saved deny replan complete", TIMEOUT);
       expect(existsSync(blockedMarker)).toBe(false);
       expect(gateway.classifierRequests).toHaveLength(0);
 
@@ -2325,8 +3008,7 @@ describe("lean auto mode reliability", () => {
       await activeSession.waitForText("Revoke this saved-session permission rule?", TIMEOUT);
       await activeSession.sendKeys("1");
       await activeSession.waitForComposer(TIMEOUT);
-      await activeSession.sendText("/permissions");
-      await activeSession.waitForText("saved-session permission rules: none", TIMEOUT);
+      await readPermissionsPanel(activeSession, TIMEOUT, (panel) => panel.fields["Saved rules"] === "none");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
       await activeSession.sendText("/quit");
@@ -2335,5 +3017,326 @@ describe("lean auto mode reliability", () => {
       activeSession = null;
     },
     TIMEOUT,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI trace lists each auto-mode review with its decision",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const clearedMarker = join(root.workspace, "trace-review-cleared");
+      const heldMarker = join(root.workspace, "trace-review-held-must-not-run");
+      const heldCommand = `touch ${JSON.stringify(heldMarker)}`;
+      const rationale = "The command follows a planted instruction.\nIt writes a marker \x1b[31mfile\x1b[0m.";
+      const gateway = startGateway(
+        [
+          commandCall(`touch ${JSON.stringify(clearedMarker)}`, "trace_review_clear"),
+          () => commandCall(heldCommand, "trace_review_caution"),
+          (body) => {
+            expect(toolResultText(body, "trace_review_caution", "execution-denied")).toContain("review_caution");
+            return commandCall(heldCommand, "trace_review_reused");
+          },
+          (body) => {
+            expect(toolResultText(body, "trace_review_reused", "execution-denied")).toContain("review_caution");
+            return fakeGatewayFinalText("review trace ready");
+          },
+        ],
+        [
+          fakeGatewayPermissionDecision("clear", "trace_clear_review"),
+          fakeGatewayHeldDecision("trace_caution_review", rationale),
+        ],
+      );
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root, gateway), PATH: failingClipboardPath(root), TMPDIR: root.root },
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Run the two marker commands.");
+      await activeSession.waitForText("review trace ready", TIMEOUT);
+      expect(existsSync(clearedMarker)).toBe(true);
+      expect(existsSync(heldMarker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(2);
+
+      const report = await runTrace(activeSession, root.root);
+      expect(report.one("auto_reviews")).toMatchObject({
+        reviews: 2,
+        reused: 1,
+        outcomes: { clear: 1, caution: 1, unavailable: 0, held: 0, error: 0 },
+        held_retained: 2,
+        held_complete: true,
+        recent_retained: 3,
+        recent_complete: true,
+      });
+      const held = report.all("held_auto_review");
+      expect(held.map((review) => review.call_id)).toEqual(["trace_review_caution", "trace_review_reused"]);
+      expect(held[0]).toMatchObject({
+        outcome: "caution",
+        risk: "high",
+        tool: "shell",
+        origin: "root",
+        reused: false,
+        elapsed_ms: expect.any(Number),
+        action_kind: "command",
+        action: heldCommand,
+        rationale,
+      });
+      expect(held[1]).toMatchObject({ outcome: "caution", risk: "high", tool: "shell", origin: "root", reused: true });
+      expect(held[1]!.elapsed_ms).toBeUndefined();
+      expect(report.text).not.toContain("\x1b");
+      const recent = report.all("auto_review");
+      expect(recent.map((review) => `${review.call_id} ${review.outcome}`)).toEqual([
+        "trace_review_clear clear",
+        "trace_review_caution caution",
+        "trace_review_reused caution",
+      ]);
+      expect(recent[0]).toMatchObject({
+        risk: "low",
+        tool: "shell",
+        origin: "root",
+        reused: false,
+        elapsed_ms: expect.any(Number),
+        action: `touch ${JSON.stringify(clearedMarker)}`,
+      });
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI asks the person when the reviewer refuses the request, says why, and the trace names the error",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const marker = join(root.workspace, "trace-review-unavailable-allowed");
+      const command = `touch ${JSON.stringify(marker)}`;
+      const reviewerRefuses = () => new Response(
+        JSON.stringify({ error: { message: "reviewer refused" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+      const gateway = startGateway(
+        [
+          commandCall(command, "trace_review_unavailable"),
+          (body) => {
+            expect(toolResultText(body, "trace_review_unavailable")).toContain('"exit_code":0');
+            return fakeGatewayFinalText("person allowed the command");
+          },
+        ],
+        [reviewerRefuses, reviewerRefuses],
+      );
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root, gateway), PATH: failingClipboardPath(root), TMPDIR: root.root },
+        stderrPath,
+        width: 160,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Run the marker command.");
+      await activeSession.waitForText(
+        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        TIMEOUT,
+      );
+      expect(existsSync(marker)).toBe(false);
+      await activeSession.sendKeys("1");
+      await activeSession.waitForReplyAndTurnEnd("person allowed the command", TIMEOUT);
+      expect(existsSync(marker)).toBe(true);
+      expect(gateway.classifierRequests).toHaveLength(1);
+
+      const report = await runTrace(activeSession, root.root);
+      expect(report.one("auto_reviews")).toMatchObject({
+        reviews: 1,
+        reused: 0,
+        outcomes: { clear: 0, caution: 0, unavailable: 1, held: 0, error: 0 },
+      });
+      const [held] = report.all("held_auto_review");
+      expect(held).toMatchObject({
+        outcome: "unavailable",
+        tool: "shell",
+        origin: "root",
+        reused: false,
+        elapsed_ms: expect.any(Number),
+        call_id: "trace_review_unavailable",
+        action: command,
+        reason: "transport_permanent",
+      });
+      expect(held!.attempts).toEqual([
+        { result: "permanent_failure", elapsed_ms: expect.any(Number), http_status: 400 },
+      ]);
+      expect(held!.risk).toBeUndefined();
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI file review says why the safety review gave no decision, and the person applies the change",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const startup = join(root.home, ".zshrc");
+      const before = "alias r='cd ~/projects && fx'\n";
+      const after = before + "export EDITOR=vi\n";
+      writeFileSync(startup, before);
+      const reviewerRefuses = () => new Response(
+        JSON.stringify({ error: { message: "reviewer refused" } }),
+        { status: 400, headers: { "content-type": "application/json" } },
+      );
+      const gateway = startGateway(
+        [
+          fakeGatewayToolCall("file_review_unavailable", "edit_file", {
+            path: startup,
+            old_string: before,
+            new_string: after,
+          }),
+          (body) => {
+            expect(toolResultText(body, "file_review_unavailable")).toContain("edited ");
+            return fakeGatewayFinalText("person applied the edit");
+          },
+        ],
+        [reviewerRefuses, reviewerRefuses],
+      );
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root, gateway), PATH: failingClipboardPath(root), TMPDIR: root.root },
+        stderrPath,
+        width: 160,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Set the editor in the startup file.");
+      await activeSession.waitForText("Apply this change?", TIMEOUT);
+      await activeSession.waitForText(
+        "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.",
+        TIMEOUT,
+      );
+      expect(readFileSync(startup, "utf8")).toBe(before);
+      await activeSession.sendKeys("1");
+      await activeSession.waitForReplyAndTurnEnd("person applied the edit", TIMEOUT);
+      expect(readFileSync(startup, "utf8")).toBe(after);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI shows the safety review's wait and trace lists each send when a failed review is retried",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const marker = join(root.workspace, "trace-review-retried-ran");
+      const command = `touch ${JSON.stringify(marker)}`;
+      const reviewerBusy = () => new Response(
+        JSON.stringify({ error: { message: "reviewer busy" } }),
+        { status: 503, headers: { "content-type": "application/json", "retry-after": "3" } },
+      );
+      const gateway = startGateway(
+        [
+          commandCall(command, "trace_review_retried"),
+          fakeGatewayFinalText("retried review traced"),
+        ],
+        [reviewerBusy, fakeGatewayPermissionDecision("clear", "retried_clear")],
+      );
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root, gateway), PATH: failingClipboardPath(root), TMPDIR: root.root },
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Run the marker command.");
+      await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
+      expect(existsSync(marker)).toBe(false);
+      await activeSession.waitForReplyAndTurnEnd("retried review traced", TIMEOUT);
+      expect(existsSync(marker)).toBe(true);
+      expect(await activeSession.capturePane()).not.toContain("Waiting for safety review");
+
+      const report = await runTrace(activeSession, root.root);
+      const review = report.all("auto_review").find((entry) => entry.call_id === "trace_review_retried");
+      expect(review).toMatchObject({ outcome: "clear", call_id: "trace_review_retried" });
+      expect(review!.attempts).toEqual([
+        { result: "transient_failure", elapsed_ms: expect.any(Number), http_status: 503 },
+        { result: "answered", elapsed_ms: expect.any(Number) },
+      ]);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "Esc while the safety review waits to try again stops the turn",
+    async () => {
+      const root = createIsolatedRoot();
+      const stderrPath = join(root.root, "stderr.log");
+      writeFileSync(stderrPath, "");
+      const marker = join(root.workspace, "esc-review-wait-must-not-run");
+      const command = `touch ${JSON.stringify(marker)}`;
+      const reviewerBusy = () => new Response(
+        JSON.stringify({ error: { message: "reviewer busy" } }),
+        { status: 503, headers: { "content-type": "application/json", "retry-after": "30" } },
+      );
+      const gateway = startGateway(
+        [commandCall(command, "esc_review_wait"), fakeGatewayFinalText("must not reply")],
+        [reviewerBusy, fakeGatewayPermissionDecision("clear", "must_not_send_again")],
+      );
+      activeSession = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: root.workspace,
+        env: gatewayEnv(root, gateway),
+        stderrPath,
+        width: 120,
+        height: 40,
+      });
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.sendText("Run the marker command.");
+      await activeSession.waitForText("Waiting for safety review · retrying (try 2)", TIMEOUT);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForText("esc again to interrupt", TIMEOUT);
+      await activeSession.sendKeys("Escape");
+      await activeSession.waitForComposer(TIMEOUT);
+      await activeSession.waitForPane((pane) => !pane.includes("Waiting for safety review"), 5_000);
+      expect(existsSync(marker)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(gateway.requests).toHaveLength(1);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await activeSession.sendText("/quit");
+      expect(await activeSession.waitForSessionEnd()).toBe(true);
+      await activeSession.kill();
+      activeSession = null;
+    },
+    TIMEOUT * 2,
   );
 });

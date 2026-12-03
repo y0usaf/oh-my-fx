@@ -1,17 +1,20 @@
-// In-memory ring buffer of recent gateway HTTP calls. Used by /trace
-// to surface latency / error patterns without forcing a persistent trace
-// log. Process-wide and lock-protected: callers do not need to plumb the
-// buffer through their context.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const types = @import("../shared/types.zig");
 
 pub const max_model_len: usize = 64;
 pub const max_error_len: usize = 48;
 pub const max_stop_reason_len: usize = 48;
 pub const max_gateway_schema_diagnostic_len: usize = 160;
 pub const max_gateway_request_shape_len: usize = 512;
+pub const max_gateway_error_message_len: usize = 200;
+pub const max_generation_id_len: usize = types.model_call_text_max_bytes;
+pub const max_served_by_len: usize = types.model_call_text_max_bytes;
+pub const max_effort_len: usize = types.ReasoningEffort.max_name_bytes;
+pub const max_provider_len: usize = 64;
 pub const ring_capacity: usize = 32;
+pub const failure_ring_capacity: usize = 32;
 
 pub const NetworkCallKind = enum {
     gateway,
@@ -27,6 +30,9 @@ pub const NetworkCall = struct {
     response_bytes: u32 = 0,
     input_tokens: u32 = 0,
     output_tokens: u32 = 0,
+    cache_read_tokens: ?u32 = null,
+    cache_write_tokens: ?u32 = null,
+    first_output_ms: ?u32 = null,
     is_web_search: bool = false,
     web_search_requests: u32 = 0,
     turn_id: u64 = 0,
@@ -38,10 +44,22 @@ pub const NetworkCall = struct {
     error_len: u8 = 0,
     stop_reason_buf: [max_stop_reason_len]u8 = @splat(0),
     stop_reason_len: u8 = 0,
+    provider_stop_reason_buf: [max_stop_reason_len]u8 = @splat(0),
+    provider_stop_reason_len: u8 = 0,
     gateway_schema_diagnostic_buf: [max_gateway_schema_diagnostic_len]u8 = @splat(0),
     gateway_schema_diagnostic_len: u16 = 0,
     gateway_request_shape_buf: [max_gateway_request_shape_len]u8 = @splat(0),
     gateway_request_shape_len: u16 = 0,
+    gateway_error_message_buf: [max_gateway_error_message_len]u8 = @splat(0),
+    gateway_error_message_len: u16 = 0,
+    generation_id_buf: [max_generation_id_len]u8 = @splat(0),
+    generation_id_len: u16 = 0,
+    served_by_buf: [max_served_by_len]u8 = @splat(0),
+    served_by_len: u16 = 0,
+    effort_buf: [max_effort_len]u8 = @splat(0),
+    effort_len: u8 = 0,
+    provider_buf: [max_provider_len]u8 = @splat(0),
+    provider_len: u8 = 0,
 
     pub fn model(self: *const NetworkCall) []const u8 {
         return self.model_buf[0..self.model_len];
@@ -55,6 +73,10 @@ pub const NetworkCall = struct {
         return self.stop_reason_buf[0..self.stop_reason_len];
     }
 
+    pub fn providerStopReason(self: *const NetworkCall) []const u8 {
+        return self.provider_stop_reason_buf[0..self.provider_stop_reason_len];
+    }
+
     pub fn gatewaySchemaDiagnostic(self: *const NetworkCall) []const u8 {
         return self.gateway_schema_diagnostic_buf[0..self.gateway_schema_diagnostic_len];
     }
@@ -63,64 +85,125 @@ pub const NetworkCall = struct {
         return self.gateway_request_shape_buf[0..self.gateway_request_shape_len];
     }
 
+    pub fn gatewayErrorMessage(self: *const NetworkCall) []const u8 {
+        return self.gateway_error_message_buf[0..self.gateway_error_message_len];
+    }
+
+    pub fn generationId(self: *const NetworkCall) []const u8 {
+        return self.generation_id_buf[0..self.generation_id_len];
+    }
+
+    pub fn servedBy(self: *const NetworkCall) []const u8 {
+        return self.served_by_buf[0..self.served_by_len];
+    }
+
+    pub fn effort(self: *const NetworkCall) []const u8 {
+        return self.effort_buf[0..self.effort_len];
+    }
+
     pub fn setModel(self: *NetworkCall, name: []const u8) void {
-        const n = @min(name.len, max_model_len);
-        @memcpy(self.model_buf[0..n], name[0..n]);
-        self.model_len = @intCast(n);
+        self.model_len = @intCast(keepPrefix(&self.model_buf, name));
     }
 
     pub fn setError(self: *NetworkCall, name: []const u8) void {
-        const n = @min(name.len, max_error_len);
-        @memcpy(self.error_buf[0..n], name[0..n]);
-        self.error_len = @intCast(n);
+        self.error_len = @intCast(keepPrefix(&self.error_buf, name));
     }
 
     pub fn setTerminalStopReason(self: *NetworkCall, reason: []const u8) void {
-        const n = @min(reason.len, max_stop_reason_len);
-        @memcpy(self.stop_reason_buf[0..n], reason[0..n]);
-        self.stop_reason_len = @intCast(n);
+        self.stop_reason_len = @intCast(keepPrefix(&self.stop_reason_buf, reason));
+    }
+
+    pub fn setProviderStopReason(self: *NetworkCall, reason: []const u8) void {
+        self.provider_stop_reason_len = @intCast(keepPrefix(&self.provider_stop_reason_buf, reason));
     }
 
     pub fn setGatewaySchemaDiagnostic(self: *NetworkCall, diagnostic: []const u8) void {
-        const n = @min(diagnostic.len, max_gateway_schema_diagnostic_len);
-        @memcpy(self.gateway_schema_diagnostic_buf[0..n], diagnostic[0..n]);
-        self.gateway_schema_diagnostic_len = @intCast(n);
+        self.gateway_schema_diagnostic_len = @intCast(keepPrefix(&self.gateway_schema_diagnostic_buf, diagnostic));
     }
 
     pub fn setGatewayRequestShape(self: *NetworkCall, shape: []const u8) void {
-        const n = @min(shape.len, max_gateway_request_shape_len);
-        @memcpy(self.gateway_request_shape_buf[0..n], shape[0..n]);
-        self.gateway_request_shape_len = @intCast(n);
+        self.gateway_request_shape_len = @intCast(keepPrefix(&self.gateway_request_shape_buf, shape));
     }
 
-    /// Failure predicate shared by the /trace renderer and the lifetime
-    /// counters so the window and the session totals never disagree.
+    pub fn setGenerationId(self: *NetworkCall, id: []const u8) void {
+        self.generation_id_len = @intCast(keepPrefix(&self.generation_id_buf, id));
+    }
+
+    pub fn setServedBy(self: *NetworkCall, provider: []const u8) void {
+        self.served_by_len = @intCast(keepPrefix(&self.served_by_buf, provider));
+    }
+
+    pub fn setEffort(self: *NetworkCall, name: []const u8) void {
+        self.effort_len = @intCast(keepPrefix(&self.effort_buf, name));
+    }
+
+    pub fn providerName(self: *const NetworkCall) []const u8 {
+        return self.provider_buf[0..self.provider_len];
+    }
+
+    pub fn setProvider(self: *NetworkCall, name: []const u8) void {
+        self.provider_len = @intCast(keepPrefix(&self.provider_buf, name));
+    }
+
+    pub fn setGatewayErrorMessage(self: *NetworkCall, message: []const u8) void {
+        const kept = message[0..text_utils.secretSafePrefixLen(message, max_gateway_error_message_len)];
+        var out: usize = 0;
+        var at: usize = 0;
+        while (at < kept.len) {
+            const byte = kept[at];
+            const width: usize = std.unicode.utf8ByteSequenceLength(byte) catch 0;
+            const valid = width > 0 and at + width <= kept.len and
+                (width == 1 or std.unicode.utf8ValidateSlice(kept[at .. at + width]));
+            if (!valid) {
+                if (out + 1 > max_gateway_error_message_len) break;
+                self.gateway_error_message_buf[out] = '?';
+                out += 1;
+                at += 1;
+                continue;
+            }
+            if (out + width > max_gateway_error_message_len) break;
+            if (width == 1) {
+                self.gateway_error_message_buf[out] = switch (byte) {
+                    0...0x1f, 0x7f => ' ',
+                    '"' => '\'',
+                    else => byte,
+                };
+            } else {
+                @memcpy(self.gateway_error_message_buf[out .. out + width], kept[at .. at + width]);
+            }
+            out += width;
+            at += width;
+        }
+        self.gateway_error_message_len = @intCast(out);
+    }
+
     pub fn isError(self: *const NetworkCall) bool {
         return self.error_len > 0 or (self.status != 0 and self.status >= 400);
     }
 };
 
+fn keepPrefix(buf: []u8, value: []const u8) usize {
+    const kept = text_utils.utf8PrefixByBytes(value, buf.len);
+    @memcpy(buf[0..kept.len], kept);
+    return kept.len;
+}
+
 var mutex: std.Io.Mutex = .init;
 var ring: [ring_capacity]NetworkCall = @splat(.{});
 var head: usize = 0;
 var stored: usize = 0;
+var failures: [failure_ring_capacity]NetworkCall = std.mem.zeroes([failure_ring_capacity]NetworkCall);
+var failures_head: usize = 0;
+var failures_stored: usize = 0;
 
-/// Session-wide totals, reset on session transitions via
-/// `diagnostics.resetSession()`. Unlike the ring, these never evict: the
-/// /trace report must answer "did anything fail all session" even after the
-/// window slides.
 pub const LifetimeStats = struct {
     total_calls: u64 = 0,
     ok_calls: u64 = 0,
     error_calls: u64 = 0,
     total_duration_ms: u64 = 0,
-    /// Turn buckets dropped to make room for newer ones. Zero means the
-    /// rendered turns list covers every tagged turn in the session.
     evicted_turns: u64 = 0,
 };
 
-/// Bounded per-turn accounting for model calls. Turn ids increase
-/// monotonically within a process, so a full table evicts the coldest turn.
 pub const turn_rollup_capacity: usize = 16;
 
 pub const TurnRollup = struct {
@@ -143,6 +226,11 @@ pub fn record(call: NetworkCall) void {
     ring[head] = call;
     head = (head + 1) % ring_capacity;
     if (stored < ring_capacity) stored += 1;
+    if (call.isError()) {
+        failures[failures_head] = call;
+        failures_head = (failures_head + 1) % failure_ring_capacity;
+        if (failures_stored < failure_ring_capacity) failures_stored += 1;
+    }
     recordLifetime(call);
 }
 
@@ -187,7 +275,6 @@ pub fn lifetimeStats() LifetimeStats {
     return lifetime;
 }
 
-/// Copies up to `out.len` most recent turn rollups, ascending by turn id.
 pub fn snapshotTurnRollups(out: []TurnRollup) usize {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
@@ -221,12 +308,27 @@ pub fn snapshot(out: []NetworkCall) usize {
     return n;
 }
 
+pub fn snapshotFailures(out: []NetworkCall) usize {
+    const zio = io_mod.getIo();
+    mutex.lockUncancelable(zio);
+    defer mutex.unlock(zio);
+    const n = @min(failures_stored, out.len);
+    var i: usize = 0;
+    while (i < n) : (i += 1) {
+        const idx = (failures_head + failure_ring_capacity - n + i) % failure_ring_capacity;
+        out[i] = failures[idx];
+    }
+    return n;
+}
+
 pub fn reset() void {
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
     head = 0;
     stored = 0;
+    failures_head = 0;
+    failures_stored = 0;
     lifetime = .{};
     turn_rollups = @as([turn_rollup_capacity]TurnRollup, @splat(.{}));
     turn_rollup_count = 0;
@@ -284,14 +386,12 @@ test "turn rollups aggregate per turn and evict the coldest turn" {
     resetForTest();
     defer resetForTest();
 
-    // Three calls on turn 2 (one error, one subagent) and one on turn 9.
     record(.{ .duration_ms = 10, .started_at_ms = 1000, .turn_id = 2 });
     var failed: NetworkCall = .{ .duration_ms = 20, .started_at_ms = 2000, .turn_id = 2, .subagent_id = 7 };
     failed.setError("Timeout");
     record(failed);
     record(.{ .duration_ms = 30, .started_at_ms = 3000, .turn_id = 2 });
     record(.{ .duration_ms = 40, .started_at_ms = 4000, .turn_id = 9 });
-    // Untagged calls count toward lifetime only.
     record(.{ .duration_ms = 50, .started_at_ms = 5000 });
 
     var out: [turn_rollup_capacity]TurnRollup = undefined;
@@ -307,7 +407,6 @@ test "turn rollups aggregate per turn and evict the coldest turn" {
     try std.testing.expectEqual(@as(u32, 1), out[1].calls);
     try std.testing.expectEqual(@as(u64, 0), lifetimeStats().evicted_turns);
 
-    // Overflow the table: turn 2 and turn 9 must be evicted as the coldest.
     var t: u64 = 100;
     while (t < 100 + turn_rollup_capacity) : (t += 1) {
         record(.{ .duration_ms = 1, .started_at_ms = 6000, .turn_id = t });
@@ -371,4 +470,332 @@ test "gateway diagnostics default empty truncate and survive snapshot" {
     try std.testing.expectEqual(max_gateway_request_shape_len, buf[0].gatewayRequestShape().len);
     try std.testing.expectEqual(@as(u8, 's'), buf[0].gatewaySchemaDiagnostic()[0]);
     try std.testing.expectEqual(@as(u8, 'r'), buf[0].gatewayRequestShape()[0]);
+}
+
+fn fuzzGatewayErrorMessage(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len = smith.slice(&buffer);
+    var call: NetworkCall = .{};
+    call.setGatewayErrorMessage(buffer[0..len]);
+    const kept = call.gatewayErrorMessage();
+    try std.testing.expect(kept.len <= max_gateway_error_message_len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+    for (kept) |byte| {
+        try std.testing.expect(byte >= 0x20 and byte != 0x7f and byte != '"');
+    }
+}
+
+test "fuzzed gateway error messages stay one bounded line of UTF-8" {
+    try std.testing.fuzz({}, fuzzGatewayErrorMessage, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "HTTP 401: token expired",
+            "multi\nline \"quoted\" \x00\x7f",
+            "caf\xc3\xa9 \xe2\x80",
+            "\xff\xfe broken",
+        }) ++ @import("fuzz_corpus").network_error_message.*),
+    });
+}
+
+test "every saved input of the network_error_message fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").network_error_message);
+}
+
+const TextField = struct {
+    set: *const fn (*NetworkCall, []const u8) void,
+    get: *const fn (*const NetworkCall) []const u8,
+    limit: usize,
+};
+
+const text_fields = [_]TextField{
+    .{ .set = NetworkCall.setModel, .get = NetworkCall.model, .limit = max_model_len },
+    .{ .set = NetworkCall.setError, .get = NetworkCall.errorName, .limit = max_error_len },
+    .{ .set = NetworkCall.setTerminalStopReason, .get = NetworkCall.terminalStopReason, .limit = max_stop_reason_len },
+    .{ .set = NetworkCall.setProviderStopReason, .get = NetworkCall.providerStopReason, .limit = max_stop_reason_len },
+    .{ .set = NetworkCall.setGatewaySchemaDiagnostic, .get = NetworkCall.gatewaySchemaDiagnostic, .limit = max_gateway_schema_diagnostic_len },
+    .{ .set = NetworkCall.setGatewayRequestShape, .get = NetworkCall.gatewayRequestShape, .limit = max_gateway_request_shape_len },
+    .{ .set = NetworkCall.setGenerationId, .get = NetworkCall.generationId, .limit = max_generation_id_len },
+    .{ .set = NetworkCall.setServedBy, .get = NetworkCall.servedBy, .limit = max_served_by_len },
+    .{ .set = NetworkCall.setEffort, .get = NetworkCall.effort, .limit = max_effort_len },
+    .{ .set = NetworkCall.setProvider, .get = NetworkCall.providerName, .limit = max_provider_len },
+};
+
+test "network call text cuts end on a UTF-8 boundary" {
+    var call: NetworkCall = .{};
+    var value: [max_gateway_request_shape_len + 4]u8 = undefined;
+    const sequences = [_][]const u8{ "\xc3\xa9", "\xe2\x82\xac", "\xf0\x9f\x91\x8d" };
+    for (text_fields) |field| {
+        for (sequences) |sequence| {
+            @memset(value[0 .. field.limit - 1], 'a');
+            @memcpy(value[field.limit - 1 ..][0..sequence.len], sequence);
+            field.set(&call, value[0 .. field.limit - 1 + sequence.len]);
+            try std.testing.expectEqual(field.limit - 1, field.get(&call).len);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(field.get(&call)));
+        }
+        @memset(value[0 .. field.limit + 1], 'b');
+        field.set(&call, value[0..field.limit]);
+        try std.testing.expectEqual(field.limit, field.get(&call).len);
+        field.set(&call, value[0 .. field.limit + 1]);
+        try std.testing.expectEqual(field.limit, field.get(&call).len);
+    }
+}
+
+fn fuzzNetworkCallText(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [max_gateway_request_shape_len + 64]u8 = undefined;
+    const len = smith.slice(&buffer);
+    const value = buffer[0..len];
+    const valid = std.unicode.utf8ValidateSlice(value);
+    var call: NetworkCall = .{};
+    for (text_fields) |field| {
+        field.set(&call, value);
+        const kept = field.get(&call);
+        try std.testing.expect(std.mem.startsWith(u8, value, kept));
+        try std.testing.expect(kept.len <= field.limit);
+        if (value.len <= field.limit) try std.testing.expectEqual(value.len, kept.len);
+        if (valid) {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(kept));
+            try std.testing.expect(kept.len + 3 >= @min(value.len, field.limit));
+        }
+    }
+}
+
+test "generation id and served-by keep 256 bytes, and effort keeps its 64-byte name" {
+    var call: NetworkCall = .{};
+    const long: [300]u8 = @splat('g');
+    call.setGenerationId(&long);
+    call.setServedBy(&long);
+    call.setEffort(&long);
+    try std.testing.expectEqual(@as(usize, 256), call.generationId().len);
+    try std.testing.expectEqual(@as(usize, 256), call.servedBy().len);
+    try std.testing.expectEqual(@as(usize, 64), call.effort().len);
+}
+
+test "fuzzed network call text stays a bounded prefix that keeps UTF-8 whole" {
+    try std.testing.fuzz({}, fuzzNetworkCallText, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "openai/gpt-5",
+            "\xc3\xa9\xc3\xa9\xc3\xa9",
+            "\xf0\x9f\x91\x8d\xf0\x9f\x91\x8d",
+            "\x80\x80\xff\xc3",
+        }) ++ @import("fuzz_corpus").network_call_text.*),
+    });
+}
+
+test "every saved input of the network_call_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").network_call_text);
+}
+
+fn recordTestCall(status: u16, error_name: []const u8, subagent_id: u64, step_id: u64) void {
+    var call: NetworkCall = .{ .status = status, .subagent_id = subagent_id, .step_id = step_id, .duration_ms = 1 };
+    if (error_name.len > 0) call.setError(error_name);
+    record(call);
+}
+
+test "a failed call stays kept after later calls move it out of the window" {
+    resetForTest();
+    defer resetForTest();
+
+    recordTestCall(503, "", 0, 1);
+    var step: u64 = 2;
+    while (step <= ring_capacity) : (step += 1) recordTestCall(200, "", 0, step);
+    var window: [ring_capacity]NetworkCall = undefined;
+    try std.testing.expectEqual(ring_capacity, snapshot(&window));
+    try std.testing.expectEqual(@as(u64, 1), window[0].step_id);
+
+    recordTestCall(200, "", 0, step);
+    const n = snapshot(&window);
+    for (window[0..n]) |call| try std.testing.expect(!call.isError());
+    var kept: [failure_ring_capacity]NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), snapshotFailures(&kept));
+    try std.testing.expectEqual(@as(u16, 503), kept[0].status);
+    try std.testing.expectEqual(@as(u64, 1), kept[0].step_id);
+    try std.testing.expectEqual(@as(u64, 1), lifetimeStats().error_calls);
+}
+
+test "only calls that count as errors enter the failure ring" {
+    resetForTest();
+    defer resetForTest();
+
+    recordTestCall(399, "", 0, 1);
+    recordTestCall(400, "", 0, 2);
+    recordTestCall(200, "Timeout", 0, 3);
+    recordTestCall(0, "", 0, 4);
+    recordTestCall(0, "ConnectionRefused", 0, 5);
+    var kept: [failure_ring_capacity]NetworkCall = undefined;
+    const n = snapshotFailures(&kept);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(@as(u64, 2), kept[0].step_id);
+    try std.testing.expectEqual(@as(u64, 3), kept[1].step_id);
+    try std.testing.expectEqual(@as(u64, 5), kept[2].step_id);
+    try std.testing.expectEqual(lifetimeStats().error_calls, n);
+}
+
+test "the failure ring keeps the newest failures in order and a reset clears it" {
+    resetForTest();
+    defer resetForTest();
+
+    var step: u64 = 0;
+    while (step < failure_ring_capacity + 1) : (step += 1) recordTestCall(500, "", 0, step);
+    var kept: [failure_ring_capacity]NetworkCall = undefined;
+    try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
+    try std.testing.expectEqual(@as(u64, 1), kept[0].step_id);
+    try std.testing.expectEqual(@as(u64, failure_ring_capacity), kept[failure_ring_capacity - 1].step_id);
+    var small: [2]NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 2), snapshotFailures(&small));
+    try std.testing.expectEqual(@as(u64, failure_ring_capacity - 1), small[0].step_id);
+    try std.testing.expectEqual(@as(usize, 0), snapshotFailures(&.{}));
+
+    reset();
+    try std.testing.expectEqual(@as(usize, 0), snapshotFailures(&kept));
+    try std.testing.expectEqual(@as(u64, 0), lifetimeStats().error_calls);
+}
+
+test "the network rings match a reference list on seeded random sequences" {
+    resetForTest();
+    defer resetForTest();
+
+    var calls: std.ArrayList(u64) = .empty;
+    defer calls.deinit(std.testing.allocator);
+    var failed: std.ArrayList(u64) = .empty;
+    defer failed.deinit(std.testing.allocator);
+    var window: [ring_capacity]NetworkCall = undefined;
+    var kept: [failure_ring_capacity]NetworkCall = undefined;
+
+    var seed: u64 = 0;
+    while (seed < 64) : (seed += 1) {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const random = prng.random();
+        reset();
+        calls.clearRetainingCapacity();
+        failed.clearRetainingCapacity();
+        const steps = random.uintAtMost(u64, 300);
+        var step: u64 = 1;
+        while (step <= steps) : (step += 1) {
+            const roll = random.uintLessThan(u8, 100);
+            if (roll == 0) {
+                reset();
+                calls.clearRetainingCapacity();
+                failed.clearRetainingCapacity();
+                continue;
+            }
+            const status: u16 = if (roll < 30) 500 else if (roll < 40) 302 else 200;
+            const error_name: []const u8 = if (roll >= 95) "Timeout" else "";
+            recordTestCall(status, error_name, 0, step);
+            try calls.append(std.testing.allocator, step);
+            if (status >= 400 or error_name.len > 0) try failed.append(std.testing.allocator, step);
+        }
+
+        const window_n = snapshot(&window);
+        const want_window = calls.items[calls.items.len - @min(calls.items.len, ring_capacity) ..];
+        try std.testing.expectEqual(want_window.len, window_n);
+        for (want_window, window[0..window_n]) |want, got| try std.testing.expectEqual(want, got.step_id);
+
+        const kept_n = snapshotFailures(&kept);
+        const want_kept = failed.items[failed.items.len - @min(failed.items.len, failure_ring_capacity) ..];
+        try std.testing.expectEqual(want_kept.len, kept_n);
+        for (want_kept, kept[0..kept_n]) |want, got| try std.testing.expectEqual(want, got.step_id);
+        try std.testing.expectEqual(@as(u64, failed.items.len), lifetimeStats().error_calls);
+    }
+}
+
+test "records from many threads keep both network rings bounded and in order" {
+    resetForTest();
+    defer resetForTest();
+
+    const thread_count = 8;
+    const per_thread = 12_500;
+    const Worker = struct {
+        fn run(thread_index: usize) void {
+            var seq: u64 = 0;
+            while (seq < per_thread) : (seq += 1) {
+                recordTestCall(if (seq % 3 == 0) 500 else 200, "", thread_index + 1, seq);
+            }
+        }
+    };
+    const Reader = struct {
+        fn run(done: *std.atomic.Value(bool), errors: *std.atomic.Value(u32)) void {
+            var window: [ring_capacity]NetworkCall = undefined;
+            var kept: [failure_ring_capacity]NetworkCall = undefined;
+            while (!done.load(.acquire)) {
+                const window_n = snapshot(&window);
+                if (!stepsAscendPerThread(window[0..window_n])) _ = errors.fetchAdd(1, .monotonic);
+                const kept_n = snapshotFailures(&kept);
+                if (!stepsAscendPerThread(kept[0..kept_n])) _ = errors.fetchAdd(1, .monotonic);
+                for (kept[0..kept_n]) |call| {
+                    if (!call.isError()) _ = errors.fetchAdd(1, .monotonic);
+                }
+            }
+        }
+    };
+
+    var done = std.atomic.Value(bool).init(false);
+    var errors = std.atomic.Value(u32).init(0);
+    var threads: [thread_count]std.Thread = undefined;
+    {
+        const reader = try std.Thread.spawn(.{}, Reader.run, .{ &done, &errors });
+        defer {
+            done.store(true, .release);
+            reader.join();
+        }
+        var started: usize = 0;
+        defer for (threads[0..started]) |thread| thread.join();
+        for (&threads, 0..) |*thread, index| {
+            thread.* = try std.Thread.spawn(.{}, Worker.run, .{index});
+            started += 1;
+        }
+    }
+
+    try std.testing.expectEqual(@as(u32, 0), errors.load(.monotonic));
+    const stats = lifetimeStats();
+    try std.testing.expectEqual(@as(u64, thread_count * per_thread), stats.total_calls);
+    try std.testing.expectEqual(@as(u64, thread_count * ((per_thread + 2) / 3)), stats.error_calls);
+    var kept: [failure_ring_capacity]NetworkCall = undefined;
+    try std.testing.expectEqual(failure_ring_capacity, snapshotFailures(&kept));
+}
+
+fn stepsAscendPerThread(calls: []const NetworkCall) bool {
+    var last: [9]?u64 = @splat(null);
+    for (calls) |call| {
+        if (call.subagent_id >= last.len) return false;
+        if (last[call.subagent_id]) |previous| if (call.step_id <= previous) return false;
+        last[call.subagent_id] = call.step_id;
+    }
+    return true;
+}
+
+test "a gateway error message keeps its words on one line and cuts at a character" {
+    var call: NetworkCall = .{};
+    call.setGatewayErrorMessage("HTTP 401: \"token\"\nexpired");
+    try std.testing.expectEqualStrings("HTTP 401: 'token' expired", call.gatewayErrorMessage());
+    var long: [max_gateway_error_message_len + 8]u8 = undefined;
+    @memset(&long, 'a');
+    @memcpy(long[max_gateway_error_message_len - 1 ..][0..2], "\xc3\xa9");
+    call.setGatewayErrorMessage(&long);
+    try std.testing.expectEqual(max_gateway_error_message_len - 1, call.gatewayErrorMessage().len);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(call.gatewayErrorMessage()));
+    call.setGatewayErrorMessage("");
+    try std.testing.expectEqualStrings("", call.gatewayErrorMessage());
+}
+
+test "a stored gateway error message keeps no part of a secret its cut splits" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const token = "ghp_" ++ text_utils.repeat("A", 36);
+    var value_buf: [max_gateway_error_message_len + token.len + 32]u8 = undefined;
+    var call: NetworkCall = .{};
+
+    var shift: usize = 0;
+    while (shift < token.len) : (shift += 1) {
+        const token_start = max_gateway_error_message_len - token.len + shift;
+        for (value_buf[0..token_start], 0..) |*byte, index| byte.* = if (index % 2 == 0) 'x' else ' ';
+        @memcpy(value_buf[token_start..][0..token.len], token);
+        @memcpy(value_buf[token_start + token.len ..][0.." done".len], " done");
+        const value = value_buf[0 .. token_start + token.len + " done".len];
+
+        call.setGatewayErrorMessage(value);
+        const masked = try text_utils.maskSecrets(arena, call.gatewayErrorMessage());
+        try std.testing.expect(std.mem.find(u8, masked, "AAAAAA") == null);
+    }
 }

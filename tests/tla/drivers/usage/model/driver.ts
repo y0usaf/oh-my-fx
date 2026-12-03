@@ -1,21 +1,3 @@
-// Replays UsageModel DriveSpec behaviors from TLC against the real fx binary.
-//
-// Two fx TUIs (p1, p2) run in tmux and share one HOME, so one
-// ~/.fx/usage-cache. Identities a and b are two AI Gateway API keys. Each
-// process has its own fake gateway that holds every /v1/report request until
-// the behavior says the fetch completes or fails. The usage clock seam
-// (FX_E2E_USAGE_CLOCK_FILE) is the wall clock: wall tick n is 23:40 UTC on
-// Oct 20 2026 + 5n minutes, so the 60 s floor is one tick, the 15-minute timer
-// three, and UTC midnight falls between ticks 3 and 4.
-//
-// Non-ideal steps: Fail answers the held request with 500; Crash SIGKILLs the
-// fx process and starts a new one in its place; Corrupt writes garbage over an
-// identity's cache file; ClockBack moves the wall clock back.
-//
-// After every step the driver compares the real system with the next model
-// state: which processes sent which requests, what each identity's cache file
-// holds, and what the today and 7d rows of each open dashboard show. The
-// first difference ends the behavior and keeps both sides.
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -30,10 +12,9 @@ export const tickMs = (n: number) => MIDNIGHT - 20 * MIN + n * 5 * MIN;
 const utcDay = (ms: number) => Math.floor(ms / DAY_MS);
 const DAY0 = utcDay(tickMs(0));
 const KEYS: Record<string, string> = { a: "drive-key-a", b: "drive-key-b" };
-/** Today's spend for identity i fetched at wall tick k is BASE[i] + k dollars. */
 const BASE: Record<string, number> = { a: 10, b: 20 };
-/** The finished days' 7d spend the driver answers. */
 const FIN_7D = 1000;
+const DAY_TICKS = 4;
 const SETTLE_MS = 300;
 const TIMEOUT_MS = 8_000;
 
@@ -61,16 +42,12 @@ async function until<T>(probe: () => T | undefined | false | Promise<T | undefin
   }
 }
 
-// ---------------------------------------------------------------------------
-// Model side
-
 const rec = (v: Value) => v as Record<string, Value>;
 const wall = (s: State) => (s.now as number) + (s.skew as number);
 const fetchOf = (s: State, p: Proc): Fetch | null => {
   const f = rec(s.inflight)[p];
   return f === null ? null : (f as unknown as Fetch);
 };
-// policy.since: a clock that reads earlier than t was corrected and counts as passed.
 const since = (t: Value, n: number, w: number) => t === null || w < (t as number) || w - (t as number) >= n;
 
 export function timerDue(s: State, p: Proc): boolean {
@@ -85,7 +62,6 @@ const procKeys = ["open", "inflight", "lastStart", "failedAt", "mem", "shown"];
 const procChanged = (s: State, t: State, p: Proc) =>
   procKeys.some((k) => JSON.stringify(rec(s[k])[p]) !== JSON.stringify(rec(t[k])[p]));
 
-/** The action that takes `s` to `t`; each DriveSpec action leaves a distinct mark. */
 export function actionBetween(s: State, t: State): Action {
   if (t.skew !== s.skew) return { kind: "ClockBack" };
   for (const i of Object.keys(KEYS)) {
@@ -94,8 +70,6 @@ export function actionBetween(s: State, t: State): Action {
   if (t.faults !== s.faults) {
     const changed = PROCS.find((p) => procChanged(s, t, p));
     if (changed) return { kind: "Crash", p: changed };
-    // A crash that changes nothing hit a process already in a fresh fx's
-    // state (closed, no fetch history, nothing in memory); crash that one.
     const fresh = PROCS.find((p) =>
       rec(s.open)[p] === false && rec(s.inflight)[p] === null && rec(s.lastStart)[p] === null &&
       rec(s.failedAt)[p] === null && JSON.stringify(rec(s.mem)[p]) === JSON.stringify(rec(t.mem)[p]));
@@ -118,9 +92,6 @@ export function actionBetween(s: State, t: State): Action {
 
 export const describe = (a: Action) =>
   a.kind === "Tick" || a.kind === "ClockBack" ? a.kind : a.kind === "Corrupt" ? `Corrupt(${a.i})` : `${a.kind}(${a.p})`;
-
-// ---------------------------------------------------------------------------
-// Real side
 
 function cachePath(home: string, ident: string): string {
   const hash = createHash("sha256").update(`fx-usage-cache-v1\0api_key\0${KEYS[ident]}\0`).digest("hex");
@@ -158,7 +129,6 @@ function dollars(pane: string, row: string): number | null {
   return match ? Number(match[1].replace(/,/g, "")) : null;
 }
 
-/** What an open dashboard shows: today decoded to identity and tick, and the 7d spend. */
 function shownRows(pane: string) {
   const today = dollars(pane, "today");
   let decoded: { ident: string; today: number } | null = null;
@@ -213,8 +183,8 @@ class Process {
         HOME: home,
         AI_GATEWAY_API_KEY: KEYS[this.ident],
         VERCEL_OIDC_TOKEN: undefined,
-        FX_E2E_GATEWAY_CHAT_URL: this.gateway.chatUrl,
-        FX_E2E_GATEWAY_MODELS_URL: `${this.gateway.baseUrl}/coding-agent/v1/models`,
+        FX_TEST_GATEWAY_CHAT_URL: this.gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${this.gateway.baseUrl}/coding-agent/v1/models`,
         FX_AUTO_UPGRADE: "0",
         FX_SOUND: "0",
         FX_DEBUG_RECORD: undefined,
@@ -230,7 +200,6 @@ class Process {
     this.fetch = null;
   }
 
-  /** SIGKILL, then a new fx in its place. Returns the killed pid. */
   async crash(home: string, clock: string): Promise<number> {
     const pid = this.session.processPid();
     process.kill(pid, "SIGKILL");
@@ -275,7 +244,6 @@ export interface ReplayResult {
   crashes: number[];
 }
 
-/** Replays one behavior in `root` (a fresh private directory). */
 export async function replay(env: Env, states: State[], root: string): Promise<ReplayResult> {
   const home = join(root, "home");
   mkdirSync(home, { recursive: true, mode: 0o700 });
@@ -336,7 +304,7 @@ async function perform(env: Env, action: Action, s: State, t: State, procs: Reco
       return;
     case "Open": {
       await session.sendText("/usage");
-      const shown = await until(async () => (await session.capturePane()).includes("usage: API key"));
+      const shown = await until(async () => (await session.capturePane()).includes("API key (AI_GATEWAY_API_KEY)"));
       if (!shown) throw new Divergence(`${action.p}: /usage did not open`);
       const f = fetchOf(s, action.p) === null ? fetchOf(t, action.p) : null;
       if (f) await proc.claimStart(f);
@@ -344,12 +312,12 @@ async function perform(env: Env, action: Action, s: State, t: State, procs: Reco
     }
     case "Close": {
       await session.sendKeys("Escape");
-      const closed = await until(async () => !(await session.capturePane()).includes("usage: API key"));
+      const closed = await until(async () => !(await session.capturePane()).includes("API key (AI_GATEWAY_API_KEY)"));
       if (!closed) throw new Divergence(`${action.p}: /usage did not close`);
       return;
     }
     case "Manual":
-      await session.sendKeys("r");
+      await session.sendKeys("C-r");
       await proc.claimStart(fetchOf(t, action.p)!);
       return;
     case "Timer":
@@ -399,7 +367,8 @@ async function settleAndCheck(t: State, procs: Record<Proc, Process>, home: stri
     if (rec(t.open)[p] !== true) continue;
     const shown = rec(rec(t.shown)[p]);
     const today = shown.today === null ? null : { ident: shown.ident as string, today: shown.today as number };
-    const days7 = (shown.fin === null ? 0 : FIN_7D) + (today === null ? 0 : BASE[today.ident] + today.today);
+    const finishedToday = shown.fin !== null && shown.fin === Math.floor(wall(t) / DAY_TICKS);
+    const days7 = (shown.fin === null ? 0 : FIN_7D) + (finishedToday && today !== null ? BASE[today.ident] + today.today : 0);
     let last: ReturnType<typeof shownRows> | null = null;
     const ok = await until(async () => {
       last = shownRows(await procs[p].session.capturePane());

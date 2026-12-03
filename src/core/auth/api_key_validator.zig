@@ -11,7 +11,6 @@ pub const Result = enum {
 pub const ValidateFn = *const fn (?*anyopaque, Allocator, []const u8) Result;
 
 pub const Provider = struct {
-    /// When set, context must remain valid until every in-flight validation returns.
     context: ?*anyopaque = null,
     validate_fn: ValidateFn,
 

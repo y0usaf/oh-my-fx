@@ -45,6 +45,9 @@ pub const Request = struct {
     limit: usize = default_limit,
     cursor: ?[]const u8 = null,
     relevance_policy: RelevancePolicy = .compatible,
+    load_schemas: bool = true,
+    schemas_in_result: bool = false,
+    login_sentence: bool = false,
 
     pub fn validate(self: Request) ValidationError!void {
         if (self.limit == 0 or self.limit > max_limit) return error.InvalidLimit;
@@ -105,8 +108,6 @@ pub const Page = struct {
         self.* = undefined;
     }
 
-    /// Returns an owned continuation cursor after the retained prefix. Null
-    /// means the retained prefix reaches the final match.
     pub fn cursorAfter(
         self: Page,
         alloc: Allocator,

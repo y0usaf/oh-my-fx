@@ -205,6 +205,33 @@ const spaced_file_approval_chrome_rows = [_]FileApprovalChromeRow{
     .{ .row = .hint },
 };
 
+const compact_file_approval_chrome_rows_with_reason = [_]FileApprovalChromeRow{
+    .dotted_divider,
+    .{ .row = .header },
+    .{ .row = .question },
+    .{ .row = .reason },
+    .{ .row = .{ .choice = 0 } },
+    .{ .row = .{ .choice = 1 } },
+    .{ .row = .{ .choice = 2 } },
+    .{ .row = .divider },
+    .{ .row = .hint },
+};
+
+const spaced_file_approval_chrome_rows_with_reason = [_]FileApprovalChromeRow{
+    .dotted_divider,
+    .{ .row = .header },
+    .spacer,
+    .{ .row = .question },
+    .{ .row = .reason },
+    .spacer,
+    .{ .row = .{ .choice = 0 } },
+    .{ .row = .{ .choice = 1 } },
+    .{ .row = .{ .choice = 2 } },
+    .spacer,
+    .{ .row = .divider },
+    .{ .row = .hint },
+};
+
 pub fn needsScreen(
     alloc: Allocator,
     request: permission_request.PermissionRequest,
@@ -270,9 +297,6 @@ fn paintFileApproval(
     defer out.deinit();
 
     try out.writer.writeAll("\x1b[?25l\x1b[H");
-    // A normal file review rewrites every visible row. Avoid clearing the
-    // alternate buffer on wheel and arrow redraws so unchanged chrome does
-    // not flash before the review is repainted.
     if (clear_display or layout.rows < file_screen_min_rows) {
         try out.writer.writeAll("\x1b[2J");
     }
@@ -292,7 +316,7 @@ fn paintFileApproval(
             layout.cols,
         );
     } else {
-        const screen_layout = fileScreenLayout(layout.rows);
+        const screen_layout = fileScreenLayout(layout.rows, request.explanation != null);
         const review = try fileReviewSource(approval);
         const progressive = transcript_document == .progressive;
         const document_result = if (progressive) blk: {
@@ -557,9 +581,6 @@ fn commandMaxScrollRows(command: []const u8, content_width: usize, row_count: u1
     return visual_rows -| @as(usize, row_count);
 }
 
-// The wider tiers keep the wheel-scroll notice as long as it fits (it is the
-// only cue that the review scrolls); the tail tiers reuse the shared approval
-// ladder so reworded copy cannot drift.
 const command_review_amendment_hints = [_][]const u8{
     "1–3 choose now    ↑↓ options    tab amend    wheel scroll    enter confirm    esc cancel",
     "1–3 choose now    ↑↓ options    wheel scroll    enter confirm    esc cancel",
@@ -613,16 +634,22 @@ pub fn documentWheelDelta(direction: input_action.MouseWheel) i32 {
     };
 }
 
-fn fileScreenLayout(rows: u16) FileScreenLayout {
+fn fileScreenLayout(rows: u16, explained: bool) FileScreenLayout {
     std.debug.assert(rows >= file_screen_min_rows);
 
+    const spaced = rows >= file_screen_spaced_controls_min_rows;
+    const with_reason: []const FileApprovalChromeRow = if (spaced)
+        &spaced_file_approval_chrome_rows_with_reason
+    else
+        &compact_file_approval_chrome_rows_with_reason;
+    const without_reason: []const FileApprovalChromeRow = if (spaced)
+        &spaced_file_approval_chrome_rows
+    else
+        &compact_file_approval_chrome_rows;
     return .{
         .document_start_row = 1,
         .document_rows = rows,
-        .chrome_rows = if (rows >= file_screen_spaced_controls_min_rows)
-            &spaced_file_approval_chrome_rows
-        else
-            &compact_file_approval_chrome_rows,
+        .chrome_rows = if (explained and with_reason.len <= rows) with_reason else without_reason,
     };
 }
 
@@ -732,10 +759,6 @@ fn writeFileChromeRow(
     return composed.complete;
 }
 
-/// Walks the review exactly as it is painted: chunked viewport reads,
-/// terminal-safe encoding, prefix-aware wrapping. Measurement and painting
-/// must share this walk so the document layout cannot drift from the painted
-/// rows. Returns the total visual row count.
 const FileReviewSource = union(enum) {
     full: *const diff_mod.FileReview,
     preview: diff_mod.FileChangePreview,
@@ -1325,7 +1348,6 @@ fn writeComposedRow(
     text: []const u8,
 ) !void {
     try writer.print("\x1b[{d};1H", .{row});
-    // Clear before writing so a full-width transcript row cannot erase itself after a wrap reset.
     try writer.writeAll(ui_render.reset_style);
     try writer.writeAll("\x1b[K");
     try writer.writeAll(text);
@@ -1410,9 +1432,6 @@ fn appendReviewPrefix(
         writer,
         reviewNumberWidth(line) -| display_width.visibleWidth(number_text),
     );
-    // The number and +/- sign carry the marker accent (green/red); the line
-    // text stays neutral. Falls back to the neutral statusline color when no
-    // marker style is set.
     const marker_style = reviewMarkerStyle(line.op);
     try writer.writeAll(if (marker_style.len != 0) marker_style else ui_render.statusline_style);
     try writer.writeAll(number_text);
@@ -1736,6 +1755,18 @@ test "bounded command approval previews route by complete command fit" {
     ));
 }
 
+test "zero-width command approval routes to review screen" {
+    try std.testing.expect(try needsScreen(
+        std.testing.allocator,
+        .{
+            .label = "shell.run printf short",
+            .command = "printf short",
+        },
+        testLayout(150, 1),
+        0,
+    ));
+}
+
 test "command and file approval screen routing preserves short inline and file review behavior" {
     try std.testing.expect(!try needsScreen(
         std.testing.allocator,
@@ -1796,7 +1827,7 @@ test "subagent file approval renders its bounded preview without a live review" 
 }
 
 test "spaced file approval separates the header, question, and choices" {
-    const layout = fileScreenLayout(file_screen_spaced_controls_min_rows);
+    const layout = fileScreenLayout(file_screen_spaced_controls_min_rows, false);
     try std.testing.expect(layout.chrome_rows.len >= 11);
     switch (layout.chrome_rows[1]) {
         .row => |kind| switch (kind) {
@@ -1861,7 +1892,7 @@ test "file approval screen exposes a scrollable full review" {
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
     try std.testing.expect(try approval.syncRequest(alloc, testFileRequest()));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var first = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(12, 32), true);
     defer first.deinit(alloc);
@@ -1901,7 +1932,7 @@ test "file approval screen anchors transcript and review at the document tail" {
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
     try std.testing.expect(try approval.syncRequest(alloc, testFileRequest()));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var tail = try paintTest(alloc, approval.projection().?, &screen_state, entries.items, .{}, testLayout(14, 100), true);
     defer tail.deinit(alloc);
@@ -1999,7 +2030,7 @@ test "large file approval paints a bounded tail before hydrating the full docume
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
     try std.testing.expect(try approval.syncRequest(alloc, testFileRequest()));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var first_frame_storage: [64 * 1024]u8 = undefined;
     var first_frame_allocator = std.heap.FixedBufferAllocator.init(&first_frame_storage);
@@ -2071,7 +2102,7 @@ test "file approval document separates transcript, diff, and controls" {
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
     try std.testing.expect(try approval.syncRequest(alloc, testFileRequest()));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var screen = try paintTest(alloc, approval.projection().?, &screen_state, &entries, .{}, testLayout(14, 48), true);
     defer screen.deinit(alloc);
@@ -2100,6 +2131,85 @@ test "file approval document separates transcript, diff, and controls" {
     try std.testing.expectEqual(@as(u21, 0x2504), approval_divider.codepoint);
 }
 
+test "file approval screen says why the safety review gave no decision" {
+    const alloc = std.testing.allocator;
+    const reason = "Safety review unavailable: the reviewer refused the request (HTTP 400). Allow or reject this action yourself.";
+    var review = try diff_mod.FileReview.init(alloc, "", "reason-review-line\n");
+    defer review.deinit(alloc);
+    var request = testFileRequest();
+    request.explanation = reason;
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try std.testing.expect(try approval.syncRequest(alloc, request));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+
+    for ([_]u16{ 24, 12, 9, 8 }) |rows| {
+        var screen_state = interaction_state.ApprovalScreenState{};
+        var screen = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(rows, 120), true);
+        defer screen.deinit(alloc);
+        try std.testing.expect(screen.file_identity_visible);
+        try std.testing.expect(screen.all_decision_controls_visible);
+
+        var grid = try vt_emulator.Grid.init(alloc, 120, rows);
+        defer grid.deinit();
+        try grid.feed(screen.bytes);
+        var question_row: ?u16 = null;
+        var reason_row: ?u16 = null;
+        var choice_row: ?u16 = null;
+        var text: std.ArrayList(u8) = .empty;
+        defer text.deinit(alloc);
+        var row: u16 = 1;
+        while (row <= rows) : (row += 1) {
+            text.clearRetainingCapacity();
+            try grid.rowTextTrimmed(row, &text);
+            if (std.mem.find(u8, text.items, "Apply this change?") != null) question_row = row;
+            if (std.mem.find(u8, text.items, reason) != null) reason_row = row;
+            if (std.mem.find(u8, text.items, "1  Apply once") != null) choice_row = row;
+        }
+        const question = question_row orelse return error.TestMissingQuestionRow;
+        const choice = choice_row orelse return error.TestMissingChoiceRow;
+        if (rows == 8) {
+            try std.testing.expectEqual(@as(?u16, null), reason_row);
+            continue;
+        }
+        const shown = reason_row orelse return error.TestMissingReasonRow;
+        try std.testing.expect(question < shown and shown < choice);
+    }
+}
+
+test "file approval reason row shows control bytes in an explanation as text" {
+    const alloc = std.testing.allocator;
+    var review = try diff_mod.FileReview.init(alloc, "", "planted-reason-line\n");
+    defer review.deinit(alloc);
+    var request = testFileRequest();
+    request.explanation = "Safety review unavailable: \x1b]0;PLANTED\x07\x1b[5i(HTTP 400).";
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    try std.testing.expect(try approval.syncRequest(alloc, request));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+
+    var screen_state = interaction_state.ApprovalScreenState{};
+    var screen = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(24, 120), false);
+    defer screen.deinit(alloc);
+    try std.testing.expect(std.mem.find(u8, screen.bytes, "\x1b]0;") == null);
+    try std.testing.expect(std.mem.find(u8, screen.bytes, "\x07") == null);
+    try std.testing.expect(std.mem.find(u8, screen.bytes, "\x1b[5i") == null);
+
+    var grid = try vt_emulator.Grid.init(alloc, 120, 24);
+    defer grid.deinit();
+    try grid.feed(screen.bytes);
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(alloc);
+    var shown = false;
+    var row: u16 = 1;
+    while (row <= 24) : (row += 1) {
+        text.clearRetainingCapacity();
+        try grid.rowTextTrimmed(row, &text);
+        if (std.mem.find(u8, text.items, "PLANTED") != null and std.mem.find(u8, text.items, "(HTTP 400).") != null) shown = true;
+    }
+    try std.testing.expect(shown);
+}
+
 test "file approval transcript uses the current rail presentation" {
     const alloc = std.testing.allocator;
     var screen_state = interaction_state.ApprovalScreenState{};
@@ -2116,7 +2226,7 @@ test "file approval transcript uses the current rail presentation" {
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
     try std.testing.expect(try approval.syncRequest(alloc, testFileRequest()));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var screen = try paintTest(
         alloc,
@@ -2161,12 +2271,12 @@ test "file approval top-aligns a fitting welcome document and clears below" {
 
     var grid = try vt_emulator.Grid.init(alloc, 80, 24);
     defer grid.deinit();
-    try std.testing.expect(approval.syncReview(&previous_review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &previous_review, try diff_mod.OwnedReview.init(alloc, &previous_review)));
     var previous = try paintTest(alloc, approval.projection().?, &screen_state, &entries, .{}, testLayout(24, 80), true);
     defer previous.deinit(alloc);
     try grid.feed(previous.bytes);
 
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     var screen = try paintTest(alloc, approval.projection().?, &screen_state, &entries, .{}, testLayout(24, 80), false);
     defer screen.deinit(alloc);
     try grid.feed(screen.bytes);
@@ -2219,7 +2329,7 @@ test "file approval transcript viewport resumes styled links without leaking int
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
     try std.testing.expect(try approval.syncRequest(alloc, testFileRequest()));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var screen = try paintTest(alloc, approval.projection().?, &screen_state, &entries, .{}, testLayout(14, 12), true);
     defer screen.deinit(alloc);
@@ -2255,7 +2365,7 @@ test "file approval screen wraps changed source without omitting bytes" {
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
     try std.testing.expect(try approval.syncRequest(alloc, testFileRequest()));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var first = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(12, 12), true);
     defer first.deinit(alloc);
@@ -2283,7 +2393,7 @@ test "file approval renders exact unchanged-line elision markers" {
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
     try std.testing.expect(try approval.syncRequest(alloc, testFileRequest()));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var screen = try paintTest(alloc, approval.projection().?, &screen_state, &.{}, .{}, testLayout(40, 80), true);
     defer screen.deinit(alloc);
@@ -2315,7 +2425,7 @@ test "file approval readiness retains an observed change for the same request" {
     defer approval.deinit(alloc);
     const request = testFileRequest();
     try std.testing.expect(try approval.syncRequest(alloc, request));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var shell = struct {
         render_requests: render_request.RenderRequestState = .{},
@@ -2350,7 +2460,7 @@ test "file approval readiness retains an observed change for the same request" {
     replacement.id += 1;
     try std.testing.expect(try approval.syncRequest(alloc, replacement));
     screen_state.clear();
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     screen_state.recordScreenCommit(approval.request.?.id, .{
         .request_id = replacement.id,
         .rows = shell.layout.rows,
@@ -2380,7 +2490,7 @@ test "file approval renders controls ready after inspecting a changed row" {
     defer approval.deinit(alloc);
     const request = testFileRequest();
     try std.testing.expect(try approval.syncRequest(alloc, request));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
     screen_state.recordScreenCommit(approval.request.?.id, .{
         .request_id = request.id,
         .rows = 14,
@@ -2423,7 +2533,7 @@ test "file approval readiness requires a committed matching screen" {
     defer approval.deinit(alloc);
     const request = testFileRequest();
     try std.testing.expect(try approval.syncRequest(alloc, request));
-    try std.testing.expect(approval.syncReview(&review));
+    try std.testing.expect(approval.adoptReview(alloc, approval.request.?.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
 
     var shell = struct {
         render_requests: render_request.RenderRequestState = .{},

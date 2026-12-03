@@ -1,13 +1,3 @@
-//! Streamable HTTP with 2025 sessions, client side, one endpoint. Each event
-//! is one action, or a client action followed by the client actions it makes
-//! enabled right away (posting queued requests and opening the listening
-//! stream once a session is ready). Every action taken is one trace record.
-//!
-//! The host keeps the strings: the session id and each stream's last event
-//! id. This core only decides what goes out.
-//!
-//! TLA+ model: `tests/tla/mcp/HttpLegacy.tla`.
-
 const std = @import("std");
 const request = @import("request.zig");
 const trace = @import("../io/trace.zig");
@@ -20,14 +10,9 @@ pub const State = enum { idle, posted, broken, resuming, queued, done };
 pub const Outcome = enum { none, result, lost, failed, cancelled };
 
 pub const Config = struct {
-    /// Resumes per request stream.
     max_resumes: u8 = 2,
-    /// The wait before resuming when the server sent no `retry`.
     default_retry_ms: u32 = 1000,
-    /// Whether to open the listening GET stream.
     listen: bool = true,
-    /// The listening stream reconnects after 1 s doubling to 30 s, at most
-    /// this many times in a row, then waits for the host.
     max_listen_attempts: u8 = 8,
 };
 
@@ -35,77 +20,55 @@ pub const Request = struct {
     used: bool = false,
     id: Id = 0,
     state: State = .idle,
-    /// The session it went out in, 0 for none.
     session: u32 = 0,
     posts: u8 = 0,
     after_404: bool = false,
     has_event: bool = false,
     resumes: u8 = 0,
-    /// The stream's `retry`, if the server sent one.
     retry_ms: ?u32 = null,
     outcome: Outcome = .none,
 };
 
 pub const Event = union(enum) {
-    /// The host connects: initialize goes out.
     start,
-    /// The host sends request `id`.
     send: Id,
-    /// initialize was answered; `session` says whether it assigned an id.
     initialize_answered: struct { session: bool },
-    /// initialize failed, a 404 included: it carried no session id.
     initialize_failed,
-    /// An SSE event with an id (or a `retry`) on `id`'s stream.
     event_seen: struct { id: Id, has_id: bool, retry_ms: ?u32 },
     answered: Id,
-    /// The stream broke before the answer.
     broke: Id,
-    /// A status without a JSON-RPC answer, other than a session 404.
+    too_large: Id,
     refused: Id,
-    /// A 404 to a POST or resume that carried a session id.
     expired: Id,
-    /// The retry wait for `id` is over.
     resume_due: Id,
     cancel: Id,
-    /// The listening GET was answered 405.
     listen_refused,
-    /// The listening stream broke; the server's `retry`, if it sent one.
     listen_broke: ?u32,
-    /// The listening GET was answered 404 with a session id.
     listen_expired,
-    /// The listening stream received an event, so reconnects start over.
     listen_event,
     listen_due,
     close,
 };
 
 pub const Effect = union(enum) {
-    /// POST initialize without a session id.
     post_initialize,
-    /// POST notifications/initialized in the new session.
     post_initialized,
-    /// POST request `id` in the current session.
     post: Id,
-    /// POST notifications/cancelled for `id`.
     post_cancel: Id,
-    /// GET `id`'s stream with its Last-Event-ID.
     get_resume: Id,
     arm_resume: struct { id: Id, after_ms: u32 },
     open_listen,
     close_listen,
     arm_listen: u32,
-    /// DELETE the session.
     delete,
     deliver: struct { id: Id, outcome: Outcome },
 };
 
-/// One model action, for the trace.
 pub const Transition = struct {
     action: []const u8,
     id: Id = 0,
     from: Phase,
     to: Phase,
-    /// Accepted where the model's action is disabled; nothing changed.
     ignored: bool = false,
 };
 
@@ -117,7 +80,6 @@ pub const Output = struct {
     effect_count: usize = 0,
     transition_buffer: [max_transitions]Transition = undefined,
     transition_count: usize = 0,
-    /// Each transition's state after it, for the trace.
     after: [max_transitions]Snapshot = undefined,
 
     pub fn effects(out: *const Output) []const Effect {
@@ -134,7 +96,6 @@ pub const Output = struct {
     }
 };
 
-/// The state a trace record shows: the session, and the stepped request.
 pub const Snapshot = struct {
     sid: u32,
     listen: Listen,
@@ -201,7 +162,6 @@ pub const Session = struct {
                 if (s.listen != .none) s.listen = .off;
                 out.push(.post_initialized);
                 s.record(if (a.session) "init_answered_with_id" else "init_answered_without_id", 0, from, out);
-                // The client actions this enables, taken at once.
                 for (s.requests) |*r| if (r.used and r.state == .queued) s.post(r, out);
                 s.openListen(out);
             },
@@ -218,7 +178,6 @@ pub const Session = struct {
                 const r = s.find(e.id) orelse return error.UnknownRequest;
                 if (r.state != .posted and r.state != .resuming) return s.ignore("event", e.id, out);
                 if (e.retry_ms) |ms| r.retry_ms = ms;
-                // A `retry` alone is no event id: nothing the model sees changes.
                 if (!e.has_id) return;
                 r.has_event = true;
                 s.record("event", e.id, s.phase, out);
@@ -238,6 +197,12 @@ pub const Session = struct {
                 } else s.end(r, .lost, out);
                 s.record("break", id, s.phase, out);
             },
+            .too_large => |id| {
+                const r = s.find(id) orelse return error.UnknownRequest;
+                if (r.state != .posted and r.state != .resuming) return s.ignore("too_large", id, out);
+                s.end(r, .lost, out);
+                s.record("too_large", id, s.phase, out);
+            },
             .refused => |id| {
                 const r = s.find(id) orelse return error.UnknownRequest;
                 if (r.state != .posted and r.state != .resuming) return s.ignore("refused", id, out);
@@ -247,7 +212,6 @@ pub const Session = struct {
             .expired => |id| {
                 const r = s.find(id) orelse return error.UnknownRequest;
                 if (r.state != .posted and r.state != .resuming) return s.ignore("expired", id, out);
-                // A 404 without a session id is a plain failure.
                 if (r.session == 0) {
                     s.end(r, if (r.state == .posted) .failed else .lost, out);
                     return s.record("refused", id, s.phase, out);
@@ -262,8 +226,6 @@ pub const Session = struct {
                 }
                 s.sawEnd(r.session, out);
                 s.record("expired", id, from, out);
-                // A 404 for an older session starts no new one, so the request
-                // goes out again in the current session right away.
                 if (r.state == .queued and s.phase == .ready) s.post(r, out);
             },
             .resume_due => |id| {
@@ -292,8 +254,6 @@ pub const Session = struct {
                 if (s.listen != .open) return s.ignore("listen_broke", 0, out);
                 s.listen = .waiting;
                 s.record("listen_broke", 0, s.phase, out);
-                // Give up after too many reconnects in a row; the model
-                // never forces ListenDue.
                 if (s.listen_attempts < s.config.max_listen_attempts) {
                     const backoff = request.reconnectDelay(s.listen_attempts);
                     out.push(.{ .arm_listen = retry orelse backoff });
@@ -318,8 +278,6 @@ pub const Session = struct {
             .close => {
                 if (s.phase != .start and s.phase != .initializing and s.phase != .ready) return s.ignore("close", 0, out);
                 const from = s.phase;
-                // A 404 for the current session always starts a new one, so a
-                // ready session's id is live.
                 s.deleted = s.phase == .ready and s.sid != 0;
                 if (s.deleted) out.push(.delete);
                 s.phase = .closed;
@@ -350,16 +308,10 @@ pub const Session = struct {
         s.record("listen_open", 0, s.phase, out);
     }
 
-    /// For the trace: the server ended `session` before the 404 that shows it,
-    /// which is the model's EndSession. A 404 for the ready session is the
-    /// first sign; an older session's end was seen before, and while a new
-    /// session starts, so was the current one's.
     fn inferEnd(s: *Session, session: u32, out: *Output) void {
         if (session == s.sid and s.phase == .ready) s.record("end_session", 0, s.phase, out);
     }
 
-    /// A 404 carrying session `session`: re-initialize when it is the current
-    /// one and no re-initialize is under way.
     fn sawEnd(s: *Session, session: u32, out: *Output) void {
         if (session != s.sid or s.phase != .ready) return;
         s.phase = .initializing;
@@ -379,7 +331,6 @@ pub const Session = struct {
         };
     }
 
-    /// Frees the slots of requests that ended, after the host read their outcomes.
     pub fn sweep(s: *Session) void {
         for (s.requests) |*r| if (r.used and r.state == .done) {
             r.* = .{};
@@ -398,7 +349,6 @@ pub const Session = struct {
     }
 };
 
-/// Writes each action in `out` as a trace line for machine "http_legacy".
 pub fn writeTrace(writer: *trace.Writer, instance: []const u8, out: *const Output) std.Io.Writer.Error!void {
     for (out.transitions(), 0..) |t, i| {
         const a = out.after[i];
@@ -434,14 +384,8 @@ pub fn writeTrace(writer: *trace.Writer, instance: []const u8, out: *const Outpu
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests. Each property of the model is checked after every step of every
-// event sequence to a small depth, against a test server that only does what
-// the model's server may do.
-
 const testing = std.testing;
 
-/// What the model's ghosts and server know, kept beside the core.
 const World = struct {
     server_ended: [8]bool = @splat(false),
     seen_end: [8]bool = @splat(false),
@@ -459,7 +403,6 @@ const World = struct {
         return false;
     }
 
-    /// Records what the step did, and checks the model's invariants.
     fn check(w: *World, s: *const Session, before_phase: Phase, out: *const Output) !void {
         if (before_phase == .closed and sends(out)) w.sent_closed = true;
         for (out.effects()) |e| switch (e) {
@@ -472,17 +415,16 @@ const World = struct {
         var seen: u32 = 0;
         for (w.seen_end, 0..) |b, i| if (b) {
             seen += 1;
-            try testing.expect(w.server_ended[i]); // SeenOnlyEnded
+            try testing.expect(w.server_ended[i]);
         };
-        try testing.expect(w.inits <= 1 + seen); // OneInitPerEnd
-        try testing.expect(!w.sent_closed); // NothingAfterClose
-        try testing.expect(!w.listen_after_405); // ListenRespects405
-        if (s.deleted) try testing.expect(s.phase == .closed and s.sid != 0 and !w.seen_end[s.sid]); // DeleteOnlyLive
+        try testing.expect(w.inits <= 1 + seen);
+        try testing.expect(!w.sent_closed);
+        try testing.expect(!w.listen_after_405);
+        if (s.deleted) try testing.expect(s.phase == .closed and s.sid != 0 and !w.seen_end[s.sid]);
         for (s.requests) |r| if (r.used) {
-            try testing.expect(r.posts <= 2 and (r.posts < 2 or r.after_404)); // NoReplayOfLostPost
-            if (r.state == .broken or r.state == .resuming) try testing.expect(r.has_event and r.resumes <= s.config.max_resumes); // ResumeAfterEventId
+            try testing.expect(r.posts <= 2 and (r.posts < 2 or r.after_404));
+            if (r.state == .broken or r.state == .resuming) try testing.expect(r.has_event and r.resumes <= s.config.max_resumes);
         };
-        // ResumeSameSession: a resume goes out only for the current session.
         for (out.effects()) |e| if (e == .get_resume) try testing.expectEqual(s.sid, s.requests[0..][indexOf(s, e.get_resume)].session);
     }
 };
@@ -492,7 +434,6 @@ fn indexOf(s: *const Session, id: Id) usize {
     unreachable;
 }
 
-/// The events the test server and client may take next.
 fn candidates(s: *Session, w: *const World, ids: []const Id, buf: []Event) []Event {
     var n: usize = 0;
     const add = struct {
@@ -526,6 +467,7 @@ fn candidates(s: *Session, w: *const World, ids: []const Id, buf: []Event) []Eve
                 if (w.events < 3) add(buf, &n, .{ .event_seen = .{ .id = id, .has_id = true, .retry_ms = 5 } });
                 add(buf, &n, .{ .answered = id });
                 add(buf, &n, .{ .broke = id });
+                add(buf, &n, .{ .too_large = id });
                 add(buf, &n, .{ .refused = id });
                 if (r.session != 0 and w.server_ended[r.session]) add(buf, &n, .{ .expired = id });
             },
@@ -568,7 +510,6 @@ test "every event sequence to depth 5 keeps the model's invariants" {
     var slots: [2]Request = undefined;
     const s: Session = .init(&slots, .{ .max_resumes = 1 });
     try explore(s, slots, .{}, 5, false);
-    // Again, with the server ending each session as soon as it exists.
     try explore(s, slots, .{}, 5, true);
 }
 
@@ -594,12 +535,10 @@ test "a 404 re-initializes once and re-sends only the requests that got it" {
     _ = try steps(&s, &.{ .start, .{ .initialize_answered = .{ .session = true } }, .{ .send = 1 }, .{ .send = 2 } });
     var out = try steps(&s, &.{.{ .expired = 1 }});
     try testing.expectEqualSlices(Effect, &.{.post_initialize}, out.effects());
-    // The second 404 of the same session starts nothing more.
     out = try steps(&s, &.{.{ .expired = 2 }});
     try testing.expectEqual(@as(usize, 0), out.effects().len);
     out = try steps(&s, &.{.{ .initialize_answered = .{ .session = true } }});
     try testing.expectEqualSlices(Effect, &.{ .post_initialized, .{ .post = 1 }, .{ .post = 2 } }, out.effects());
-    // A second 404 for a re-sent request fails it: no loop.
     out = try steps(&s, &.{.{ .expired = 1 }});
     try testing.expectEqual(Effect{ .deliver = .{ .id = 1, .outcome = .failed } }, out.effects()[0]);
 }
@@ -608,7 +547,6 @@ test "a 404 for an older session re-sends at once in the current one, without a 
     var slots: [2]Request = undefined;
     var s: Session = .init(&slots, .{ .listen = false });
     _ = try steps(&s, &.{ .start, .{ .initialize_answered = .{ .session = true } }, .{ .send = 1 }, .{ .send = 2 }, .{ .expired = 1 }, .{ .initialize_answered = .{ .session = true } } });
-    // Request 2 went out in session 1, which ended.
     const out = try steps(&s, &.{.{ .expired = 2 }});
     try testing.expectEqualSlices(Effect, &.{.{ .post = 2 }}, out.effects());
     try testing.expectEqual(@as(u32, 2), s.find(2).?.session);
@@ -623,8 +561,18 @@ test "a broken stream resumes after its event id and retry, and is lost without 
     try testing.expectEqualSlices(Effect, &.{.{ .arm_resume = .{ .id = 1, .after_ms = 500 } }}, out.effects());
     out = try steps(&s, &.{.{ .resume_due = 1 }});
     try testing.expectEqualSlices(Effect, &.{.{ .get_resume = 1 }}, out.effects());
-    // A `retry` without an id is no event id: the stream is lost, not re-POSTed.
     out = try steps(&s, &.{ .{ .event_seen = .{ .id = 2, .has_id = false, .retry_ms = 10 } }, .{ .broke = 2 } });
+    try testing.expectEqualSlices(Effect, &.{.{ .deliver = .{ .id = 2, .outcome = .lost } }}, out.effects());
+}
+
+test "an answer over the message limit is lost at once, even on a stream that could resume" {
+    var slots: [2]Request = undefined;
+    var s: Session = .init(&slots, .{ .listen = false });
+    _ = try steps(&s, &.{ .start, .{ .initialize_answered = .{ .session = true } }, .{ .send = 1 }, .{ .send = 2 } });
+    var out = try steps(&s, &.{ .{ .event_seen = .{ .id = 1, .has_id = true, .retry_ms = 500 } }, .{ .too_large = 1 } });
+    try testing.expectEqualSlices(Effect, &.{.{ .deliver = .{ .id = 1, .outcome = .lost } }}, out.effects());
+    _ = try steps(&s, &.{ .{ .event_seen = .{ .id = 2, .has_id = true, .retry_ms = 5 } }, .{ .broke = 2 }, .{ .resume_due = 2 } });
+    out = try steps(&s, &.{.{ .too_large = 2 }});
     try testing.expectEqualSlices(Effect, &.{.{ .deliver = .{ .id = 2, .outcome = .lost } }}, out.effects());
 }
 
@@ -674,7 +622,6 @@ test "close deletes a live session once and sends nothing after" {
     try testing.expectEqualSlices(Effect, &.{ .delete, .{ .deliver = .{ .id = 1, .outcome = .cancelled } } }, out.effects());
     out = try steps(&s, &.{.{ .send = 2 }});
     try testing.expectEqualSlices(Effect, &.{.{ .deliver = .{ .id = 2, .outcome = .failed } }}, out.effects());
-    // No session id, or one that ended: no DELETE.
     var t: Session = .init(&slots, .{ .listen = false });
     _ = try steps(&t, &.{ .start, .{ .initialize_answered = .{ .session = true } }, .{ .send = 1 }, .{ .expired = 1 } });
     out = try steps(&t, &.{.close});

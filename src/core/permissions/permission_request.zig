@@ -30,11 +30,7 @@ pub const PermissionRequest = struct {
     id: u64 = 0,
     label: []const u8,
     origin: RequestOrigin = .active_session,
-    /// Optional bounded, terminal-safe text displayed as the approval reason.
     explanation: ?[]const u8 = null,
-    /// Optional bounded display projection of dynamic tool arguments.
-    /// Renderers must still treat these bytes as untrusted terminal input.
-    /// Execution must continue to use the original tool call payload.
     tool_arguments_preview: ?[]const u8 = null,
     command: ?[]const u8 = null,
     file: ?FileApprovalRequest = null,

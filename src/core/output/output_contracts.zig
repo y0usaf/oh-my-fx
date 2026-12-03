@@ -1,12 +1,16 @@
 const std = @import("std");
+const build_options = @import("build_options");
+const profile_paths = @import("../shared/profile_paths.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const doctor_runtime = @import("../cli/doctor_runtime.zig");
+const io_mod = @import("../shared/io.zig");
 const model_capabilities = @import("../config/model_capabilities.zig");
 const model_provider = @import("../config/model_provider.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
 const mcp_health = @import("../mcp/health.zig");
 const mode_contract = @import("../modes/mode_contract.zig");
+const host_target = @import("../hosts/target.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
 const permissions = @import("../permissions/permissions.zig");
 const session_codec = @import("../session/session_codec.zig");
@@ -14,14 +18,18 @@ const session_display_metadata = @import("../session/session_display_metadata.zi
 const session_json = @import("../session/session_json.zig");
 const compactor = @import("../compactor/compactor.zig");
 const session_store = @import("../session/session_store.zig");
+const session_list_text = @import("session_list_text.zig");
 const usage = @import("../../usage/usage.zig");
 const local_time = @import("../shared/local_time.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const display_width = @import("../shared/display_width.zig");
 const types = @import("../shared/types.zig");
 const update_notes = @import("../upgrade/update_notes.zig");
 const update_target = @import("../upgrade/update_target.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const workspace_commands = @import("../workspace/workspace_commands.zig");
+const settings_entries = @import("../config/settings_entries.zig");
+const settings_keys = @import("../config/settings_keys.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -38,6 +46,638 @@ pub const OutputFormat = enum {
     json,
 };
 
+pub const usage_exit_code: u8 = 2;
+
+pub const HookStatus = enum { trusted, waiting, changed, disabled };
+
+pub const HookRow = struct {
+    id: []const u8,
+    event: []const u8,
+    matcher: ?[]const u8,
+    command: []const u8,
+    layer: []const u8,
+    file: []const u8,
+    status: HookStatus,
+    trusted_by_agent: bool = false,
+};
+
+pub const HookProblem = struct {
+    file: []const u8,
+    where: []const u8,
+    message: []const u8,
+};
+
+pub const HookListSnapshot = struct {
+    enabled: bool,
+    workspace: []const u8,
+    trust_refused: bool,
+    hooks: []const HookRow = &.{},
+    problems: []const HookProblem = &.{},
+    checked_files: []const []const u8 = &.{},
+
+    pub fn render(self: HookListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderJson(self: HookListSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.print("{{\"kind\":\"hook_list\",\"enabled\":{},\"workspace\":", .{self.enabled});
+        try text_utils.writeJsonCompact(self.workspace, &out.writer);
+        try out.writer.print(",\"trust_refused\":{},\"hooks\":[", .{self.trust_refused});
+        for (self.hooks, 0..) |hook, index| {
+            if (index > 0) try out.writer.writeByte(',');
+            try out.writer.writeByte('{');
+            try writeHookRowFields(&out.writer, hook);
+            try out.writer.writeByte('}');
+        }
+        try out.writer.writeAll("],\"problems\":[");
+        for (self.problems, 0..) |problem, index| {
+            if (index > 0) try out.writer.writeByte(',');
+            try out.writer.writeAll("{\"file\":");
+            try text_utils.writeJsonCompact(problem.file, &out.writer);
+            try out.writer.writeAll(",\"where\":");
+            try text_utils.writeJsonCompact(problem.where, &out.writer);
+            try out.writer.writeAll(",\"message\":");
+            try text_utils.writeJsonCompact(problem.message, &out.writer);
+            try out.writer.writeByte('}');
+        }
+        try out.writer.writeAll("]}");
+        return try out.toOwnedSlice();
+    }
+
+    fn renderText(self: HookListSnapshot, alloc: Allocator) ![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+
+        try w.print("Hooks for {f}", .{text_utils.terminalSafe(self.workspace)});
+        if (!self.enabled) try w.writeAll(" (experimental.hooks is off: no hook runs)");
+        try w.writeByte('\n');
+        if (self.hooks.len == 0) {
+            try w.writeAll("No hooks for this workspace.\n");
+            try w.writeAll("fx reads hook files from:\n");
+            for (self.checked_files) |file| {
+                try w.writeAll("  ");
+                try writeSafePath(alloc, w, file);
+                try w.writeByte('\n');
+            }
+        } else {
+            try writeHookTable(arena_state.allocator(), w, self.hooks);
+            try w.writeByte('\n');
+            try writeHookSummary(w, self.hooks, self.trust_refused);
+        }
+        if (self.trust_refused) try w.writeAll("\nThe trust file was refused, so no hook runs. See the problems below.\n");
+        if (self.problems.len > 0) {
+            try w.writeAll("\nProblems:\n");
+            for (self.problems) |problem| {
+                try w.writeAll("  ");
+                try writeSafePath(alloc, w, problem.file);
+                if (problem.where.len > 0) try w.print(" ({f})", .{text_utils.terminalSafe(problem.where)});
+                try w.print(": {f}\n", .{text_utils.terminalSafe(problem.message)});
+            }
+        }
+        return try out.toOwnedSlice();
+    }
+};
+
+pub const HookShowSnapshot = struct {
+    hook: HookRow,
+    hook_type: []const u8 = "command",
+    timeout_ms: u32,
+    on_failure: []const u8,
+    named_files: []const []const u8 = &.{},
+    named_files_dropped: usize = 0,
+
+    pub fn render(self: HookShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderJson(self: HookShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"kind\":\"hook_show\",\"hook\":{");
+        try writeHookRowFields(&out.writer, self.hook);
+        try out.writer.writeAll(",\"type\":");
+        try text_utils.writeJsonCompact(self.hook_type, &out.writer);
+        try out.writer.writeAll(",\"timeout_seconds\":");
+        try writeSeconds(&out.writer, self.timeout_ms);
+        try out.writer.writeAll(",\"on_failure\":");
+        try text_utils.writeJsonCompact(self.on_failure, &out.writer);
+        try out.writer.writeAll(",\"named_files\":[");
+        for (self.named_files, 0..) |file, index| {
+            if (index > 0) try out.writer.writeByte(',');
+            try text_utils.writeJsonCompact(file, &out.writer);
+        }
+        try out.writer.writeAll("],\"named_files_dropped\":");
+        try out.writer.print("{d}", .{self.named_files_dropped});
+        try out.writer.writeAll("}}");
+        return try out.toOwnedSlice();
+    }
+
+    fn renderText(self: HookShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+
+        try w.print("id: {f}\n", .{text_utils.terminalSafe(self.hook.id)});
+        try w.print("event: {s}\n", .{self.hook.event});
+        try w.print("matcher: {f}\n", .{text_utils.terminalSafe(self.hook.matcher orelse "none")});
+        try w.print("command: {f}\n", .{text_utils.terminalSafe(self.hook.command)});
+        try w.print("layer: {s}\n", .{self.hook.layer});
+        try w.writeAll("file: ");
+        try writeSafePath(alloc, w, self.hook.file);
+        try w.writeByte('\n');
+        try w.print("status: {s}\n", .{hookStatusText(self.hook)});
+        try w.print("type: {s}\n", .{self.hook_type});
+        try w.writeAll("timeout_seconds: ");
+        try writeSeconds(w, self.timeout_ms);
+        try w.writeByte('\n');
+        try w.print("on_failure: {s}\n", .{self.on_failure});
+        try w.writeAll("named_files: ");
+        if (self.named_files.len == 0) try w.writeAll("none");
+        for (self.named_files, 0..) |file, index| {
+            if (index > 0) try w.writeAll(", ");
+            try w.print("{f}", .{text_utils.terminalSafe(file)});
+        }
+        try w.writeByte('\n');
+        try w.print("named_files_dropped: {d}\n", .{self.named_files_dropped});
+        return try out.toOwnedSlice();
+    }
+};
+
+pub const HookLogEntry = struct {
+    time_ms: i64,
+    event: []const u8,
+    match: ?[]const u8,
+    surface: []const u8,
+    session_id: ?[]const u8,
+    ran: usize,
+    decision: []const u8,
+    decided_by: ?[]const u8,
+    reason: ?[]const u8,
+    notices: usize,
+};
+
+pub const HookLogSnapshot = struct {
+    file: []const u8,
+    entries: []const HookLogEntry = &.{},
+    skipped_lines: usize = 0,
+
+    pub fn render(self: HookLogSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderJson(self: HookLogSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeAll("{\"kind\":\"hook_log\",\"file\":");
+        try text_utils.writeJsonCompact(self.file, w);
+        try w.writeAll(",\"entries\":[");
+        for (self.entries, 0..) |entry, index| {
+            if (index > 0) try w.writeByte(',');
+            try w.print("{{\"time_ms\":{d},\"event\":", .{entry.time_ms});
+            try text_utils.writeJsonCompact(entry.event, w);
+            try w.writeAll(",\"match\":");
+            try writeJsonOptionalString(w, entry.match);
+            try w.writeAll(",\"surface\":");
+            try text_utils.writeJsonCompact(entry.surface, w);
+            try w.writeAll(",\"session_id\":");
+            try writeJsonOptionalString(w, entry.session_id);
+            try w.print(",\"ran\":{d},\"decision\":", .{entry.ran});
+            try text_utils.writeJsonCompact(entry.decision, w);
+            try w.writeAll(",\"decided_by\":");
+            try writeJsonOptionalString(w, entry.decided_by);
+            try w.writeAll(",\"reason\":");
+            try writeJsonOptionalString(w, entry.reason);
+            try w.print(",\"notices\":{d}}}", .{entry.notices});
+        }
+        try w.print("],\"skipped_lines\":{d}}}", .{self.skipped_lines});
+        return try out.toOwnedSlice();
+    }
+
+    fn renderText(self: HookLogSnapshot, alloc: Allocator) ![]u8 {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        if (self.entries.len == 0) {
+            try w.writeAll("No hook has run yet.\n");
+            try w.writeAll("Log: ");
+            try writeSafePath(alloc, w, self.file);
+            try w.writeByte('\n');
+        } else {
+            try writeHookLogTable(arena_state.allocator(), w, self.entries);
+        }
+        if (self.skipped_lines > 0) {
+            try w.print("{d} {s} could not be read.\n", .{ self.skipped_lines, if (self.skipped_lines == 1) "line" else "lines" });
+        }
+        return try out.toOwnedSlice();
+    }
+};
+
+fn writeHookLogTable(arena: Allocator, w: *std.Io.Writer, entries: []const HookLogEntry) !void {
+    const header = [_][]const u8{ "TIME", "EVENT", "MATCH", "RAN", "DECISION", "BY" };
+    const cells = try arena.alloc([6][]const u8, entries.len + 1);
+    cells[0] = header;
+    for (entries, 1..) |entry, row| {
+        var time_buf: [19]u8 = undefined;
+        cells[row] = .{
+            try arena.dupe(u8, formatLogTime(&time_buf, entry.time_ms)),
+            try safeCell(arena, entry.event),
+            try safeCell(arena, entry.match orelse "-"),
+            try arena.print("{d}", .{entry.ran}),
+            try safeCell(arena, entry.decision),
+            try safeCell(arena, entry.decided_by orelse "-"),
+        };
+    }
+    var widths: [6]usize = @splat(0);
+    for (cells) |row| for (row, 0..) |cell, column| {
+        widths[column] = @max(widths[column], cell.len);
+    };
+    for (cells, 0..) |row, index| {
+        for (row, 0..) |cell, column| {
+            try w.writeAll(cell);
+            if (column + 1 == row.len) break;
+            for (0..widths[column] - cell.len + 2) |_| try w.writeByte(' ');
+        }
+        try w.writeByte('\n');
+        if (index > 0) {
+            if (entries[index - 1].reason) |reason| try w.print("  reason: {f}\n", .{text_utils.terminalSafe(reason)});
+        }
+    }
+}
+
+fn formatLogTime(buf: *[19]u8, ms: i64) []const u8 {
+    const reading = local_time.local(ms) orelse return "unknown";
+    return std.mem.print(buf, "{d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2}:{d:0>2}", .{
+        reading.year,
+        reading.month.numeric(),
+        reading.day,
+        reading.hour,
+        reading.minute,
+        reading.second,
+    }) catch "unknown";
+}
+
+pub const HookNoticeRow = struct {
+    kind: []const u8,
+    hook_id: []const u8,
+    text: []const u8,
+};
+
+pub const HookTestSnapshot = struct {
+    event: []const u8,
+    match: ?[]const u8 = null,
+    ran: usize,
+    trust_refused: bool,
+    skipped_waiting: usize = 0,
+    decision: []const u8,
+    reason: ?[]const u8 = null,
+    decided_by: ?[]const u8 = null,
+    updated_input: ?[]const u8 = null,
+    updated_input_is_json: bool = false,
+    additional_context: ?[]const u8 = null,
+    continue_reason: ?[]const u8 = null,
+    stop_reason: ?[]const u8 = null,
+    updated_output: ?[]const u8 = null,
+    retry: bool = false,
+    notices: []const HookNoticeRow = &.{},
+
+    pub fn render(self: HookTestSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderJson(self: HookTestSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.writeAll("{\"kind\":\"hook_test\",\"event\":");
+        try text_utils.writeJsonCompact(self.event, w);
+        try w.print(",\"ran\":{d},\"decision\":", .{self.ran});
+        try text_utils.writeJsonCompact(self.decision, w);
+        try w.writeAll(",\"reason\":");
+        try writeJsonOptionalString(w, self.reason);
+        try w.writeAll(",\"decided_by\":");
+        try writeJsonOptionalString(w, self.decided_by);
+        try w.writeAll(",\"updated_input\":");
+        if (self.updated_input) |text| {
+            if (self.updated_input_is_json) {
+                try w.writeAll(text);
+            } else {
+                try text_utils.writeJsonCompact(text, w);
+            }
+        } else {
+            try w.writeAll("null");
+        }
+        try w.writeAll(",\"additional_context\":");
+        try writeJsonOptionalString(w, self.additional_context);
+        try w.writeAll(",\"continue_reason\":");
+        try writeJsonOptionalString(w, self.continue_reason);
+        try w.writeAll(",\"stop_reason\":");
+        try writeJsonOptionalString(w, self.stop_reason);
+        try w.writeAll(",\"updated_output\":");
+        try writeJsonOptionalString(w, self.updated_output);
+        try w.print(",\"retry\":{},\"notices\":[", .{self.retry});
+        for (self.notices, 0..) |notice, index| {
+            if (index > 0) try w.writeByte(',');
+            try w.writeAll("{\"kind\":");
+            try text_utils.writeJsonCompact(notice.kind, w);
+            try w.writeAll(",\"hook_id\":");
+            try text_utils.writeJsonCompact(notice.hook_id, w);
+            try w.writeAll(",\"text\":");
+            try text_utils.writeJsonCompact(notice.text, w);
+            try w.writeByte('}');
+        }
+        try w.print("],\"trust_refused\":{},\"skipped_waiting\":{d}}}", .{ self.trust_refused, self.skipped_waiting });
+        return try out.toOwnedSlice();
+    }
+
+    fn renderText(self: HookTestSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        if (self.ran == 0) {
+            try w.print("No hook matched {s}", .{self.event});
+            if (self.match) |value| try w.print(" for \"{f}\"", .{text_utils.terminalSafe(value)});
+            try w.writeAll(".\n");
+            if (self.trust_refused) try w.writeAll("The trust file was refused, so no hook runs.\n");
+            try writeSkippedWaiting(w, self.skipped_waiting);
+            return try out.toOwnedSlice();
+        }
+        try w.print("Ran {d} {s} for {s}.\n", .{ self.ran, if (self.ran == 1) "hook" else "hooks", self.event });
+        try writeSkippedWaiting(w, self.skipped_waiting);
+        try w.print("decision: {s}\n", .{self.decision});
+        try writeTextOptionalLine(w, "reason", self.reason);
+        try writeTextOptionalLine(w, "decided_by", self.decided_by);
+        try writeTextOptionalLine(w, "updated_input", self.updated_input);
+        try writeTextOptionalLine(w, "additional_context", self.additional_context);
+        try writeTextOptionalLine(w, "continue_reason", self.continue_reason);
+        try writeTextOptionalLine(w, "stop_reason", self.stop_reason);
+        try writeTextOptionalLine(w, "updated_output", self.updated_output);
+        if (self.retry) try w.writeAll("retry: true\n");
+        for (self.notices) |notice| {
+            try w.print("notice: {s} from {f}: {f}\n", .{
+                notice.kind,
+                text_utils.terminalSafe(notice.hook_id),
+                text_utils.terminalSafe(notice.text),
+            });
+        }
+        return try out.toOwnedSlice();
+    }
+};
+
+fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) !void {
+    if (value) |text| {
+        try text_utils.writeJsonCompact(text, writer);
+    } else {
+        try writer.writeAll("null");
+    }
+}
+
+fn writeSkippedWaiting(writer: *std.Io.Writer, count: usize) !void {
+    if (count == 0) return;
+    try writer.print("Skipped {d} waiting {s}: fx's own agent runs only trusted hooks.\n", .{ count, if (count == 1) "hook" else "hooks" });
+}
+
+fn writeTextOptionalLine(writer: *std.Io.Writer, label: []const u8, value: ?[]const u8) !void {
+    const text = value orelse return;
+    try writer.print("{s}: {f}\n", .{ label, text_utils.terminalSafe(text) });
+}
+
+pub const HookTrustSnapshot = struct {
+    trusted: []const []const u8,
+    file: []const u8,
+    by_agent: bool = false,
+
+    pub fn render(self: HookTrustSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderJson(self: HookTrustSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"kind\":\"hook_trust\",\"trusted\":[");
+        for (self.trusted, 0..) |id, index| {
+            if (index > 0) try out.writer.writeByte(',');
+            try text_utils.writeJsonCompact(id, &out.writer);
+        }
+        try out.writer.writeAll("]");
+        if (self.by_agent) try out.writer.writeAll(",\"trusted_by\":\"agent\"");
+        try out.writer.writeAll(",\"file\":");
+        try text_utils.writeJsonCompact(self.file, &out.writer);
+        try out.writer.writeByte('}');
+        return try out.toOwnedSlice();
+    }
+
+    fn renderText(self: HookTrustSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        const by = if (self.by_agent) " by fx's agent" else "";
+        if (self.trusted.len == 0) {
+            try w.writeAll("No hook waits for trust.\n");
+            return try out.toOwnedSlice();
+        }
+        if (self.trusted.len == 1) {
+            try w.print("Trusted hook {f}{s}.", .{ text_utils.terminalSafe(self.trusted[0]), by });
+        } else {
+            try w.print("Trusted {d} hooks{s}: ", .{ self.trusted.len, by });
+            for (self.trusted, 0..) |id, index| {
+                if (index > 0) try w.writeAll(", ");
+                try w.print("{f}", .{text_utils.terminalSafe(id)});
+            }
+            try w.writeByte('.');
+        }
+        try w.writeAll(" Saved to ");
+        try writeSafePath(alloc, w, self.file);
+        try w.writeAll(".\n");
+        return try out.toOwnedSlice();
+    }
+};
+
+pub const HookStateSnapshot = struct {
+    id: []const u8,
+    disabled: bool,
+    file: []const u8,
+
+    pub fn render(self: HookStateSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderJson(self: HookStateSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"kind\":\"hook_state\",\"id\":");
+        try text_utils.writeJsonCompact(self.id, &out.writer);
+        try out.writer.print(",\"disabled\":{},\"file\":", .{self.disabled});
+        try text_utils.writeJsonCompact(self.file, &out.writer);
+        try out.writer.writeByte('}');
+        return try out.toOwnedSlice();
+    }
+
+    fn renderText(self: HookStateSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const w = &out.writer;
+        try w.print("{s} hook {f} for this workspace. Saved to ", .{
+            if (self.disabled) "Disabled" else "Enabled",
+            text_utils.terminalSafe(self.id),
+        });
+        try writeSafePath(alloc, w, self.file);
+        try w.writeAll(".\n");
+        return try out.toOwnedSlice();
+    }
+};
+
+fn writeHookRowFields(writer: *std.Io.Writer, hook: HookRow) !void {
+    try writer.writeAll("\"id\":");
+    try text_utils.writeJsonCompact(hook.id, writer);
+    try writer.writeAll(",\"event\":");
+    try text_utils.writeJsonCompact(hook.event, writer);
+    try writer.writeAll(",\"matcher\":");
+    if (hook.matcher) |matcher| {
+        try text_utils.writeJsonCompact(matcher, writer);
+    } else {
+        try writer.writeAll("null");
+    }
+    try writer.writeAll(",\"command\":");
+    try text_utils.writeJsonCompact(hook.command, writer);
+    try writer.writeAll(",\"layer\":");
+    try text_utils.writeJsonCompact(hook.layer, writer);
+    try writer.writeAll(",\"file\":");
+    try text_utils.writeJsonCompact(hook.file, writer);
+    try writer.print(",\"status\":\"{s}\"", .{@tagName(hook.status)});
+    if (hook.trusted_by_agent and hook.status == .trusted) try writer.writeAll(",\"trusted_by\":\"agent\"");
+}
+
+fn hookStatusText(hook: HookRow) []const u8 {
+    if (hook.status == .trusted and hook.trusted_by_agent) return "trusted (by agent)";
+    return @tagName(hook.status);
+}
+
+fn writeHookTable(arena: Allocator, w: *std.Io.Writer, hooks: []const HookRow) !void {
+    const header = [_][]const u8{ "ID", "EVENT", "MATCHER", "STATUS", "FILE" };
+    const cells = try arena.alloc([5][]const u8, hooks.len + 1);
+    cells[0] = header;
+    for (hooks, 1..) |hook, row| {
+        cells[row] = .{
+            try safeCell(arena, hook.id),
+            hook.event,
+            try safeCell(arena, hook.matcher orelse "-"),
+            hookStatusText(hook),
+            try safeCell(arena, try displayPath(arena, hook.file)),
+        };
+    }
+    var widths: [5]usize = @splat(0);
+    for (cells) |row| for (row, 0..) |cell, column| {
+        widths[column] = @max(widths[column], cell.len);
+    };
+    for (cells) |row| {
+        for (row, 0..) |cell, column| {
+            try w.writeAll(cell);
+            if (column + 1 == row.len) break;
+            for (0..widths[column] - cell.len + 2) |_| try w.writeByte(' ');
+        }
+        try w.writeByte('\n');
+    }
+}
+
+fn writeHookSummary(w: *std.Io.Writer, hooks: []const HookRow, trust_refused: bool) !void {
+    var trusted: usize = 0;
+    var waiting: usize = 0;
+    var changed: usize = 0;
+    var disabled: usize = 0;
+    for (hooks) |hook| switch (hook.status) {
+        .trusted => trusted += 1,
+        .waiting => waiting += 1,
+        .changed => changed += 1,
+        .disabled => disabled += 1,
+    };
+    try w.print("{d} {s}: {d} trusted, {d} waiting for trust", .{
+        hooks.len,
+        if (hooks.len == 1) "hook" else "hooks",
+        trusted,
+        waiting,
+    });
+    if (changed > 0) try w.print(", {d} changed since trusted", .{changed});
+    if (disabled > 0) try w.print(", {d} disabled", .{disabled});
+    try w.writeByte('.');
+    if (!trust_refused) {
+        if (firstWithStatus(hooks, .changed)) |hook| {
+            try w.print(" Run fx hook trust {f} to trust it again.", .{text_utils.terminalSafe(hook.id)});
+        } else if (firstWithStatus(hooks, .waiting)) |hook| {
+            try w.print(" Run fx hook trust {f} to trust one.", .{text_utils.terminalSafe(hook.id)});
+        }
+    }
+    try w.writeByte('\n');
+}
+
+fn firstWithStatus(hooks: []const HookRow, status: HookStatus) ?HookRow {
+    for (hooks) |hook| {
+        if (hook.status == status) return hook;
+    }
+    return null;
+}
+
+fn displayPath(arena: Allocator, path: []const u8) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try profile_paths.writeDisplayText(&out.writer, path);
+    return try out.toOwnedSlice();
+}
+
+fn safeCell(arena: Allocator, text: []const u8) ![]u8 {
+    return arena.print("{f}", .{text_utils.terminalSafe(text)});
+}
+
+fn writeSafePath(alloc: Allocator, writer: *std.Io.Writer, path: []const u8) !void {
+    var display: std.Io.Writer.Allocating = .init(alloc);
+    defer display.deinit();
+    try profile_paths.writeDisplayText(&display.writer, path);
+    try writer.print("{f}", .{text_utils.terminalSafe(display.written())});
+}
+
+fn writeSeconds(writer: *std.Io.Writer, ms: u32) std.Io.Writer.Error!void {
+    try writer.print("{d}", .{ms / 1000});
+    const fraction = ms % 1000;
+    if (fraction == 0) return;
+    var digits: [3]u8 = .{
+        '0' + @as(u8, @intCast(fraction / 100)),
+        '0' + @as(u8, @intCast(fraction / 10 % 10)),
+        '0' + @as(u8, @intCast(fraction % 10)),
+    };
+    var len: usize = digits.len;
+    while (digits[len - 1] == '0') len -= 1;
+    try writer.print(".{s}", .{digits[0..len]});
+}
+
+pub const terminal_hung_up_exit_code: u8 = if (host_target.is_wasm)
+    1
+else
+    128 + @as(u8, @intCast(@backingInt(std.posix.SIG.HUP)));
+
 pub const CommandFailureSnapshot = struct {
     kind: []const u8,
     message: []const u8,
@@ -48,11 +688,11 @@ pub const CommandFailureSnapshot = struct {
         defer out.deinit();
 
         try out.writer.writeAll("{\"kind\":");
-        try std.json.Stringify.value(self.kind, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.kind, &out.writer);
         try out.writer.writeAll(",\"error\":");
-        try std.json.Stringify.value(self.message, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.message, &out.writer);
         try out.writer.writeAll(",\"code\":");
-        try std.json.Stringify.value(self.code, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.code, &out.writer);
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
     }
@@ -60,7 +700,6 @@ pub const CommandFailureSnapshot = struct {
 
 pub const UsageSnapshot = struct {
     snapshot: *const usage.Snapshot,
-    /// The period the totals and model rows cover.
     period: usage.Period = .month,
 
     pub fn render(
@@ -82,7 +721,6 @@ pub const UsageSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
 
-        // The period stays in UTC days, the days AI Gateway reports by.
         try out.writer.print("Usage ({s}, UTC) from AI Gateway", .{v.period.label()});
         if (v.fetched_at_ms) |ms| try writeLocalClock(&out.writer, ", updated ", ms);
         try out.writer.writeByte('\n');
@@ -125,7 +763,6 @@ pub const UsageSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
-    /// A ChatGPT plan through Codex: the plan, credits and each limit window.
     fn renderCodexText(self: UsageSnapshot, alloc: Allocator) ![]u8 {
         const s = self.snapshot;
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -179,7 +816,6 @@ pub const UsageSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
-    /// A Grok plan: its allowance this period, by product, and its credits.
     fn renderGrokText(self: UsageSnapshot, alloc: Allocator) ![]u8 {
         const s = self.snapshot;
         var out: std.Io.Writer.Allocating = .init(alloc);
@@ -252,21 +888,21 @@ pub const UsageSnapshot = struct {
             .grok => "grok",
             .member, .api_key => "ai_gateway",
         }});
-        try std.json.Stringify.value(v.period.label(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(v.period.label(), &out.writer);
         try out.writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(@tagName(s.status), .{}, &out.writer);
+        try text_utils.writeJsonCompact(@tagName(s.status), &out.writer);
         try out.writer.writeAll(",\"reason\":");
         switch (s.status) {
-            .failed => |f| try std.json.Stringify.value(@tagName(f), .{}, &out.writer),
-            .unavailable => |u| try std.json.Stringify.value(@tagName(u), .{}, &out.writer),
+            .failed => |f| try text_utils.writeJsonCompact(@tagName(f), &out.writer),
+            .unavailable => |u| try text_utils.writeJsonCompact(@tagName(u), &out.writer),
             .ready, .fetching => try out.writer.writeAll("null"),
         }
         try out.writer.writeAll(",\"fetched_at_ms\":");
-        if (s.fetchedAtMs()) |ms| try out.writer.print("{d}", .{ms}) else try out.writer.writeAll("null");
+        if (s.fetchedAtMsFor(self.period)) |ms| try out.writer.print("{d}", .{ms}) else try out.writer.writeAll("null");
         try out.writer.writeAll(",\"budget\":");
         if (v.budget) |b| {
             try out.writer.print("{{\"limit\":{d},\"spent\":{d},\"period\":", .{ b.limit, b.spent });
-            try std.json.Stringify.value(@tagName(b.period), .{}, &out.writer);
+            try text_utils.writeJsonCompact(@tagName(b.period), &out.writer);
             try out.writer.writeByte('}');
         } else try out.writer.writeAll("null");
         try out.writer.writeAll(",\"totals\":");
@@ -275,22 +911,20 @@ pub const UsageSnapshot = struct {
         for (v.models, 0..) |model, index| {
             if (index > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"model\":");
-            try std.json.Stringify.value(model.model, .{}, &out.writer);
+            try text_utils.writeJsonCompact(model.model, &out.writer);
             try out.writer.writeAll(",\"totals\":");
             try writeUsageTotalsJson(&out.writer, model.totals);
             try out.writer.writeByte('}');
         }
         try out.writer.writeAll("],\"codex\":");
-        try std.json.Stringify.value(s.codex_usage, .{}, &out.writer);
+        try text_utils.writeJsonCompact(s.codex_usage, &out.writer);
         try out.writer.writeAll(",\"grok\":");
-        try std.json.Stringify.value(s.grok_usage, .{}, &out.writer);
+        try text_utils.writeJsonCompact(s.grok_usage, &out.writer);
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
     }
 };
 
-/// Tokens by period, then records, habits and the most used plugins and
-/// skills. Missing numbers read `-`.
 fn writeCodexProfileText(writer: *std.Io.Writer, alloc: Allocator, s: *const usage.Snapshot, p: usage.codex.Profile) !void {
     try writer.writeAll("Tokens        ");
     const periods = [_]struct { value: ?u64, label: []const u8 }{
@@ -322,7 +956,6 @@ fn writeCodexProfileText(writer: *std.Io.Writer, alloc: Allocator, s: *const usa
     try writer.writeByte('\n');
 }
 
-/// Each model's and surface's share of `period`, largest first.
 fn writeCodexSharesText(writer: *std.Io.Writer, alloc: Allocator, s: *const usage.Snapshot, period: usage.Period) !void {
     var buf: [usage.codex.max_shares]usage.codex.Share = undefined;
     inline for (.{ "model", "surface" }) |what| {
@@ -347,26 +980,22 @@ fn writeOptionalCount(writer: *std.Io.Writer, value: ?u64) !void {
     if (value) |v| try writer.print("{d}", .{v}) else try writer.writeAll("-");
 }
 
-/// `<prefix>08:14 PDT` for a timestamp in milliseconds, in local time.
 fn writeLocalClock(writer: *std.Io.Writer, prefix: []const u8, ms: i64) !void {
     try writer.writeAll(prefix);
     const reading = local_time.local(ms) orelse return writer.writeAll("unknown");
     try writeClock(writer, &reading);
 }
 
-/// `08:14 PDT`.
 fn writeClock(writer: *std.Io.Writer, reading: *const local_time.Reading) !void {
     try writer.print("{d:0>2}:{d:0>2} {s}", .{ reading.hour, reading.minute, reading.zoneName() });
 }
 
-/// `Oct 11, 2026`.
 fn formatDate(buf: *[24]u8, reading: *const local_time.Reading) []const u8 {
     const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
     const month = months[reading.month.numeric() - 1];
     return std.mem.print(buf, "{s} {d}, {d}", .{ month, reading.day, reading.year }) catch "Unknown";
 }
 
-/// `Refresh failed: <why>.`, naming the service the numbers come from.
 fn writeUsageFailure(writer: *std.Io.Writer, failure: usage.Failure, service: []const u8) !void {
     try writer.writeAll("Refresh failed: ");
     switch (failure) {
@@ -384,7 +1013,6 @@ fn writeUsageFailure(writer: *std.Io.Writer, failure: usage.Failure, service: []
     try writer.writeAll(".\n");
 }
 
-/// `$12.50` for an amount in US cents, or `-`.
 fn writeOptionalCents(writer: *std.Io.Writer, value: ?i64) !void {
     const cents: u64 = @intCast(@max(value orelse return writer.writeAll("-"), 0));
     try writer.print("${d}.{d:0>2}", .{ cents / 100, cents % 100 });
@@ -415,11 +1043,153 @@ pub fn workspaceErrorMessage(err: anyerror) ?[]const u8 {
         error.UnknownAdditionalDirectory => "directory is not configured as an additional workspace",
         error.PrimaryDirectory => "the primary workspace cannot be added or removed",
         error.TooManyDirectories => "additional directory limit reached",
-        error.HomeNotSet => "HOME is not set",
+        error.HomeNotSet => io_mod.no_home_dir_reason,
         error.SettingsStoreUnavailable => "settings are unavailable",
         error.DurablePathUnsafe, error.PrivateStatePermissionsUnsupported => "settings path is unsafe",
         else => "workspace update failed",
     };
+}
+
+pub const ConfigUnknownSetting = struct {
+    key: settings_keys.UnknownKey,
+    file: []const u8,
+    suggestion: ?[]const u8 = null,
+};
+
+pub const ConfigSnapshot = struct {
+    entries: []const settings_entries.Entry,
+    unknown: []const ConfigUnknownSetting = &.{},
+    workspace_root: []const u8,
+    show_origin: bool = false,
+    value_only: bool = false,
+
+    pub fn render(self: ConfigSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    fn renderText(self: ConfigSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        for (self.entries) |entry| {
+            if (self.show_origin) {
+                switch (entry.origin) {
+                    .project => try out.writer.writeAll("file:.fx.json"),
+                    .global => try out.writer.writeAll(profile_paths.displayText("file:~/.fx/settings.json")),
+                    .workspace => {
+                        try out.writer.writeAll("workspace:");
+                        try writeTerminalSafe(&out.writer, alloc, self.workspace_root);
+                    },
+                    .env => try out.writer.print("env:{s}", .{entry.variable.?}),
+                    .default => try out.writer.writeAll("default"),
+                }
+                try out.writer.writeByte('\t');
+            }
+            if (!self.value_only) {
+                try writeTerminalSafe(&out.writer, alloc, entry.key);
+                try out.writer.writeByte('=');
+            }
+            try writeConfigValue(&out.writer, alloc, entry.value);
+            try out.writer.writeByte('\n');
+        }
+        return try out.toOwnedSlice();
+    }
+
+    fn renderJson(self: ConfigSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"kind\":\"config\",\"entries\":[");
+        for (self.entries, 0..) |entry, index| {
+            if (index > 0) try out.writer.writeByte(',');
+            try out.writer.writeAll("{\"key\":");
+            try text_utils.writeJsonCompact(entry.key, &out.writer);
+            try out.writer.writeAll(",\"value\":");
+            try text_utils.writeJsonCompact(entry.value, &out.writer);
+            try out.writer.print(",\"origin\":\"{s}\"", .{@tagName(entry.origin)});
+            if (entry.origin == .env) {
+                try out.writer.writeAll(",\"variable\":");
+                try text_utils.writeJsonCompact(entry.variable.?, &out.writer);
+            } else if (entry.origin != .default) {
+                try out.writer.writeAll(",\"file\":");
+                try text_utils.writeJsonCompact(if (entry.origin == .project) ".fx.json" else profile_paths.displayText("~/.fx/settings.json"), &out.writer);
+            }
+            if (entry.origin == .workspace) {
+                try out.writer.writeAll(",\"workspace\":");
+                try text_utils.writeJsonCompact(self.workspace_root, &out.writer);
+            }
+            try out.writer.writeByte('}');
+        }
+        try out.writer.writeAll("],\"unknown\":[");
+        for (self.unknown, 0..) |unknown, index| {
+            if (index > 0) try out.writer.writeByte(',');
+            try out.writer.writeAll("{\"key\":\"");
+            if (unknown.key.parent) |parent| try std.json.Stringify.encodeJsonStringChars(parent, .{}, &out.writer);
+            if (unknown.key.parent != null) try out.writer.writeByte('.');
+            try std.json.Stringify.encodeJsonStringChars(unknown.key.name, .{}, &out.writer);
+            try out.writer.writeAll("\",\"file\":");
+            try text_utils.writeJsonCompact(unknown.file, &out.writer);
+            try out.writer.writeAll(",\"workspace\":");
+            try text_utils.writeJsonCompact(unknown.key.workspace, &out.writer);
+            try out.writer.writeAll(",\"suggestion\":");
+            try text_utils.writeJsonCompact(unknown.suggestion, &out.writer);
+            try out.writer.writeByte('}');
+        }
+        try out.writer.writeAll("]}");
+        return try out.toOwnedSlice();
+    }
+};
+
+pub const ConfigChangeSnapshot = struct {
+    unset: bool,
+    key: []const u8,
+    value: ?std.json.Value = null,
+    changed: bool,
+
+    pub fn render(self: ConfigChangeSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        switch (format) {
+            .text => {
+                try writeTerminalSafe(&out.writer, alloc, self.key);
+                if (self.unset) {
+                    try out.writer.writeAll(if (self.changed) profile_paths.displayText(" removed from ~/.fx/settings.json.\n") else profile_paths.displayText(" isn't set in ~/.fx/settings.json.\n"));
+                } else {
+                    try out.writer.writeAll(if (self.changed) " set to " else " is already ");
+                    try writeConfigValue(&out.writer, alloc, self.value orelse .null);
+                    try out.writer.writeAll(if (self.changed) profile_paths.displayText(" in ~/.fx/settings.json.\n") else ".\n");
+                }
+            },
+            .json => {
+                try out.writer.print("{{\"kind\":\"config\",\"action\":\"{s}\",\"key\":", .{if (self.unset) "unset" else "set"});
+                try text_utils.writeJsonCompact(self.key, &out.writer);
+                try out.writer.writeAll(",\"value\":");
+                try text_utils.writeJsonCompact(self.value orelse .null, &out.writer);
+                try out.writer.print(",\"changed\":{},\"file\":", .{self.changed});
+                try text_utils.writeJsonCompact(profile_paths.displayText("~/.fx/settings.json"), &out.writer);
+                try out.writer.writeByte('}');
+            },
+        }
+        return try out.toOwnedSlice();
+    }
+};
+
+fn writeConfigValue(writer: *std.Io.Writer, alloc: Allocator, value: std.json.Value) !void {
+    switch (value) {
+        .string => |text| try writeTerminalSafe(writer, alloc, text),
+        .number_string => |text| try writeTerminalSafe(writer, alloc, text),
+        .bool => |flag| try writer.writeAll(if (flag) "true" else "false"),
+        .integer => |number| try writer.print("{d}", .{number}),
+        .float => |number| try writer.print("{d}", .{number}),
+        .null => try writer.writeAll("null"),
+        .array, .object => {
+            var json: std.Io.Writer.Allocating = .init(alloc);
+            defer json.deinit();
+            try text_utils.writeJsonCompact(value, &json.writer);
+            try writeTerminalSafe(writer, alloc, json.written());
+        },
+    }
 }
 
 pub const WorkspaceSnapshot = struct {
@@ -533,15 +1303,15 @@ pub const WorkspaceSnapshot = struct {
         const action = if (self.mutation) |mutation| mutation.action else "list";
         const changed = if (self.mutation) |mutation| mutation.saved_changed or mutation.runtime_changed else false;
         try out.writer.writeAll("{\"kind\":\"workspace\",\"action\":");
-        try std.json.Stringify.value(action, .{}, &out.writer);
+        try text_utils.writeJsonCompact(action, &out.writer);
         try out.writer.print(",\"changed\":{}", .{changed});
         try out.writer.writeAll(",\"primary_directory\":");
-        try std.json.Stringify.value(self.primary_directory, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.primary_directory, &out.writer);
         try out.writer.print(",\"saved_suppressed\":{},\"limit\":{d}", .{ self.saved_suppressed, workspace_access.max_additional_directories });
         if (self.mutation) |mutation| {
             if (mutation.path) |path| {
                 try out.writer.writeAll(",\"path\":");
-                try std.json.Stringify.value(path, .{}, &out.writer);
+                try text_utils.writeJsonCompact(path, &out.writer);
             }
             try out.writer.print(",\"saved_changed\":{},\"runtime_changed\":{},\"launch_flag_can_restore\":{}", .{
                 mutation.saved_changed,
@@ -553,7 +1323,7 @@ pub const WorkspaceSnapshot = struct {
         for (self.additional_directories, 0..) |entry, index| {
             if (index > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"path\":");
-            try std.json.Stringify.value(entry.path, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.path, &out.writer);
             try out.writer.print(",\"saved\":{},\"command_line\":{},\"available\":{},\"active\":{}}}", .{
                 entry.saved,
                 entry.command_line,
@@ -572,9 +1342,21 @@ fn writeTerminalSafe(writer: *std.Io.Writer, alloc: Allocator, raw: []const u8) 
     try writer.writeAll(encoded.bytes);
 }
 
+fn safeText(alloc: Allocator, raw: []const u8) ![]const u8 {
+    return (try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize))).bytes;
+}
+
+fn countText(alloc: Allocator, count: usize) ![]const u8 {
+    return if (count == 0) "none" else alloc.print("{d}", .{count});
+}
+
 fn gatewayProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
     const source = auth.active_source orelse return auth.gateway_connected;
-    return auth.gateway_connected or (source != .chatgpt_subscription and source != .grok_subscription and source != .configured);
+    return auth.gateway_connected or (source != .chatgpt_subscription and
+        source != .grok_subscription and
+        source != .gemini_api_key and
+        source != .google_subscription and
+        source != .configured);
 }
 
 fn chatGptProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
@@ -583,6 +1365,10 @@ fn chatGptProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
 
 fn grokProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
     return auth.grok_connected or auth.active_source == .grok_subscription;
+}
+
+fn googleProviderConnected(auth: auth_runtime.StatusSnapshot) bool {
+    return auth.google_connected or auth.active_source == .google_subscription or auth.active_source == .gemini_api_key;
 }
 
 fn writeConnectedProvidersText(writer: *std.Io.Writer, auth: auth_runtime.StatusSnapshot) !void {
@@ -601,30 +1387,54 @@ fn writeConnectedProvidersText(writer: *std.Io.Writer, auth: auth_runtime.Status
         if (!wrote_provider) try writer.writeAll("Grok");
         wrote_provider = true;
     }
+    if (googleProviderConnected(auth)) {
+        if (wrote_provider) try writer.writeAll(", Google");
+        if (!wrote_provider) try writer.writeAll("Google");
+        wrote_provider = true;
+    }
     if (!wrote_provider) try writer.writeAll("none");
 }
+
+pub const McpServerResult = struct {
+    name: []const u8,
+    connection: Connection,
+    authentication: Authentication,
+
+    pub const Connection = enum { not_checked, ready, failed, timed_out };
+    pub const Authentication = enum { not_checked, ok, needs_login };
+};
 
 pub const McpLocalSnapshot = struct {
     servers: []const mcp_health.ConfiguredServerSnapshot = &.{},
     configuration_issues: []const mcp_health.ConfigurationIssue = &.{},
     inspection_error: ?[]const u8 = null,
+    connection_check: enum { not_checked, checked } = .not_checked,
+    results: []const McpServerResult = &.{},
+
+    fn resultFor(self: McpLocalSnapshot, name: []const u8) McpServerResult {
+        for (self.results) |result| if (std.mem.eql(u8, result.name, name)) return result;
+        return .{ .name = name, .connection = .not_checked, .authentication = .not_checked };
+    }
 
     fn writeText(self: McpLocalSnapshot, writer: *std.Io.Writer, alloc: Allocator, prefix: []const u8) !void {
-        try writer.print("[{s}] mcp_connection_check=not_checked\n", .{prefix});
+        try writer.print("[{s}] mcp_connection_check={s}\n", .{ prefix, @tagName(self.connection_check) });
         try writer.print(
             "[{s}] mcp_servers={d} mcp_configuration_issues={d}\n",
             .{ prefix, self.servers.len, self.configuration_issues.len },
         );
         for (self.servers) |server| {
+            const result = self.resultFor(server.configured_name);
             try writer.print("[{s}] mcp_server=", .{prefix});
             try writeTerminalSafe(writer, alloc, server.configured_name);
             try writer.print(
-                " source={s} scope={s} admission={s} transport={s} connection=not_checked authentication=not_checked\n",
+                " source={s} scope={s} admission={s} transport={s} connection={s} authentication={s}\n",
                 .{
                     @tagName(server.source),
                     @tagName(server.scope),
                     if (server.workspace_admission) |admission| @tagName(admission) else "not_applicable",
                     @tagName(server.transport),
+                    @tagName(result.connection),
+                    @tagName(result.authentication),
                 },
             );
         }
@@ -639,9 +1449,10 @@ pub const McpLocalSnapshot = struct {
     }
 
     fn writeJson(self: McpLocalSnapshot, writer: *std.Io.Writer) !void {
-        try writer.writeAll("{\"connection_check\":\"not_checked\",\"servers\":[");
+        try writer.print("{{\"connection_check\":\"{s}\",\"servers\":[", .{@tagName(self.connection_check)});
         for (self.servers, 0..) |server, index| {
             if (index > 0) try writer.writeByte(',');
+            const result = self.resultFor(server.configured_name);
             try std.json.Stringify.value(.{
                 .name = server.configured_name,
                 .source = server.source,
@@ -649,18 +1460,18 @@ pub const McpLocalSnapshot = struct {
                 .admission = server.workspace_admission,
                 .required = server.required,
                 .transport = server.transport,
-                .connection = "not_checked",
-                .authentication = "not_checked",
+                .connection = result.connection,
+                .authentication = result.authentication,
             }, .{}, writer);
         }
         try writer.writeAll("],\"configuration_issues\":[");
         for (self.configuration_issues, 0..) |issue, index| {
             if (index > 0) try writer.writeByte(',');
-            try std.json.Stringify.value(issue.message, .{}, writer);
+            try text_utils.writeJsonCompact(issue.message, writer);
         }
         try writer.writeAll("],\"inspection_error\":");
         if (self.inspection_error) |error_name| {
-            try std.json.Stringify.value(error_name, .{}, writer);
+            try text_utils.writeJsonCompact(error_name, writer);
         } else {
             try writer.writeAll("null");
         }
@@ -668,11 +1479,522 @@ pub const McpLocalSnapshot = struct {
     }
 };
 
+pub const HooksSummary = struct {
+    enabled: bool,
+    count: usize,
+    trusted: usize,
+    waiting: usize,
+    changed: usize = 0,
+    disabled: usize,
+    trust_refused: bool,
+    problems: []const HookProblem,
+};
+
+pub const HooksStatus = union(enum) {
+    not_checked,
+    unavailable,
+    summary: HooksSummary,
+};
+
+fn writeHooksText(writer: *std.Io.Writer, hooks: HooksStatus) !void {
+    switch (hooks) {
+        .not_checked => {},
+        .unavailable => try writer.writeAll("[status] hooks=unavailable\n"),
+        .summary => |summary| {
+            if (!summary.enabled) return writer.writeAll("[status] hooks=off (experimental.hooks)\n");
+            try writer.print("[status] hooks={d} ({d} trusted, {d} waiting for trust", .{ summary.count, summary.trusted, summary.waiting });
+            if (summary.changed > 0) try writer.print(", {d} changed since trusted", .{summary.changed});
+            if (summary.disabled > 0) try writer.print(", {d} disabled", .{summary.disabled});
+            if (summary.problems.len > 0) try writer.print(", {d} problem{s}", .{ summary.problems.len, if (summary.problems.len == 1) "" else "s" });
+            if (summary.trust_refused) try writer.writeAll("; the trust file was refused");
+            try writer.writeAll(")\n");
+        },
+    }
+}
+
+pub const ModProviderView = struct {
+    name: []const u8,
+    protocol: []const u8,
+    base_url: []const u8,
+    command: ?[]const []const u8 = null,
+    sends: []const ModProviderSend = &.{},
+};
+
+pub const ModProviderSend = struct {
+    env: []const u8,
+    header: []const u8,
+};
+
+pub const ModProfileView = struct {
+    name: []const u8,
+    permission_mode_ignored: bool = false,
+};
+
+pub const ModMcpHeader = struct {
+    name: []const u8,
+    env: ?[]const u8 = null,
+};
+
+pub const ModMcpView = struct {
+    name: []const u8,
+    transport: []const u8,
+    command: ?[]const u8 = null,
+    args: []const []const u8 = &.{},
+    url: ?[]const u8 = null,
+    variables: []const []const u8 = &.{},
+    headers: []const ModMcpHeader = &.{},
+};
+
+pub const ModAssetsView = struct {
+    skills: []const []const u8 = &.{},
+    skills_more: usize = 0,
+    profiles: []const ModProfileView = &.{},
+    profiles_more: usize = 0,
+    themes: []const []const u8 = &.{},
+    themes_more: usize = 0,
+    mcp: []const ModMcpView = &.{},
+};
+
+pub const max_mod_preview_assets: usize = 32;
+
+pub const ModEntrySnapshot = struct {
+    name: []const u8,
+    version: ?[]const u8 = null,
+    status: []const u8,
+    on: bool,
+    source: ?[]const u8 = null,
+    ref: ?[]const u8 = null,
+    commit: ?[]const u8 = null,
+    pinned: bool = false,
+    path: ?[]const u8 = null,
+    err: ?[]const u8 = null,
+};
+
+pub const ModListSnapshot = struct {
+    mods: []const ModEntrySnapshot,
+    over_limit: bool = false,
+    empty_hint: []const u8 = "fx mod",
+
+    pub fn render(self: ModListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    pub fn renderText(self: ModListSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+
+        if (self.mods.len == 0) {
+            try out.writer.print("No mods installed. Add one with: {s} add <folder|url>\n", .{self.empty_hint});
+            return try out.toOwnedSlice();
+        }
+
+        const headers = [_][]const u8{ "NAME", "VERSION", "STATUS", "SOURCE" };
+        const rows = try alloc.alloc([4][]const u8, self.mods.len);
+        defer alloc.free(rows);
+        var widths: [3]usize = .{ headers[0].len, headers[1].len, headers[2].len };
+
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        for (self.mods, rows) |entry, *row| {
+            const safe_name = (try text_utils.encodeTerminalSafeInline(arena, entry.name, 128)).bytes;
+            const safe_ver = if (entry.version) |v| (try text_utils.encodeTerminalSafeInline(arena, v, 64)).bytes else "-";
+            const safe_src = if (entry.source) |s| (try text_utils.encodeTerminalSafeInline(arena, s, 240)).bytes else "-";
+            row.* = .{ safe_name, safe_ver, entry.status, safe_src };
+            for (0..3) |k| widths[k] = @max(widths[k], text_utils.terminalSafeVisibleWidth(row[k]));
+        }
+
+        try writeAlignedRow(&out.writer, headers, widths);
+        for (rows, self.mods) |row, entry| {
+            try writeAlignedRow(&out.writer, row, widths);
+            if (entry.err) |msg| {
+                const safe_msg = (try text_utils.encodeTerminalSafeInline(arena, msg, 240)).bytes;
+                try out.writer.print("  error: {s}\n", .{safe_msg});
+            }
+        }
+        if (self.over_limit) {
+            try out.writer.writeAll("More than 32 mods are installed; extra mods were skipped.\n");
+        }
+        return try out.toOwnedSlice();
+    }
+
+    pub fn renderJson(self: ModListSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write("mod_list");
+        try jw.objectField("count");
+        try jw.write(self.mods.len);
+        try jw.objectField("over_limit");
+        try jw.write(self.over_limit);
+        try jw.objectField("mods");
+        try jw.beginArray();
+        for (self.mods) |entry| {
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(entry.name);
+            try jw.objectField("version");
+            try jw.write(entry.version);
+            try jw.objectField("status");
+            try jw.write(entry.status);
+            try jw.objectField("on");
+            try jw.write(entry.on);
+            try jw.objectField("source");
+            try jw.write(entry.source);
+            try jw.objectField("ref");
+            try jw.write(entry.ref);
+            try jw.objectField("commit");
+            try jw.write(entry.commit);
+            try jw.objectField("pinned");
+            try jw.write(entry.pinned);
+            try jw.objectField("path");
+            try jw.write(entry.path);
+            try jw.objectField("error");
+            try jw.write(entry.err);
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.endObject();
+        return try out.toOwnedSlice();
+    }
+};
+
+pub const ModShowSnapshot = struct {
+    name: []const u8,
+    version: ?[]const u8 = null,
+    status: []const u8,
+    on: bool,
+    description: []const u8 = "",
+    source: ?[]const u8 = null,
+    ref: ?[]const u8 = null,
+    commit: ?[]const u8 = null,
+    pinned: bool = false,
+    path: ?[]const u8 = null,
+    err: ?[]const u8 = null,
+    providers: []const ModProviderView = &.{},
+    assets: ModAssetsView = .{},
+
+    pub fn render(self: ModShowSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    pub fn renderText(self: ModShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        try out.writer.print("{s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.name, 128)).bytes});
+        try out.writer.print("  status       {s}\n", .{self.status});
+        if (self.version) |v| try out.writer.print("  version      {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, v, 128)).bytes});
+        if (self.description.len > 0) try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
+        if (self.source) |s| try out.writer.print("  source       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, s, 1024)).bytes});
+        if (self.ref) |r| try out.writer.print("  ref          {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, r, 256)).bytes});
+        if (self.commit) |c| try out.writer.print("  commit       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, c, 64)).bytes});
+        if (self.path) |p| try out.writer.print("  path         {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, p, 1024)).bytes});
+        if (self.err) |e| try out.writer.print("  error        {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, e, 256)).bytes});
+        try writeModProvidersText(&out.writer, arena, self.providers);
+        try writeModAssetsText(&out.writer, arena, self.assets);
+        return try out.toOwnedSlice();
+    }
+
+    pub fn renderJson(self: ModShowSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write("mod_show");
+        try jw.objectField("name");
+        try jw.write(self.name);
+        try jw.objectField("version");
+        try jw.write(self.version);
+        try jw.objectField("status");
+        try jw.write(self.status);
+        try jw.objectField("on");
+        try jw.write(self.on);
+        try jw.objectField("description");
+        try jw.write(self.description);
+        try jw.objectField("source");
+        try jw.write(self.source);
+        try jw.objectField("ref");
+        try jw.write(self.ref);
+        try jw.objectField("commit");
+        try jw.write(self.commit);
+        try jw.objectField("pinned");
+        try jw.write(self.pinned);
+        try jw.objectField("path");
+        try jw.write(self.path);
+        try jw.objectField("error");
+        try jw.write(self.err);
+        try writeModProvidersJson(&jw, self.providers);
+        try writeModAssetsJson(&jw, self.assets);
+        try jw.endObject();
+        return try out.toOwnedSlice();
+    }
+};
+
+pub const ModInstallPreviewSnapshot = struct {
+    name: []const u8,
+    version: []const u8,
+    description: []const u8 = "",
+    source: []const u8,
+    commit: ?[]const u8 = null,
+    providers: []const ModProviderView = &.{},
+    assets: ModAssetsView = .{},
+
+    pub fn render(self: ModInstallPreviewSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    pub fn renderText(self: ModInstallPreviewSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        try out.writer.print("Mod: {s} ({s})\n", .{
+            (try text_utils.encodeTerminalSafeInline(arena, self.name, 128)).bytes,
+            (try text_utils.encodeTerminalSafeInline(arena, self.version, 64)).bytes,
+        });
+        try out.writer.print("  source       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.source, 1024)).bytes});
+        if (self.commit) |c| {
+            try out.writer.print("  commit       {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, c, 64)).bytes});
+        }
+        if (self.description.len > 0) {
+            try out.writer.print("  description  {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, self.description, 512)).bytes});
+        }
+        try writeModProvidersText(&out.writer, arena, self.providers);
+        try writeModAssetsText(&out.writer, arena, self.assets);
+        return try out.toOwnedSlice();
+    }
+
+    pub fn renderJson(self: ModInstallPreviewSnapshot, alloc: Allocator) ![]u8 {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        try jw.beginObject();
+        try jw.objectField("kind");
+        try jw.write("mod_preview");
+        try jw.objectField("name");
+        try jw.write(self.name);
+        try jw.objectField("version");
+        try jw.write(self.version);
+        try jw.objectField("description");
+        try jw.write(self.description);
+        try jw.objectField("source");
+        try jw.write(self.source);
+        try jw.objectField("commit");
+        try jw.write(self.commit);
+        try writeModProvidersJson(&jw, self.providers);
+        try writeModAssetsJson(&jw, self.assets);
+        try jw.endObject();
+        return try out.toOwnedSlice();
+    }
+};
+
+fn writeAlignedRow(w: *std.Io.Writer, row: [4][]const u8, widths: [3]usize) !void {
+    for (0..3) |k| {
+        try w.writeAll(row[k]);
+        try w.splatByteAll(' ', widths[k] - text_utils.terminalSafeVisibleWidth(row[k]) + 2);
+    }
+    try w.print("{s}\n", .{row[3]});
+}
+
+fn writeModProvidersText(w: *std.Io.Writer, arena: Allocator, providers: []const ModProviderView) !void {
+    if (providers.len == 0) return;
+    try w.print("  providers    {d}\n", .{providers.len});
+    for (providers) |p| {
+        try w.print("    {s}  {s}  {s}\n", .{
+            (try text_utils.encodeTerminalSafeInline(arena, p.name, 128)).bytes,
+            p.protocol,
+            (try text_utils.encodeTerminalSafeInline(arena, p.base_url, 1024)).bytes,
+        });
+        if (p.command) |argv| {
+            try w.writeAll("      runs");
+            for (argv) |arg| {
+                try w.print(" {s}", .{(try text_utils.encodeTerminalSafeInline(arena, arg, 1024)).bytes});
+            }
+            try w.writeByte('\n');
+        }
+        for (p.sends) |send| {
+            try w.print("      sends ${s} in header {s}\n", .{
+                (try text_utils.encodeTerminalSafeInline(arena, send.env, 128)).bytes,
+                (try text_utils.encodeTerminalSafeInline(arena, send.header, 128)).bytes,
+            });
+        }
+    }
+}
+
+fn writeModProvidersJson(jw: *std.json.Stringify, providers: []const ModProviderView) !void {
+    try jw.objectField("providers");
+    try jw.beginArray();
+    for (providers) |p| {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(p.name);
+        try jw.objectField("protocol");
+        try jw.write(p.protocol);
+        try jw.objectField("base_url");
+        try jw.write(p.base_url);
+        try jw.objectField("command");
+        try jw.write(p.command);
+        try jw.objectField("sends");
+        try jw.beginArray();
+        for (p.sends) |send| {
+            try jw.beginObject();
+            try jw.objectField("env");
+            try jw.write(send.env);
+            try jw.objectField("header");
+            try jw.write(send.header);
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.endObject();
+    }
+    try jw.endArray();
+}
+
+fn writeModAssetsText(w: *std.Io.Writer, arena: Allocator, assets: ModAssetsView) !void {
+    try writeModAssetNameList(w, arena, "  skills       ", assets.skills, assets.skills_more);
+    const profile_total = assets.profiles.len + assets.profiles_more;
+    if (profile_total > 0) {
+        try w.print("  profiles     {d}\n", .{profile_total});
+        const shown = @min(assets.profiles.len, max_mod_preview_assets);
+        for (assets.profiles[0..shown]) |profile| {
+            try w.print("    {s}", .{(try text_utils.encodeTerminalSafeInline(arena, profile.name, 128)).bytes});
+            if (profile.permission_mode_ignored) try w.writeAll("  (fx ignores its permission_mode)");
+            try w.writeByte('\n');
+        }
+        if (profile_total > shown) try w.print("    and {d} more\n", .{profile_total - shown});
+    }
+    try writeModAssetNameList(w, arena, "  themes       ", assets.themes, assets.themes_more);
+    try writeModMcpText(w, arena, assets.mcp);
+}
+
+fn writeModMcpText(w: *std.Io.Writer, arena: Allocator, servers: []const ModMcpView) !void {
+    if (servers.len == 0) return;
+    try w.print("  mcp          {d}\n", .{servers.len});
+    const shown = @min(servers.len, max_mod_preview_assets);
+    for (servers[0..shown]) |server| {
+        try w.print("    {s}  {s}  ", .{
+            (try text_utils.encodeTerminalSafeInline(arena, server.name, 128)).bytes,
+            server.transport,
+        });
+        if (server.command) |command| {
+            try w.print("{s}", .{(try text_utils.encodeTerminalSafeInline(arena, command, 1024)).bytes});
+            for (server.args) |arg| try w.print(" {s}", .{(try text_utils.encodeTerminalSafeInline(arena, arg, 1024)).bytes});
+        } else if (server.url) |url| {
+            try w.print("{s}", .{(try text_utils.encodeTerminalSafeInline(arena, url, 1024)).bytes});
+        }
+        try w.writeByte('\n');
+        if (server.variables.len > 0) {
+            try w.writeAll("      uses ");
+            const names = @min(server.variables.len, max_mod_preview_assets);
+            for (server.variables[0..names], 0..) |name, index| {
+                if (index > 0) try w.writeAll(", ");
+                try w.print("${s}", .{(try text_utils.encodeTerminalSafeInline(arena, name, 128)).bytes});
+            }
+            if (server.variables.len > names) try w.print(", and {d} more", .{server.variables.len - names});
+            try w.writeByte('\n');
+        }
+        const headers = @min(server.headers.len, max_mod_preview_assets);
+        for (server.headers[0..headers]) |header| {
+            try w.print("      header {s}", .{(try text_utils.encodeTerminalSafeInline(arena, header.name, 128)).bytes});
+            if (header.env) |env| try w.print(" from ${s}", .{(try text_utils.encodeTerminalSafeInline(arena, env, 128)).bytes});
+            try w.writeByte('\n');
+        }
+        if (server.headers.len > headers) try w.print("      and {d} more headers\n", .{server.headers.len - headers});
+    }
+    if (servers.len > shown) try w.print("    and {d} more\n", .{servers.len - shown});
+}
+
+fn writeModAssetNameList(w: *std.Io.Writer, arena: Allocator, label: []const u8, items: []const []const u8, more: usize) !void {
+    const total = items.len + more;
+    if (total == 0) return;
+    try w.print("{s}{d}\n", .{ label, total });
+    const shown = @min(items.len, max_mod_preview_assets);
+    for (items[0..shown]) |item| {
+        try w.print("    {s}\n", .{(try text_utils.encodeTerminalSafeInline(arena, item, 128)).bytes});
+    }
+    if (total > shown) try w.print("    and {d} more\n", .{total - shown});
+}
+
+fn writeModAssetsJson(jw: *std.json.Stringify, assets: ModAssetsView) !void {
+    try jw.objectField("skills");
+    try jw.write(assets.skills);
+    try jw.objectField("skills_more_count");
+    try jw.write(assets.skills_more);
+    try jw.objectField("profiles");
+    try jw.beginArray();
+    for (assets.profiles) |profile| {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(profile.name);
+        try jw.objectField("permission_mode_ignored");
+        try jw.write(profile.permission_mode_ignored);
+        try jw.endObject();
+    }
+    try jw.endArray();
+    try jw.objectField("profiles_more_count");
+    try jw.write(assets.profiles_more);
+    try jw.objectField("themes");
+    try jw.write(assets.themes);
+    try jw.objectField("themes_more_count");
+    try jw.write(assets.themes_more);
+    try writeModMcpJson(jw, assets.mcp);
+}
+
+fn writeModMcpJson(jw: *std.json.Stringify, servers: []const ModMcpView) !void {
+    try jw.objectField("mcp");
+    try jw.beginArray();
+    for (servers) |server| {
+        try jw.beginObject();
+        try jw.objectField("name");
+        try jw.write(server.name);
+        try jw.objectField("transport");
+        try jw.write(server.transport);
+        try jw.objectField("command");
+        try jw.write(server.command);
+        try jw.objectField("args");
+        try jw.write(server.args);
+        try jw.objectField("url");
+        try jw.write(server.url);
+        try jw.objectField("variables");
+        try jw.write(server.variables);
+        try jw.objectField("headers");
+        try jw.beginArray();
+        for (server.headers) |header| {
+            try jw.beginObject();
+            try jw.objectField("name");
+            try jw.write(header.name);
+            try jw.objectField("env");
+            try jw.write(header.env);
+            try jw.endObject();
+        }
+        try jw.endArray();
+        try jw.endObject();
+    }
+    try jw.endArray();
+}
+
 pub const StatusSnapshot = struct {
     model: []const u8,
-    /// Where startup found `model`: FX_MODEL, settings, or default.
     model_origin: ?[]const u8 = null,
-    /// The reasoning effort a new session starts with, when the caller resolved one.
     effort: ?types.ReasoningEffort = null,
     provider_endpoint: ?[]const u8 = null,
     provider: model_provider.ProviderId = .gateway,
@@ -685,20 +2007,91 @@ pub const StatusSnapshot = struct {
     mcp_config_error: ?[]const u8 = null,
     mcp_config_warning: ?mcp_contract.ProfileConfigWarning = null,
     permission_mode: types.PermissionMode,
-    /// The session modes ACP offers and the one a new session starts in,
-    /// when the caller has a mode registry with modes.
     modes: ?SessionModes = null,
+    commands: []const SessionCommand = &.{},
     workspace_root: []const u8,
+    session: ?ShellSession = null,
+    settings_error: ?[]const u8 = null,
+    fx_home: ?[]const u8 = null,
     history_turns: usize,
     session_permission_grants: usize,
     agent_step_limit: usize,
-    /// Requested Ultra mode. The serving provider may still fall back.
     ultrafast_requested: bool = false,
+    hooks: HooksStatus = .not_checked,
 
     pub const SessionModes = struct {
         current: []const u8,
         all: []const mode_contract.ModeSpec,
     };
+
+    pub const SessionCommand = struct {
+        name: []const u8,
+        description: []const u8,
+    };
+
+    pub const native_acp_commands = [_]SessionCommand{
+        .{ .name = "compact", .description = "Summarize context into a fresh window" },
+    };
+
+    pub const ShellSession = union(enum) {
+        unavailable,
+        open: struct {
+            id: []const u8,
+            saved: bool,
+        },
+    };
+
+    pub fn panelRows(self: StatusSnapshot, alloc: Allocator) ![]PanelRow {
+        var rows: std.ArrayList(PanelRow) = .empty;
+        if (self.session) |session| try rows.append(alloc, .{ .label = "Session", .value = switch (session) {
+            .unavailable => "none · this shell can't save sessions",
+            .open => |open| try alloc.print("{s} · {s}", .{
+                try safeText(alloc, open.id),
+                if (open.saved) "saved" else "not saved yet",
+            }),
+        } });
+        try rows.append(alloc, .{ .label = "Model", .value = try safeText(alloc, self.model) });
+        if (self.provider != .gateway) {
+            try rows.append(alloc, .{ .label = "Provider", .value = try safeText(alloc, providerDisplayName(&self.provider)) });
+        }
+        if (self.provider_endpoint) |endpoint| {
+            try rows.append(alloc, .{ .label = "Endpoint", .value = try safeText(alloc, endpoint) });
+        }
+        if (self.provider != .gateway) {
+            var connections: std.Io.Writer.Allocating = .init(alloc);
+            try self.writeConnections(&connections.writer);
+            try rows.append(alloc, .{ .label = "Connected", .value = try safeText(alloc, connections.written()) });
+        }
+        if (self.settings_error) |error_name| {
+            try rows.append(alloc, .{ .label = "Settings", .value = try alloc.print("couldn't be read: {s}", .{error_name}) });
+        } else {
+            var auth: std.Io.Writer.Allocating = .init(alloc);
+            try writeTerminalSafe(&auth.writer, alloc, self.auth.activeSourceLabel());
+            if (self.auth.expired) try auth.writer.writeAll(" · expired");
+            if (self.auth.refreshable()) try auth.writer.writeAll(" · refreshable");
+            try rows.append(alloc, .{ .label = "Auth", .value = auth.written() });
+            if (self.auth_help) |help| try rows.append(alloc, .{ .label = "Auth help", .value = try safeText(alloc, help) });
+            if (self.auth.team) |team| try rows.append(alloc, .{ .label = "Team", .value = try safeText(alloc, team) });
+        }
+        try rows.append(alloc, .{ .label = "Permissions", .value = permissions.permissionModeDisplayLabel(self.permission_mode) });
+        try rows.append(alloc, .{ .label = "Workspace", .value = try safeText(alloc, self.workspace_root) });
+        try rows.append(alloc, .{ .label = "Turns", .value = try alloc.print("{d}", .{self.history_turns}) });
+        try rows.append(alloc, .{ .label = "Session grants", .value = try alloc.print("{d}", .{self.session_permission_grants}) });
+        try rows.append(alloc, .{
+            .label = "Step limit",
+            .value = if (self.agent_step_limit == 0) "unlimited" else try alloc.print("{d}", .{self.agent_step_limit}),
+        });
+        try rows.append(alloc, .{ .label = "Ultrafast", .value = if (self.ultrafast_requested) "requested" else "not requested" });
+        try rows.append(alloc, .{ .label = "Updates", .value = try safeText(alloc, self.update_channel) });
+        try rows.append(alloc, .{
+            .label = "Build",
+            .value = if (self.build_revision.len > 0)
+                try alloc.print("{s} · {s}", .{ try safeText(alloc, self.build_channel), try safeText(alloc, self.build_revision) })
+            else
+                try safeText(alloc, self.build_channel),
+        });
+        return rows.toOwnedSlice(alloc);
+    }
 
     pub fn render(self: StatusSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -756,43 +2149,13 @@ pub const StatusSnapshot = struct {
         }
         try out.writer.print("[status] permission_mode={s}\n", .{permissions.permissionModeDisplayLabel(self.permission_mode)});
         try out.writer.print("[status] workspace={s}\n", .{self.workspace_root});
+        try writeHooksText(&out.writer, self.hooks);
+        if (self.fx_home) |path| try out.writer.print("[status] fx_home={s}\n", .{path});
         try out.writer.print("[status] history_turns={d}\n", .{self.history_turns});
         try out.writer.print("[status] session_permission_grants={d}\n", .{self.session_permission_grants});
         try out.writer.print("[status] agent_step_limit={d}\n", .{self.agent_step_limit});
         try out.writer.print("[status] ultrafast_requested={}\n", .{self.ultrafast_requested});
         if (self.mcp) |mcp| try mcp.writeText(&out.writer, alloc, "status");
-        return try out.toOwnedSlice();
-    }
-
-    pub fn renderInteractiveBody(self: StatusSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-
-        try out.writer.print("model={s}\n", .{self.model});
-        if (self.provider != .gateway) {
-            try out.writer.print("model_source={s}\n", .{providerDisplayName(&self.provider)});
-        }
-        if (self.provider_endpoint) |endpoint| try out.writer.print("provider_endpoint={s}\n", .{endpoint});
-        try out.writer.print("update_channel={s}\n", .{self.update_channel});
-        try out.writer.print("build_channel={s}\n", .{self.build_channel});
-        if (self.build_revision.len > 0) {
-            try out.writer.print("build_revision={s}\n", .{self.build_revision});
-        }
-        try out.writer.print("auth={s}\n", .{self.auth.activeSourceLabel()});
-        if (self.provider != .gateway) {
-            try out.writer.writeAll("connected_providers=");
-            try self.writeConnections(&out.writer);
-            try out.writer.writeByte('\n');
-        }
-        try out.writer.print("auth_refreshable={}\n", .{self.auth.refreshable()});
-        if (self.auth.expired) try out.writer.writeAll("auth_expired=true\n");
-        if (self.auth_help) |help| try out.writer.print("auth_help={s}\n", .{help});
-        if (self.auth.team) |team| try out.writer.print("team={s}\n", .{team});
-        try out.writer.print("permission_mode={s}\n", .{permissions.permissionModeDisplayLabel(self.permission_mode)});
-        try out.writer.print("workspace={s}\n", .{self.workspace_root});
-        try out.writer.print("history_turns={d}\n", .{self.history_turns});
-        try out.writer.print("session_permission_grants={d}\n", .{self.session_permission_grants});
-        try out.writer.print("agent_step_limit={d}\nultrafast_requested={}", .{ self.agent_step_limit, self.ultrafast_requested });
         return try out.toOwnedSlice();
     }
 
@@ -807,7 +2170,10 @@ pub const StatusSnapshot = struct {
     fn writeConnections(self: StatusSnapshot, writer: *std.Io.Writer) !void {
         if (self.provider == .configured and self.auth.active_source == .configured) {
             try writer.writeAll(self.provider.label());
-            if (!gatewayProviderConnected(self.auth) and !chatGptProviderConnected(self.auth) and !grokProviderConnected(self.auth)) return;
+            if (!gatewayProviderConnected(self.auth) and
+                !chatGptProviderConnected(self.auth) and
+                !grokProviderConnected(self.auth) and
+                !googleProviderConnected(self.auth)) return;
             try writer.writeAll(", ");
         }
         try writeConnectedProvidersText(writer, self.auth);
@@ -815,39 +2181,39 @@ pub const StatusSnapshot = struct {
 
     pub fn writeJson(self: StatusSnapshot, writer: *std.Io.Writer) !void {
         try writer.writeAll("{\"kind\":\"status\",\"model\":");
-        try std.json.Stringify.value(self.model, .{}, writer);
+        try text_utils.writeJsonCompact(self.model, writer);
         if (self.model_origin) |origin| {
             try writer.writeAll(",\"model_origin\":");
-            try std.json.Stringify.value(origin, .{}, writer);
+            try text_utils.writeJsonCompact(origin, writer);
         }
         if (self.effort) |*effort| {
             try writer.writeAll(",\"effort\":");
-            try std.json.Stringify.value(effort.label(), .{}, writer);
+            try text_utils.writeJsonCompact(effort.label(), writer);
         }
         if (self.provider != .gateway) {
             try writer.writeAll(",\"model_source\":");
-            try std.json.Stringify.value(providerDisplayName(&self.provider), .{}, writer);
+            try text_utils.writeJsonCompact(providerDisplayName(&self.provider), writer);
         }
         if (self.provider_endpoint) |endpoint| {
             try writer.writeAll(",\"provider_endpoint\":");
-            try std.json.Stringify.value(endpoint, .{}, writer);
+            try text_utils.writeJsonCompact(endpoint, writer);
         }
         try writer.writeAll(",\"update_channel\":");
-        try std.json.Stringify.value(self.update_channel, .{}, writer);
+        try text_utils.writeJsonCompact(self.update_channel, writer);
         try writer.writeAll(",\"build_channel\":");
-        try std.json.Stringify.value(self.build_channel, .{}, writer);
+        try text_utils.writeJsonCompact(self.build_channel, writer);
         try writer.writeAll(",\"build_revision\":");
-        try std.json.Stringify.value(self.build_revision, .{}, writer);
+        try text_utils.writeJsonCompact(self.build_revision, writer);
         if (self.mcp_config_error) |error_name| {
             try writer.writeAll(",\"mcp_config_error\":");
-            try std.json.Stringify.value(error_name, .{}, writer);
+            try text_utils.writeJsonCompact(error_name, writer);
         }
         if (self.mcp_config_warning) |warning| {
             try writer.writeAll(",\"mcp_config_warning\":{\"cause\":");
-            try std.json.Stringify.value(@tagName(warning.cause), .{}, writer);
+            try text_utils.writeJsonCompact(@tagName(warning.cause), writer);
             try writer.writeAll(",\"key\":");
             if (warning.key()) |key| {
-                try std.json.Stringify.value(key, .{}, writer);
+                try text_utils.writeJsonCompact(key, writer);
             } else {
                 try writer.writeAll("null");
             }
@@ -857,27 +2223,32 @@ pub const StatusSnapshot = struct {
             );
         }
         try writer.writeAll(",\"auth\":");
-        try std.json.Stringify.value(self.auth.activeSourceLabel(), .{}, writer);
+        try text_utils.writeJsonCompact(self.auth.activeSourceLabel(), writer);
         if (self.provider != .gateway) {
             try writer.writeAll(",\"connected_providers\":[");
             var wrote_provider = false;
             if (self.provider == .configured and self.auth.active_source == .configured) {
-                try std.json.Stringify.value(self.provider.label(), .{}, writer);
+                try text_utils.writeJsonCompact(self.provider.label(), writer);
                 wrote_provider = true;
             }
             if (gatewayProviderConnected(self.auth)) {
                 if (wrote_provider) try writer.writeByte(',');
-                try std.json.Stringify.value("vercel-ai-gateway", .{}, writer);
+                try text_utils.writeJsonCompact("vercel-ai-gateway", writer);
                 wrote_provider = true;
             }
             if (chatGptProviderConnected(self.auth)) {
                 if (wrote_provider) try writer.writeByte(',');
-                try std.json.Stringify.value("codex", .{}, writer);
+                try text_utils.writeJsonCompact("codex", writer);
                 wrote_provider = true;
             }
             if (grokProviderConnected(self.auth)) {
                 if (wrote_provider) try writer.writeByte(',');
-                try std.json.Stringify.value("grok", .{}, writer);
+                try text_utils.writeJsonCompact("grok", writer);
+                wrote_provider = true;
+            }
+            if (googleProviderConnected(self.auth)) {
+                if (wrote_provider) try writer.writeByte(',');
+                try text_utils.writeJsonCompact("google", writer);
             }
             try writer.writeByte(']');
         }
@@ -885,32 +2256,40 @@ pub const StatusSnapshot = struct {
         if (self.auth.expired) try writer.writeAll(",\"auth_expired\":true");
         if (self.auth_help) |help| {
             try writer.writeAll(",\"auth_help\":");
-            try std.json.Stringify.value(help, .{}, writer);
+            try text_utils.writeJsonCompact(help, writer);
         }
         if (self.auth.team) |team| {
             try writer.writeAll(",\"team\":");
-            try std.json.Stringify.value(team, .{}, writer);
+            try text_utils.writeJsonCompact(team, writer);
         }
         try writer.writeAll(",\"permission_mode\":");
-        try std.json.Stringify.value(permissionModeLabel(self.permission_mode), .{}, writer);
+        try text_utils.writeJsonCompact(permissionModeLabel(self.permission_mode), writer);
         if (self.modes) |modes| {
             try writer.writeAll(",\"mode\":");
-            try std.json.Stringify.value(modes.current, .{}, writer);
+            try text_utils.writeJsonCompact(modes.current, writer);
             try writer.writeAll(",\"modes\":[");
             for (modes.all, 0..) |mode, index| {
                 if (index > 0) try writer.writeByte(',');
                 try writer.writeAll("{\"id\":");
-                try std.json.Stringify.value(mode.id, .{}, writer);
+                try text_utils.writeJsonCompact(mode.id, writer);
                 try writer.writeAll(",\"name\":");
-                try std.json.Stringify.value(mode.name, .{}, writer);
+                try text_utils.writeJsonCompact(mode.name, writer);
                 try writer.writeAll(",\"description\":");
-                try std.json.Stringify.value(mode.description, .{}, writer);
+                try text_utils.writeJsonCompact(mode.description, writer);
                 try writer.writeByte('}');
             }
             try writer.writeByte(']');
         }
+        if (self.commands.len > 0) {
+            try writer.writeAll(",\"commands\":");
+            try std.json.Stringify.value(self.commands, .{}, writer);
+        }
         try writer.writeAll(",\"workspace\":");
-        try std.json.Stringify.value(self.workspace_root, .{}, writer);
+        try text_utils.writeJsonCompact(self.workspace_root, writer);
+        if (self.fx_home) |path| {
+            try writer.writeAll(",\"fx_home\":");
+            try text_utils.writeJsonCompact(path, writer);
+        }
         try writer.print(",\"history_turns\":{d}", .{self.history_turns});
         try writer.print(",\"session_permission_grants\":{d}", .{self.session_permission_grants});
         try writer.print(",\"agent_step_limit\":{d}", .{self.agent_step_limit});
@@ -919,8 +2298,22 @@ pub const StatusSnapshot = struct {
             try writer.writeAll(",\"mcp\":");
             try mcp.writeJson(writer);
         }
+        switch (self.hooks) {
+            .not_checked => {},
+            .unavailable => try writer.writeAll(",\"hooks\":null"),
+            .summary => |summary| try writer.print(
+                ",\"hooks\":{{\"enabled\":{},\"count\":{d},\"trusted\":{d},\"waiting\":{d},\"changed\":{d},\"disabled\":{d},\"problems\":{d},\"trust_refused\":{}}}",
+                .{ summary.enabled, summary.count, summary.trusted, summary.waiting, summary.changed, summary.disabled, summary.problems.len, summary.trust_refused },
+            ),
+        }
         try writer.writeByte('}');
     }
+};
+
+pub const PanelRow = struct {
+    label: []const u8,
+    value: []const u8,
+    item: bool = false,
 };
 
 pub const PermissionsSnapshot = struct {
@@ -929,6 +2322,13 @@ pub const PermissionsSnapshot = struct {
     grants: []const types.PermissionGrant,
     rules: types.PermissionRuleSet = .{},
     runtime_grants_available: bool = true,
+    saved_rules: ?[]const SavedRule = null,
+
+    pub const SavedRule = struct {
+        id: u64,
+        decision: []const u8,
+        identity: []const u8,
+    };
 
     pub fn render(self: PermissionsSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -958,31 +2358,30 @@ pub const PermissionsSnapshot = struct {
         return try out.toOwnedSlice();
     }
 
-    pub fn renderInteractiveBody(self: PermissionsSnapshot, alloc: Allocator) ![]u8 {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        defer out.deinit();
-
-        try out.writer.print("mode={s}\n", .{permissions.permissionModeDisplayLabel(self.mode)});
-        if (self.rules.rules.len == 0) {
-            try out.writer.writeAll("configured rules: (none)\n");
-        } else {
-            try out.writer.writeAll("configured rules:\n");
-            for (self.rules.rules) |rule| {
-                try out.writer.print(" - {s} {s} -> {s}\n", .{ @tagName(rule.action), rule.permission, rule.pattern });
-            }
+    pub fn panelRows(self: PermissionsSnapshot, alloc: Allocator) ![]PanelRow {
+        var rows: std.ArrayList(PanelRow) = .empty;
+        try rows.append(alloc, .{ .label = "Mode", .value = permissions.permissionModeDisplayLabel(self.mode) });
+        try rows.append(alloc, .{ .label = "Configured rules", .value = try countText(alloc, self.rules.rules.len) });
+        for (self.rules.rules) |rule| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
+            "{s} {s} → {s}",
+            .{ @tagName(rule.action), rule.permission, rule.pattern },
+        )) });
+        try rows.append(alloc, .{ .label = "Session grants", .value = try countText(alloc, self.grants.len) });
+        for (self.grants) |grant| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
+            "{s} → {s}",
+            .{ grant.tool_name, try displayGrantTarget(alloc, self.workspace_root, grant) },
+        )) });
+        if (self.saved_rules) |saved| {
+            try rows.append(alloc, .{ .label = "Saved rules", .value = try countText(alloc, saved.len) });
+            for (saved) |rule| try rows.append(alloc, .{ .label = "", .item = true, .value = try safeText(alloc, try alloc.print(
+                "{d} {s} {s}",
+                .{ rule.id, rule.decision, rule.identity },
+            )) });
         }
-        if (self.grants.len == 0) {
-            try out.writer.writeAll("session grants: (none)");
-            return try out.toOwnedSlice();
-        }
-        try out.writer.writeAll("session grants:\n");
-        for (self.grants, 0..) |grant, index| {
-            const display_target = try displayGrantTarget(alloc, self.workspace_root, grant);
-            defer alloc.free(display_target);
-            try out.writer.print(" - {s} -> {s}", .{ grant.tool_name, display_target });
-            if (index + 1 < self.grants.len) try out.writer.writeByte('\n');
-        }
-        return try out.toOwnedSlice();
+        try rows.append(alloc, .{ .label = "Change mode", .value = "/permissions ask, auto, full-access, or reset" });
+        try rows.append(alloc, .{ .label = "Remember", .value = "/permissions remember allow|deny <tool-name> <arguments-json>" });
+        try rows.append(alloc, .{ .label = "Revoke", .value = "/permissions revoke <rule-id>" });
+        return rows.toOwnedSlice(alloc);
     }
 
     pub fn renderJson(self: PermissionsSnapshot, alloc: Allocator) ![]u8 {
@@ -990,7 +2389,7 @@ pub const PermissionsSnapshot = struct {
         defer out.deinit();
 
         try out.writer.writeAll("{\"kind\":\"permissions\",\"mode\":");
-        try std.json.Stringify.value(permissionModeLabel(self.mode), .{}, &out.writer);
+        try text_utils.writeJsonCompact(permissionModeLabel(self.mode), &out.writer);
         try out.writer.print(",\"grant_count\":{d}", .{self.grants.len});
         try out.writer.writeAll(",\"grant_scope\":\"session\"");
         try out.writer.print(",\"runtime_grants_available\":{}", .{self.runtime_grants_available});
@@ -1005,11 +2404,11 @@ pub const PermissionsSnapshot = struct {
             defer alloc.free(display_target);
 
             try out.writer.writeAll("{\"tool_name\":");
-            try std.json.Stringify.value(grant.tool_name, .{}, &out.writer);
+            try text_utils.writeJsonCompact(grant.tool_name, &out.writer);
             try out.writer.writeAll(",\"target_path\":");
-            try std.json.Stringify.value(grant.target_path, .{}, &out.writer);
+            try text_utils.writeJsonCompact(grant.target_path, &out.writer);
             try out.writer.writeAll(",\"display_target\":");
-            try std.json.Stringify.value(display_target, .{}, &out.writer);
+            try text_utils.writeJsonCompact(display_target, &out.writer);
             try out.writer.writeByte('}');
         }
 
@@ -1018,8 +2417,6 @@ pub const PermissionsSnapshot = struct {
     }
 };
 
-/// What fx offers for one listed model: the same efforts and speed lanes a session on that model
-/// exposes. `efforts` excludes `auto`, which every model accepts.
 pub const ModelDetail = struct {
     name: ?[]const u8 = null,
     efforts: model_capabilities.ReasoningEffortOptions = .{},
@@ -1029,7 +2426,6 @@ pub const ModelDetail = struct {
 
 pub const ModelListSnapshot = struct {
     ids: []const []const u8,
-    /// One per id when the provider's catalog describes its models; empty otherwise.
     details: []const ModelDetail = &.{},
     provider: model_provider.ProviderId = .gateway,
     limit: ?usize = null,
@@ -1109,7 +2505,7 @@ pub const ModelListSnapshot = struct {
         );
         for (self.ids[0..shown], 0..) |id, i| {
             if (i > 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(id, &out.writer);
         }
         const has_details = self.ids.len > 0 and self.details.len == self.ids.len;
         if (self.provider != .gateway or has_details) {
@@ -1117,10 +2513,10 @@ pub const ModelListSnapshot = struct {
             for (self.ids[0..shown], 0..) |id, i| {
                 if (i > 0) try out.writer.writeByte(',');
                 try out.writer.writeAll("{\"id\":");
-                try std.json.Stringify.value(id, .{}, &out.writer);
+                try text_utils.writeJsonCompact(id, &out.writer);
                 if (self.provider != .gateway) {
                     try out.writer.writeAll(",\"source\":");
-                    try std.json.Stringify.value(providerDisplayName(&self.provider), .{}, &out.writer);
+                    try text_utils.writeJsonCompact(providerDisplayName(&self.provider), &out.writer);
                 }
                 if (has_details) try writeModelDetailJson(&out.writer, &self.details[i]);
                 try out.writer.writeByte('}');
@@ -1133,12 +2529,12 @@ pub const ModelListSnapshot = struct {
     fn writeModelDetailJson(w: *std.Io.Writer, detail: *const ModelDetail) !void {
         if (detail.name) |name| {
             try w.writeAll(",\"name\":");
-            try std.json.Stringify.value(name, .{}, w);
+            try text_utils.writeJsonCompact(name, w);
         }
         try w.writeAll(",\"efforts\":[");
         for (detail.efforts.slice(), 0..) |effort, i| {
             if (i > 0) try w.writeByte(',');
-            try std.json.Stringify.value(effort.label(), .{}, w);
+            try text_utils.writeJsonCompact(effort.label(), w);
         }
         try w.print("],\"fast\":{},\"ultrafast\":{}", .{ detail.fast, detail.ultrafast });
     }
@@ -1152,12 +2548,13 @@ pub const ModelListSnapshot = struct {
             .gateway => "gateway",
             .codex => provider_catalog.label(.codex),
             .grok => provider_catalog.label(.grok),
+            .google => provider_catalog.label(.google),
             .configured => "configured provider",
         };
     }
 
     fn catalogExplanation(self: ModelListSnapshot) ?[]const u8 {
-        if (self.provider == .configured) return "Models from profile settings; explicit model IDs do not require catalog discovery.";
+        if (self.provider == .configured) return "Models from settings and, with fetch_models, the server; explicit model IDs need no catalog.";
         if (!self.private_models_hidden) return null;
         const reason = self.public_only_reason orelse return "Using the public model catalog.";
         return switch (reason) {
@@ -1173,12 +2570,15 @@ pub const ModelListSnapshot = struct {
     }
 };
 
+pub const ListStyle = session_list_text.Style;
+
 pub const SessionListSnapshot = struct {
     sessions: []const session_store.SessionSummary,
     has_more: bool = false,
     next_cursor: ?[]const u8 = null,
     skipped_invalid: usize = 0,
     all_workspaces: bool = false,
+    style: ListStyle = .{},
 
     pub fn render(self: SessionListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -1188,41 +2588,15 @@ pub const SessionListSnapshot = struct {
     }
 
     pub fn renderText(self: SessionListSnapshot, alloc: Allocator) ![]u8 {
-        if (self.sessions.len == 0 and self.skipped_invalid == 0) {
-            return alloc.print("[sessions] no saved sessions\n", .{});
-        }
-
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-
-        if (self.sessions.len == 0) {
-            try out.writer.writeAll("[sessions] no readable saved sessions\n");
-        } else {
-            try out.writer.print("[sessions] {d} saved\n", .{self.sessions.len});
-            for (self.sessions) |entry| {
-                try out.writer.writeAll(" - ");
-                try writeTerminalSafe(
-                    &out.writer,
-                    alloc,
-                    entry.title orelse session_display_metadata.fallback_title,
-                );
-                try out.writer.writeByte('\n');
-                try writeSessionListDetails(&out.writer, alloc, entry);
-            }
-        }
-        if (self.has_more) {
-            try out.writer.print(
-                "[sessions] more saved sessions; continue with `fx sessions {s}--cursor {s}`\n",
-                .{ if (self.all_workspaces) "--all " else "", self.next_cursor orelse "" },
-            );
-        }
-        if (self.skipped_invalid > 0) {
-            try out.writer.print(
-                "[sessions] warning: skipped {d} unreadable saved session{s}; run `fx doctor` for recovery guidance\n",
-                .{ self.skipped_invalid, if (self.skipped_invalid == 1) "" else "s" },
-            );
-        }
-
+        try session_list_text.writeSaved(&out.writer, alloc, .{
+            .sessions = self.sessions,
+            .has_more = self.has_more,
+            .next_cursor = self.next_cursor,
+            .skipped_invalid = self.skipped_invalid,
+            .all_workspaces = self.all_workspaces,
+        }, self.style);
         return try out.toOwnedSlice();
     }
 
@@ -1240,83 +2614,23 @@ pub const SessionListSnapshot = struct {
         }
         if (self.has_more) {
             try out.writer.writeAll(",\"has_more\":true,\"next_cursor\":");
-            try std.json.Stringify.value(self.next_cursor orelse "", .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.next_cursor orelse "", &out.writer);
         }
         try out.writer.writeAll(",\"sessions\":[");
         for (self.sessions, 0..) |entry, i| {
             if (i > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"id\":");
-            try std.json.Stringify.value(entry.id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.id, &out.writer);
             try writeSessionDisplayJsonFields(&out.writer, entry);
             try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"history_len\":{d}", .{ entry.created_at_ms, entry.updated_at_ms, entry.history_len });
             try out.writer.writeAll(",\"conversation_language\":");
-            try std.json.Stringify.value(entry.conversation_language.view(), .{}, &out.writer);
+            try text_utils.writeJsonCompact(entry.conversation_language.view(), &out.writer);
             try out.writer.writeByte('}');
         }
         try out.writer.writeAll("]}");
         return try out.toOwnedSlice();
     }
 };
-
-fn writeSessionListDetails(
-    writer: *std.Io.Writer,
-    alloc: Allocator,
-    entry: session_store.SessionSummary,
-) !void {
-    try writer.print(
-        "   id={s} | {d} turn{s}",
-        .{ entry.id, entry.history_len, if (entry.history_len == 1) "" else "s" },
-    );
-    if (sessionLanguageLabel(entry.conversation_language.view())) |label| {
-        try writer.writeAll(" | ");
-        try writeTerminalSafe(writer, alloc, label);
-    }
-    try writer.writeAll(" | updated ");
-    try writeLocalTimestamp(writer, entry.updated_at_ms);
-    try writer.writeByte('\n');
-}
-
-fn sessionLanguageLabel(tag: []const u8) ?[]const u8 {
-    if (std.ascii.eqlIgnoreCase(tag, "und")) return null;
-
-    if (tag.len > 4 and std.ascii.eqlIgnoreCase(tag[0..4], "und-")) {
-        const script = tag[4..];
-        if (std.ascii.eqlIgnoreCase(script, "Latn")) return "Latin script";
-        if (std.ascii.eqlIgnoreCase(script, "Hani")) return "Han script";
-        if (std.ascii.eqlIgnoreCase(script, "Arab")) return "Arabic script";
-        if (std.ascii.eqlIgnoreCase(script, "Hebr")) return "Hebrew script";
-        if (std.ascii.eqlIgnoreCase(script, "Cyrl")) return "Cyrillic script";
-        if (std.ascii.eqlIgnoreCase(script, "Grek")) return "Greek script";
-        if (std.ascii.eqlIgnoreCase(script, "Deva")) return "Devanagari script";
-        if (std.ascii.eqlIgnoreCase(script, "Thai")) return "Thai script";
-        return tag;
-    }
-
-    const separator = std.mem.findScalar(u8, tag, '-') orelse tag.len;
-    const primary = tag[0..separator];
-    if (std.ascii.eqlIgnoreCase(primary, "en")) return "English";
-    if (std.ascii.eqlIgnoreCase(primary, "es")) return "Spanish";
-    if (std.ascii.eqlIgnoreCase(primary, "fr")) return "French";
-    if (std.ascii.eqlIgnoreCase(primary, "de")) return "German";
-    if (std.ascii.eqlIgnoreCase(primary, "it")) return "Italian";
-    if (std.ascii.eqlIgnoreCase(primary, "pt")) return "Portuguese";
-    if (std.ascii.eqlIgnoreCase(primary, "ja")) return "Japanese";
-    if (std.ascii.eqlIgnoreCase(primary, "ko")) return "Korean";
-    if (std.ascii.eqlIgnoreCase(primary, "zh")) return "Chinese";
-    if (std.ascii.eqlIgnoreCase(primary, "ar")) return "Arabic";
-    if (std.ascii.eqlIgnoreCase(primary, "he")) return "Hebrew";
-    if (std.ascii.eqlIgnoreCase(primary, "ru")) return "Russian";
-    if (std.ascii.eqlIgnoreCase(primary, "el")) return "Greek";
-    if (std.ascii.eqlIgnoreCase(primary, "hi")) return "Hindi";
-    if (std.ascii.eqlIgnoreCase(primary, "th")) return "Thai";
-    return tag;
-}
-
-/// `2026-10-16 13:31:49.123 PDT` in local time, or `unknown`.
-fn writeLocalTimestamp(writer: *std.Io.Writer, timestamp_ms: i64) !void {
-    const reading = local_time.local(timestamp_ms) orelse return writer.writeAll("unknown");
-    try writer.print("{f}", .{reading});
-}
 
 pub const SessionSummarySnapshot = struct {
     summary: session_store.SessionSummary,
@@ -1346,7 +2660,7 @@ pub const SessionSummarySnapshot = struct {
         defer out.deinit();
 
         try out.writer.writeAll("{\"kind\":\"session_summary\",\"id\":");
-        try std.json.Stringify.value(self.summary.id, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.summary.id, &out.writer);
         try writeSessionDisplayJsonFields(&out.writer, self.summary);
         try out.writer.print(
             ",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"history_len\":{d},\"conversation_language\":",
@@ -1356,9 +2670,8 @@ pub const SessionSummarySnapshot = struct {
                 self.summary.history_len,
             },
         );
-        try std.json.Stringify.value(
+        try text_utils.writeJsonCompact(
             self.summary.conversation_language.view(),
-            .{},
             &out.writer,
         );
         try out.writer.writeByte('}');
@@ -1368,26 +2681,25 @@ pub const SessionSummarySnapshot = struct {
 
 fn writeSessionDisplayJsonFields(writer: *std.Io.Writer, summary: session_store.SessionSummary) !void {
     try writer.writeAll(",\"title\":");
-    try std.json.Stringify.value(
+    try text_utils.writeJsonCompact(
         summary.title orelse session_display_metadata.fallback_title,
-        .{},
         writer,
     );
     try writer.writeAll(",\"preview\":");
     if (summary.preview) |preview| {
-        try std.json.Stringify.value(preview, .{}, writer);
+        try text_utils.writeJsonCompact(preview, writer);
     } else {
         try writer.writeAll("null");
     }
     try writer.writeAll(",\"workspace_root\":");
     if (summary.workspace_root) |workspace_root| {
-        try std.json.Stringify.value(workspace_root, .{}, writer);
+        try text_utils.writeJsonCompact(workspace_root, writer);
     } else {
         try writer.writeAll("null");
     }
     try writer.writeAll(",\"origin_workspace_root\":");
     if (summary.origin_workspace_root) |origin_workspace_root| {
-        try std.json.Stringify.value(origin_workspace_root, .{}, writer);
+        try text_utils.writeJsonCompact(origin_workspace_root, writer);
     } else {
         try writer.writeAll("null");
     }
@@ -1395,6 +2707,13 @@ fn writeSessionDisplayJsonFields(writer: *std.Io.Writer, summary: session_store.
 
 pub const SessionDetailSnapshot = struct {
     state: session_codec.DurableSessionState,
+    tail: ?usize = null,
+    address: ?[]const u8 = null,
+
+    fn firstShown(self: SessionDetailSnapshot) usize {
+        const count = self.tail orelse return 0;
+        return self.state.history.len - @min(count, self.state.history.len);
+    }
 
     pub fn render(self: SessionDetailSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
@@ -1408,20 +2727,23 @@ pub const SessionDetailSnapshot = struct {
         defer out.deinit();
 
         const state = self.state;
+        const first = self.firstShown();
         try out.writer.print("[session] {s}\n", .{state.id});
+        if (self.address) |address| try out.writer.print("address: {s}\n", .{address});
         try out.writer.print("created_at_ms: {d}\n", .{state.created_at_ms});
         try out.writer.print("updated_at_ms: {d}\n", .{state.updated_at_ms});
-        try out.writer.print("language: {s}\n", .{state.conversation_language.view()});
+        try out.writer.print("language: {f}\n", .{text_utils.terminalSafe(state.conversation_language.view())});
         try out.writer.print("history_len: {d}\n", .{state.history.len});
+        if (self.tail != null) try out.writer.print("first_turn: {d}\n", .{first + 1});
 
         if (state.history.len == 0) {
             try out.writer.writeAll("\n(no history yet)\n");
             return try out.toOwnedSlice();
         }
 
-        for (state.history, 0..) |turn, i| {
+        for (state.history[first..], first..) |turn, i| {
             try out.writer.print("\n[turn {d}]\n", .{i + 1});
-            try writeSessionHistoryTurnText(&out.writer, turn);
+            try writeSessionHistoryTurnText(&out.writer, alloc, turn);
         }
 
         return try out.toOwnedSlice();
@@ -1432,14 +2754,20 @@ pub const SessionDetailSnapshot = struct {
         defer out.deinit();
 
         const state = self.state;
+        const first = self.firstShown();
         try out.writer.writeAll("{\"kind\":\"session_detail\",\"id\":");
-        try std.json.Stringify.value(state.id, .{}, &out.writer);
+        try text_utils.writeJsonCompact(state.id, &out.writer);
+        if (self.address) |address| {
+            try out.writer.writeAll(",\"address\":");
+            try text_utils.writeJsonCompact(address, &out.writer);
+        }
         try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"history_len\":{d}", .{ state.created_at_ms, state.updated_at_ms, state.history.len });
+        if (self.tail != null) try out.writer.print(",\"first_turn\":{d}", .{first + 1});
         try out.writer.writeAll(",\"conversation_language\":");
-        try std.json.Stringify.value(state.conversation_language.view(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(state.conversation_language.view(), &out.writer);
         try out.writer.writeAll(",\"history\":[");
 
-        for (state.history, 0..) |turn, i| {
+        for (state.history[first..], 0..) |turn, i| {
             if (i > 0) try out.writer.writeByte(',');
             try writeSessionHistoryTurnJson(&out.writer, turn);
         }
@@ -1449,53 +2777,194 @@ pub const SessionDetailSnapshot = struct {
     }
 };
 
-pub const SessionMigrationSnapshot = struct {
-    result: session_store.SessionMigrationResult,
+test "--tail keeps the last turns under their own numbers for every length and count" {
+    var prng = std.Random.DefaultPrng.init(0x7a11);
+    const random = prng.random();
+    var summary_text = "summary".*;
+    var history: [40]types.HistoryTurn = undefined;
+    for (&history, 0..) |*turn, i| turn.* = .{ .compacted_summary = .{ .summary = &summary_text, .removed_turn_count = i, .compaction_count = i } };
+    var model = "m".*;
+    for (0..2000) |_| {
+        const len = random.uintAtMost(usize, history.len);
+        const tail: ?usize = if (random.boolean()) null else 1 + random.uintAtMost(usize, 1000 - 1);
+        const state: session_codec.DurableSessionState = .{
+            .id = @constCast("abc"),
+            .origin_workspace_root = @constCast("/Users/example/w"),
+            .workspace_root = @constCast("/Users/example/w"),
+            .created_at_ms = 1,
+            .updated_at_ms = 2,
+            .conversation_language = types.ConversationLanguage.default(),
+            .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+            .history = history[0..len],
+            .total_input_tokens = 0,
+            .total_output_tokens = 0,
+        };
+        const snapshot: SessionDetailSnapshot = .{ .state = state, .tail = tail };
+        const first = snapshot.firstShown();
+        const shown = len - first;
+        if (tail) |count| {
+            try std.testing.expectEqual(@min(count, len), shown);
+        } else {
+            try std.testing.expectEqual(@as(usize, 0), first);
+        }
+        const text = try snapshot.renderText(std.testing.allocator);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqual(shown, std.mem.count(u8, text, "\n[turn "));
+        if (shown > 0) {
+            var buf: [32]u8 = undefined;
+            try std.testing.expect(std.mem.find(u8, text, try std.mem.print(&buf, "\n[turn {d}]\n", .{first + 1})) != null);
+            try std.testing.expect(std.mem.find(u8, text, try std.mem.print(&buf, "\n[turn {d}]\n", .{len})) != null);
+        }
+        const json = try snapshot.renderJson(std.testing.allocator);
+        defer std.testing.allocator.free(json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, @intCast(len)), parsed.value.object.get("history_len").?.integer);
+        try std.testing.expectEqual(shown, parsed.value.object.get("history").?.array.items.len);
+        try std.testing.expectEqual(tail != null, parsed.value.object.get("first_turn") != null);
+    }
+}
 
-    pub fn render(self: SessionMigrationSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
+test "session detail text shows saved control bytes as escapes and keeps lines and tabs" {
+    const alloc = std.testing.allocator;
+    var user_text = "ask \x1b]0;owned\x07\r\nline two\ttab".*;
+    var assistant_text = "answer \x1b[2J".*;
+    var step_text = "step \x9b".*;
+    var call_id = "call\x1b".*;
+    var tool_name = "shell\x07".*;
+    var output = "out \xc2\x9b2J".*;
+    var path = "dir/\x1b[31mname".*;
+    var calls = [_]types.ToolCall{.{ .id = &call_id, .name = &tool_name, .arguments_json = "{\"x\":\"\x1b\"}" }};
+    var results = [_]types.PersistedToolResult{.{ .tool_call_id = &call_id, .tool_name = &tool_name, .status = .success, .output = &output, .output_bytes = output.len, .stored_output_bytes = output.len }};
+    var steps = [_]types.ToolExecutionStep{.{ .assistant = &step_text, .tool_calls = &calls, .tool_results = &results }};
+    var files = [_]types.FileEvidence{.{ .path = &path, .tool_call_id = &call_id, .tool_name = &tool_name }};
+    var completed = [_][]u8{&tool_name};
+    var history = [_]types.HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = &user_text }, .assistant = &assistant_text, .execution = .{ .tool_steps = &steps, .files = &files } } },
+        .{ .interrupted = .{ .user = .{ .text = &user_text }, .tool_call = calls[0], .completed_tool_names = &completed } },
+    };
+    var model = "m".*;
+    const snapshot: SessionDetailSnapshot = .{ .state = .{
+        .id = @constCast("abc"),
+        .origin_workspace_root = @constCast("/Users/example/w"),
+        .workspace_root = @constCast("/Users/example/w"),
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = types.ConversationLanguage.default(),
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .history = &history,
+        .total_input_tokens = 0,
+        .total_output_tokens = 0,
+    }, .tail = 1 };
+    for ([_]SessionDetailSnapshot{ snapshot, .{ .state = snapshot.state } }) |shown| {
+        const text = try shown.renderText(alloc);
+        defer alloc.free(text);
+        try std.testing.expect(text_utils.isTerminalSafeText(text));
+        try std.testing.expect(std.mem.find(u8, text, "ask \\x1b]0;owned\\x07\nline two\ttab\n") != null);
+        try std.testing.expect(std.mem.find(u8, text, "tool_name: shell\\x07\n") != null);
+        try std.testing.expect(std.mem.find(u8, text, "completed_tools: shell\\x07\n") != null);
+    }
+    const whole = try (SessionDetailSnapshot{ .state = snapshot.state }).renderText(alloc);
+    defer alloc.free(whole);
+    for ([_][]const u8{ "answer \\x1b[2J\n", "step \\x9b\n", "tool_call: call\\x1b shell\\x07\n", "tool_result: call\\x1b shell\\x07 success\noutput:\nout \\u{009b}2J\n", "dir/\\x1b[31mname\n" }) |expected| {
+        try std.testing.expect(std.mem.find(u8, whole, expected) != null);
+    }
+}
+
+pub const LiveSessionListSnapshot = struct {
+    sessions: []const session_store.LiveSession,
+    all_workspaces: bool = false,
+    style: ListStyle = .{},
+
+    pub fn render(self: LiveSessionListSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
         return switch (format) {
             .text => self.renderText(alloc),
             .json => self.renderJson(alloc),
         };
     }
 
-    pub fn renderText(self: SessionMigrationSnapshot, alloc: Allocator) ![]u8 {
+    pub fn renderText(self: LiveSessionListSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-
-        try out.writer.print(
-            "[session migration] {s}\nstatus: {s}\nsource_schema_version: {d}\nsource_bytes: {d}\n",
-            .{
-                self.result.session_id,
-                sessionMigrationStatusLabel(self.result.status),
-                self.result.source_schema_version,
-                self.result.source_bytes,
-            },
-        );
+        try session_list_text.writeLive(&out.writer, alloc, self.sessions, self.all_workspaces, self.style);
         return try out.toOwnedSlice();
     }
 
-    pub fn renderJson(self: SessionMigrationSnapshot, alloc: Allocator) ![]u8 {
+    pub fn renderJson(self: LiveSessionListSnapshot, alloc: Allocator) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
-
-        try out.writer.writeAll("{\"kind\":\"session_migration\",\"id\":");
-        try std.json.Stringify.value(self.result.session_id, .{}, &out.writer);
-        try out.writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(sessionMigrationStatusLabel(self.result.status), .{}, &out.writer);
-        try out.writer.print(
-            ",\"source_schema_version\":{d},\"source_bytes\":{d}}}",
-            .{ self.result.source_schema_version, self.result.source_bytes },
-        );
+        try out.writer.print("{{\"kind\":\"live_sessions\",\"count\":{d},\"sessions\":[", .{self.sessions.len});
+        for (self.sessions, 0..) |entry, i| {
+            if (i > 0) try out.writer.writeByte(',');
+            try out.writer.writeAll("{\"id\":");
+            try text_utils.writeJsonCompact(entry.summary.id, &out.writer);
+            try out.writer.writeAll(",\"title\":");
+            try text_utils.writeJsonCompact(entry.summary.title orelse session_display_metadata.fallback_title, &out.writer);
+            try out.writer.writeAll(",\"workspace_root\":");
+            try text_utils.writeJsonCompact(entry.summary.workspace_root, &out.writer);
+            try out.writer.writeAll(",\"saved_model\":");
+            try text_utils.writeJsonCompact(entry.saved_model, &out.writer);
+            try out.writer.print(",\"state\":\"{s}\",\"pid\":", .{@tagName(entry.state)});
+            try text_utils.writeJsonCompact(entry.pid, &out.writer);
+            try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d},\"agents\":", .{ entry.summary.created_at_ms, entry.summary.updated_at_ms });
+            try writeLiveAgentsJson(&out.writer, entry.agents);
+            try out.writer.writeByte('}');
+        }
+        try out.writer.writeAll("]}");
         return try out.toOwnedSlice();
     }
 };
 
-fn sessionMigrationStatusLabel(status: session_store.SessionMigrationStatus) []const u8 {
-    return switch (status) {
-        .migrated => "migrated",
-        .already_current => "already_current",
-    };
+fn writeLiveAgentsJson(writer: *std.Io.Writer, agents: []const session_store.LiveAgent) !void {
+    try writer.writeByte('[');
+    for (agents, 0..) |agent, i| {
+        if (i > 0) try writer.writeByte(',');
+        try writer.writeAll("{\"name\":");
+        try text_utils.writeJsonCompact(agent.name, writer);
+        try writer.writeAll(",\"address\":");
+        try text_utils.writeJsonCompact(agent.address, writer);
+        try writer.writeAll(",\"id\":");
+        try text_utils.writeJsonCompact(agent.id, writer);
+        try writer.print(",\"state\":\"{s}\",\"agents\":", .{@tagName(agent.state)});
+        try writeLiveAgentsJson(writer, agent.agents);
+        try writer.writeByte('}');
+    }
+    try writer.writeByte(']');
+}
+
+test "a live listing prints each subagent under the one that started it, and escapes titles" {
+    const helper: session_store.LiveAgent = .{ .name = "helper", .address = "abc/lead/helper", .id = "h1", .state = .working, .agents = &.{} };
+    const lead: session_store.LiveAgent = .{ .name = "lead", .address = "abc/lead", .id = "l1", .state = .idle, .agents = &.{helper} };
+    const sessions = [_]session_store.LiveSession{.{
+        .summary = .{ .id = @constCast("abc"), .title = @constCast("Fix \x1b[31mred"), .workspace_root = @constCast("/Users/example/w"), .created_at_ms = 1, .updated_at_ms = 2, .conversation_language = types.ConversationLanguage.default(), .history_len = 0 },
+        .saved_model = "openai/gpt-5",
+        .state = .working,
+        .agents = &.{lead},
+        .pid = 4242,
+    }};
+    const no_pid = [_]session_store.LiveSession{.{
+        .summary = .{ .id = @constCast("def"), .created_at_ms = 3, .updated_at_ms = 4, .conversation_language = types.ConversationLanguage.default(), .history_len = 0 },
+        .saved_model = null,
+        .state = .idle,
+        .agents = &.{},
+        .pid = null,
+    }};
+    const text = try (LiveSessionListSnapshot{ .sessions = &sessions, .all_workspaces = true }).renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "1 live session in all workspaces  ·  1 working\nModel openai/gpt-5\n\n"));
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, text, "\nFix \\x1b[31mred  working  just now  abc         /Users/example/w\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "\n└─ lead          idle\n   └─ helper     working\n") != null);
+    const json = try (LiveSessionListSnapshot{ .sessions = &sessions }).renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\"agents\":[{\"name\":\"lead\",\"address\":\"abc/lead\",\"id\":\"l1\",\"state\":\"idle\",\"agents\":[{\"name\":\"helper\"") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"state\":\"working\",\"pid\":4242,\"created_at_ms\":1,") != null);
+    const no_pid_json = try (LiveSessionListSnapshot{ .sessions = &no_pid }).renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(no_pid_json);
+    try std.testing.expect(std.mem.find(u8, no_pid_json, "\"state\":\"idle\",\"pid\":null,\"created_at_ms\":3,") != null);
+    const empty = try (LiveSessionListSnapshot{ .sessions = &.{} }).render(std.testing.allocator, .json);
+    defer std.testing.allocator.free(empty);
+    try std.testing.expectEqualStrings("{\"kind\":\"live_sessions\",\"count\":0,\"sessions\":[]}", empty);
 }
 
 pub const SessionRecoverySnapshot = struct {
@@ -1516,36 +2985,22 @@ pub const SessionRecoverySnapshot = struct {
         self: SessionRecoverySnapshot,
         alloc: Allocator,
     ) ![]u8 {
-        if (self.result.status == .indeterminate) {
-            return alloc.print(
-                "[session recovery] could not confirm target {s}\nsource: {s} (unchanged)\nresolve: fx --resume {s}\ninspect: fx doctor\n",
-                .{
-                    self.result.recovered_session_id,
-                    self.result.source_session_id,
-                    self.result.recovered_session_id,
-                },
-            );
+        const result = self.result;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.print("[session recovery] copied {s} to {s}\nhistory_turns: {d}\n", .{
+            result.source_session_id,
+            result.recovered_session_id,
+            result.history_len,
+        });
+        if (result.status == .recovered_with_unverified_artifacts) {
+            try out.writer.writeAll("warning: legacy command artifacts could not be authenticated\n");
         }
-        if (self.result.status == .recovered_with_unverified_artifacts) {
-            return alloc.print(
-                "[session recovery] copied {s} to {s}\nhistory_turns: {d}\nwarning: legacy command artifacts could not be authenticated\nresume: fx --resume {s}\n",
-                .{
-                    self.result.source_session_id,
-                    self.result.recovered_session_id,
-                    self.result.history_len,
-                    self.result.recovered_session_id,
-                },
-            );
+        if (result.permission_rules_dropped) {
+            try out.writer.writeAll("warning: saved permission rules could not be read and were not copied\n");
         }
-        return alloc.print(
-            "[session recovery] copied {s} to {s}\nhistory_turns: {d}\nresume: fx --resume {s}\n",
-            .{
-                self.result.source_session_id,
-                self.result.recovered_session_id,
-                self.result.history_len,
-                self.result.recovered_session_id,
-            },
-        );
+        try out.writer.print("resume: fx --resume {s}\n", .{result.recovered_session_id});
+        return try out.toOwnedSlice();
     }
 
     pub fn renderJson(
@@ -1557,57 +3012,111 @@ pub const SessionRecoverySnapshot = struct {
         try out.writer.writeAll(
             "{\"kind\":\"session_recovery\",\"source_id\":",
         );
-        try std.json.Stringify.value(
+        try text_utils.writeJsonCompact(
             self.result.source_session_id,
-            .{},
             &out.writer,
         );
         try out.writer.writeAll(",\"recovered_id\":");
-        try std.json.Stringify.value(
+        try text_utils.writeJsonCompact(
             self.result.recovered_session_id,
-            .{},
             &out.writer,
         );
         try out.writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(
+        try text_utils.writeJsonCompact(
             @tagName(self.result.status),
-            .{},
             &out.writer,
         );
         try out.writer.print(
-            ",\"history_turns\":{d}",
-            .{self.result.history_len},
+            ",\"history_turns\":{d},\"permission_rules_dropped\":{}",
+            .{ self.result.history_len, self.result.permission_rules_dropped },
         );
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
     }
 };
 
-/// What `fx sessions convert` did (D61): counts, then one line per session
-/// it skipped.
+pub const SessionForkSnapshot = struct {
+    result: session_store.SessionForkResult,
+
+    pub fn render(
+        self: SessionForkSnapshot,
+        alloc: Allocator,
+        format: OutputFormat,
+    ) ![]u8 {
+        return switch (format) {
+            .text => self.renderText(alloc),
+            .json => self.renderJson(alloc),
+        };
+    }
+
+    pub fn renderText(
+        self: SessionForkSnapshot,
+        alloc: Allocator,
+    ) ![]u8 {
+        const result = self.result;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.print("[session fork] copied {s} to {s}\nhistory_turns: {d}\n", .{
+            result.source_session_id,
+            result.fork_session_id,
+            result.history_len,
+        });
+        if (result.copied_agents > 0) {
+            try out.writer.print("copied_agents: {d}\n", .{result.copied_agents});
+        }
+        if (!result.files_complete) {
+            try out.writer.writeAll("warning: some side files could not be copied\n");
+        }
+        try out.writer.print("resume: fx --resume {s}\n", .{result.fork_session_id});
+        return try out.toOwnedSlice();
+    }
+
+    pub fn renderJson(
+        self: SessionForkSnapshot,
+        alloc: Allocator,
+    ) ![]u8 {
+        const result = self.result;
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        try out.writer.writeAll("{\"kind\":\"session_fork\",\"source_id\":");
+        try text_utils.writeJsonCompact(result.source_session_id, &out.writer);
+        try out.writer.writeAll(",\"fork_id\":");
+        try text_utils.writeJsonCompact(result.fork_session_id, &out.writer);
+        try out.writer.writeAll(",\"workspace_root\":");
+        try text_utils.writeJsonCompact(result.workspace_root, &out.writer);
+        try out.writer.print(
+            ",\"history_turns\":{d},\"copied_agents\":{d},\"files_complete\":{}}}",
+            .{ result.history_len, result.copied_agents, result.files_complete },
+        );
+        return try out.toOwnedSlice();
+    }
+};
+
 pub const SessionConvertSnapshot = struct {
     converted: usize,
     busy: usize,
     unreadable: usize,
     skipped: []const Skipped,
-    /// Each side file a converted session was converted without, being
-    /// larger than the new store keeps in one file.
     left_out: []const LeftOut = &.{},
+    kept: []const Kept = &.{},
+
+    pub const Kept = struct {
+        id: []const u8,
+        reason: []const u8,
+    };
 
     pub const Skipped = struct {
         id: []const u8,
-        /// `SessionBusy` or `InvalidSessionFormat`.
         code: []const u8,
-        /// The file and the reason, for an unreadable session.
         reason: ?[]const u8,
     };
 
     pub const LeftOut = struct {
-        /// The converted session.
         id: []const u8,
-        /// The session that kept the file: `id`, or one of its subagents.
         member: []const u8,
         file: []const u8,
+        cause: []const u8,
+        reason: []const u8,
         bytes: u64,
         limit: u64,
     };
@@ -1623,18 +3132,20 @@ pub const SessionConvertSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.print("converted {d}, busy {d}, unreadable {d}\n", .{ self.converted, self.busy, self.unreadable });
+        const safe = text_utils.terminalSafeTextLine;
         for (self.skipped) |skipped| {
             if (skipped.reason) |reason| {
-                try out.writer.print("{s}: unreadable: {s}\n", .{ skipped.id, reason });
+                try out.writer.print("{f}: unreadable: {f}\n", .{ safe(skipped.id), safe(reason) });
             } else if (std.mem.eql(u8, skipped.code, "SessionBusy")) {
-                try out.writer.print("{s}: busy, open in another fx\n", .{skipped.id});
-            } else try out.writer.print("{s}: unreadable\n", .{skipped.id});
+                try out.writer.print("{f}: busy, open in another fx\n", .{safe(skipped.id)});
+            } else try out.writer.print("{f}: unreadable\n", .{safe(skipped.id)});
         }
         for (self.left_out) |left| {
-            try out.writer.print("{s}: converted without {s}", .{ left.id, left.file });
-            if (!std.mem.eql(u8, left.member, left.id)) try out.writer.print(" of its subagent {s}", .{left.member});
-            try out.writer.print(", which is {d} bytes, more than the {d} the new store keeps in one file\n", .{ left.bytes, left.limit });
+            try out.writer.print("{f}: converted without {f}", .{ safe(left.id), safe(left.file) });
+            if (!std.mem.eql(u8, left.member, left.id)) try out.writer.print(" of its subagent {f}", .{safe(left.member)});
+            try out.writer.print(" because {f}; ~/.fx/sessions/{f} keeps it\n", .{ safe(left.reason), safe(left.member) });
         }
+        for (self.kept) |kept| try out.writer.print("{f}: kept as it is: {f}\n", .{ safe(kept.id), safe(kept.reason) });
         return out.toOwnedSlice();
     }
 
@@ -1642,54 +3153,86 @@ pub const SessionConvertSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         try out.writer.print("{{\"kind\":\"sessions_convert\",\"converted\":{d},\"busy\":{d},\"unreadable\":{d}", .{ self.converted, self.busy, self.unreadable });
-        // A skip fails the command; its error names the first one.
         if (self.skipped.len > 0) {
             try out.writer.writeAll(",\"error\":");
-            try std.json.Stringify.value(self.skipped[0].code, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.skipped[0].code, &out.writer);
         }
         try out.writer.writeAll(",\"skipped\":[");
         for (self.skipped, 0..) |skipped, index| {
             if (index > 0) try out.writer.writeByte(',');
             try out.writer.writeAll("{\"id\":");
-            try std.json.Stringify.value(skipped.id, .{}, &out.writer);
+            try text_utils.writeJsonCompact(skipped.id, &out.writer);
             try out.writer.writeAll(",\"error\":");
-            try std.json.Stringify.value(skipped.code, .{}, &out.writer);
+            try text_utils.writeJsonCompact(skipped.code, &out.writer);
             if (skipped.reason) |reason| {
                 try out.writer.writeAll(",\"reason\":");
-                try std.json.Stringify.value(reason, .{}, &out.writer);
+                try text_utils.writeJsonCompact(reason, &out.writer);
             }
             try out.writer.writeByte('}');
         }
         try out.writer.writeAll("],\"left_out\":[");
         for (self.left_out, 0..) |left, index| {
             if (index > 0) try out.writer.writeByte(',');
-            try std.json.Stringify.value(left, .{}, &out.writer);
+            try text_utils.writeJsonCompact(left, &out.writer);
         }
-        try out.writer.writeAll("]}");
+        try out.writer.writeAll("],\"kept\":");
+        try text_utils.writeJsonCompact(self.kept, &out.writer);
+        try out.writer.writeByte('}');
         return out.toOwnedSlice();
     }
 };
 
+test "fx sessions convert shows a v1 file name's escape bytes as text, and JSON keeps the name" {
+    const alloc = std.testing.allocator;
+    const file = "terminal/bad\x1b[31m\x1b]999;owned\x07\nroot: converted without forged \u{1f469}\u{200d}\u{1f4bb}";
+    const snapshot: SessionConvertSnapshot = .{ .converted = 1, .busy = 0, .unreadable = 1, .skipped = &.{
+        .{ .id = "img", .code = "InvalidSessionFormat", .reason = "images/bad\x1b[31mimg.png can't be read (DurablePathUnsafe)" },
+    }, .left_out = &.{
+        .{ .id = "root", .member = "root", .file = file, .cause = "not_regular", .reason = "it is not a file or folder", .bytes = 0, .limit = 512 },
+    }, .kept = &.{
+        .{ .id = "kid", .reason = "fx converted it already without bad\x1b[2Jname, so this folder keeps it" },
+    } };
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, text, "\n"));
+    try std.testing.expect(std.mem.find(u8, text, "root: converted without terminal/bad\\x1b[31m\\x1b]999;owned\\x07\\x0aroot: converted without forged \u{1f469}\u{200d}\u{1f4bb} because") != null);
+    try std.testing.expect(std.mem.find(u8, text, "img: unreadable: images/bad\\x1b[31mimg.png can't be read") != null);
+    try std.testing.expect(std.mem.find(u8, text, "kid: kept as it is: fx converted it already without bad\\x1b[2Jname") != null);
+
+    const json = try snapshot.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.findScalar(u8, json, 0x1b) == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const left = parsed.value.object.get("left_out").?.array.items[0].object;
+    try std.testing.expectEqualStrings(file, left.get("file").?.string);
+}
+
 test "fx sessions convert names each file it left out, in text and JSON" {
     const alloc = std.testing.allocator;
     const snapshot: SessionConvertSnapshot = .{ .converted = 1, .busy = 0, .unreadable = 0, .skipped = &.{}, .left_out = &.{
-        .{ .id = "root", .member = "root", .file = "logs/commands/replay.bin", .bytes = 600, .limit = 512 },
-        .{ .id = "root", .member = "kid", .file = "tool-results/big.txt", .bytes = 700, .limit = 512 },
+        .{ .id = "root", .member = "root", .file = "logs/commands/replay.bin", .cause = "too_large", .reason = "it is 600 bytes, more than the 512 the new store keeps in one file", .bytes = 600, .limit = 512 },
+        .{ .id = "root", .member = "kid", .file = "tool-results/big.txt", .cause = "too_large", .reason = "it is 700 bytes, more than the 512 the new store keeps in one file", .bytes = 700, .limit = 512 },
+        .{ .id = "root", .member = "root", .file = "terminal/state/link", .cause = "not_regular", .reason = "it is not a file or folder", .bytes = 0, .limit = 512 },
     } };
     const text = try snapshot.render(alloc, .text);
     defer alloc.free(text);
     try std.testing.expectEqualStrings(
         "converted 1, busy 0, unreadable 0\n" ++
-            "root: converted without logs/commands/replay.bin, which is 600 bytes, more than the 512 the new store keeps in one file\n" ++
-            "root: converted without tool-results/big.txt of its subagent kid, which is 700 bytes, more than the 512 the new store keeps in one file\n",
+            "root: converted without logs/commands/replay.bin because it is 600 bytes, more than the 512 the new store keeps in one file; ~/.fx/sessions/root keeps it\n" ++
+            "root: converted without tool-results/big.txt of its subagent kid because it is 700 bytes, more than the 512 the new store keeps in one file; ~/.fx/sessions/kid keeps it\n" ++
+            "root: converted without terminal/state/link because it is not a file or folder; ~/.fx/sessions/root keeps it\n",
         text,
     );
     const json = try snapshot.render(alloc, .json);
     defer alloc.free(json);
     try std.testing.expectEqualStrings(
         "{\"kind\":\"sessions_convert\",\"converted\":1,\"busy\":0,\"unreadable\":0,\"skipped\":[],\"left_out\":[" ++
-            "{\"id\":\"root\",\"member\":\"root\",\"file\":\"logs/commands/replay.bin\",\"bytes\":600,\"limit\":512}," ++
-            "{\"id\":\"root\",\"member\":\"kid\",\"file\":\"tool-results/big.txt\",\"bytes\":700,\"limit\":512}]}",
+            "{\"id\":\"root\",\"member\":\"root\",\"file\":\"logs/commands/replay.bin\",\"cause\":\"too_large\",\"reason\":\"it is 600 bytes, more than the 512 the new store keeps in one file\",\"bytes\":600,\"limit\":512}," ++
+            "{\"id\":\"root\",\"member\":\"kid\",\"file\":\"tool-results/big.txt\",\"cause\":\"too_large\",\"reason\":\"it is 700 bytes, more than the 512 the new store keeps in one file\",\"bytes\":700,\"limit\":512}," ++
+            "{\"id\":\"root\",\"member\":\"root\",\"file\":\"terminal/state/link\",\"cause\":\"not_regular\",\"reason\":\"it is not a file or folder\",\"bytes\":0,\"limit\":512}],\"kept\":[]}",
         json,
     );
 }
@@ -1709,12 +3252,34 @@ test "fx sessions convert renders its counts and each skip as text and JSON from
     const json = try snapshot.render(alloc, .json);
     defer alloc.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"sessions_convert\",\"converted\":2,\"busy\":1,\"unreadable\":1,\"error\":\"SessionBusy\",\"skipped\":[{\"id\":\"held\",\"error\":\"SessionBusy\"},{\"id\":\"torn\",\"error\":\"InvalidSessionFormat\",\"reason\":\"events.jsonl line 3 is not valid JSON\"}],\"left_out\":[]}",
+        "{\"kind\":\"sessions_convert\",\"converted\":2,\"busy\":1,\"unreadable\":1,\"error\":\"SessionBusy\",\"skipped\":[{\"id\":\"held\",\"error\":\"SessionBusy\"},{\"id\":\"torn\",\"error\":\"InvalidSessionFormat\",\"reason\":\"events.jsonl line 3 is not valid JSON\"}],\"left_out\":[],\"kept\":[]}",
+        json,
+    );
+}
+
+test "fx sessions convert names each subagent it keeps as it is, in text and JSON (D88)" {
+    const alloc = std.testing.allocator;
+    const snapshot: SessionConvertSnapshot = .{ .converted = 1, .busy = 0, .unreadable = 0, .skipped = &.{}, .kept = &.{
+        .{ .id = "grandchild", .reason = "it is a subagent of the earlier subagent child, which no fx opens" },
+    } };
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "converted 1, busy 0, unreadable 0\n" ++
+            "grandchild: kept as it is: it is a subagent of the earlier subagent child, which no fx opens\n",
+        text,
+    );
+    const json = try snapshot.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"sessions_convert\",\"converted\":1,\"busy\":0,\"unreadable\":0,\"skipped\":[],\"left_out\":[]," ++
+            "\"kept\":[{\"id\":\"grandchild\",\"reason\":\"it is a subagent of the earlier subagent child, which no fx opens\"}]}",
         json,
     );
 }
 
 pub const DoctorSnapshot = struct {
+    version: []const u8 = "",
     workspace_root: []const u8,
     model: []const u8,
     provider: model_provider.ProviderId = .gateway,
@@ -1732,36 +3297,106 @@ pub const DoctorSnapshot = struct {
     }
 
     pub fn renderText(self: DoctorSnapshot, alloc: Allocator) ![]u8 {
+        return self.renderTextStyled(alloc, .{});
+    }
+
+    pub const TextStyle = struct {
+        color: bool = false,
+        columns: ?usize = null,
+    };
+
+    pub fn renderTextStyled(self: DoctorSnapshot, alloc: Allocator, style: TextStyle) ![]u8 {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
+        const w = &out.writer;
+        const paint: DoctorPaint = .{ .color = style.color };
+
+        try paint.begin(w, .bold);
+        try w.writeAll("fx doctor");
+        try paint.end(w);
+        if (self.version.len > 0) {
+            try w.writeAll("  ");
+            try paint.begin(w, .dim);
+            try w.writeAll("fx ");
+            try writeTerminalSafe(w, alloc, self.version);
+            try paint.end(w);
+        }
+        try w.writeAll("\n\n");
+
+        try writeDoctorField(w, alloc, "Workspace", self.workspace_root, style.columns);
+        var value: std.Io.Writer.Allocating = .init(alloc);
+        defer value.deinit();
+        const v = &value.writer;
+        try v.writeAll(self.model);
+        if (self.provider != .gateway) try v.print(" via {s}", .{providerDisplayName(&self.provider)});
+        try writeDoctorField(w, alloc, "Model", value.written(), style.columns);
+        value.clearRetainingCapacity();
+        try v.writeAll(self.auth.activeSourceLabel());
+        if (self.auth.team) |team| try v.print(" \u{00b7} team {s}", .{team});
+        if (self.auth.expired) try v.writeAll(" \u{00b7} expired");
+        try writeDoctorField(w, alloc, "Auth", value.written(), style.columns);
+        try writeDoctorField(w, alloc, "Permissions", permissions.permissionModeDisplayLabel(self.permission_mode), style.columns);
+        try writeDoctorFieldLabel(w, "Step limit");
+        if (self.agent_step_limit == 0) try w.writeAll("none\n") else try w.print("{d}\n", .{self.agent_step_limit});
+        if (self.mcp) |mcp| {
+            value.clearRetainingCapacity();
+            try v.print("{d} server{s}", .{ mcp.servers.len, if (mcp.servers.len == 1) "" else "s" });
+            if (mcp.configuration_issues.len > 0) try v.print(" \u{00b7} {d} config issue{s}", .{ mcp.configuration_issues.len, if (mcp.configuration_issues.len == 1) "" else "s" });
+            if (mcp.inspection_error) |error_name| try v.print(" \u{00b7} could not be read: {s}", .{error_name});
+            try writeDoctorField(w, alloc, "MCP", value.written(), style.columns);
+        }
+
+        for (std.enums.values(DoctorGroup)) |group| {
+            var shown = false;
+            for (self.checks) |entry| {
+                if (DoctorGroup.of(entry.name) != group) continue;
+                if (std.mem.eql(u8, entry.name, "workspace") and entry.status == .ok) continue;
+                if (!shown) {
+                    try w.writeByte('\n');
+                    try paint.begin(w, .bold);
+                    try w.writeAll(group.title());
+                    try paint.end(w);
+                    try w.writeByte('\n');
+                    shown = true;
+                }
+                try w.writeAll("  ");
+                try paint.begin(w, switch (entry.status) {
+                    .ok => .green,
+                    .warn => .yellow,
+                    .fail => .red,
+                });
+                try w.writeAll(doctorStatusMark(entry.status));
+                try paint.end(w);
+                try w.writeByte(' ');
+                try paint.begin(w, .dim);
+                try writeTerminalSafe(w, alloc, entry.name);
+                try paint.end(w);
+                try w.splatByteAll(' ', @max(1, doctor_name_width -| entry.name.len));
+                try writeDoctorWrapped(w, alloc, entry.detail, doctor_detail_column, style.columns);
+                try w.writeByte('\n');
+                if (entry.fix) |fix| {
+                    try w.splatByteAll(' ', doctor_detail_column);
+                    try paint.begin(w, .dim);
+                    try w.writeAll("fix:");
+                    try paint.end(w);
+                    try w.writeByte(' ');
+                    try writeDoctorWrapped(w, alloc, fix, doctor_fix_column, style.columns);
+                    try w.writeByte('\n');
+                }
+            }
+        }
 
         const counts = countDoctorChecks(self.checks);
-        try out.writer.print(
-            "[doctor] ok={d} warn={d} fail={d}\n",
-            .{ counts.ok, counts.warn, counts.fail },
-        );
-        try out.writer.print("[doctor] workspace={s}\n", .{self.workspace_root});
-        try out.writer.print("[doctor] model={s}\n", .{self.model});
-        if (self.provider != .gateway) {
-            try out.writer.print("[doctor] model_source={s}\n", .{providerDisplayName(&self.provider)});
-        }
-        try out.writer.print("[doctor] auth={s}\n", .{self.auth.activeSourceLabel()});
-        try out.writer.print("[doctor] auth_refreshable={}\n", .{self.auth.refreshable()});
-        if (self.auth.expired) try out.writer.writeAll("[doctor] auth_expired=true\n");
-        if (self.auth.team) |team| {
-            try out.writer.print("[doctor] team={s}\n", .{team});
-        }
-        try out.writer.print("[doctor] permission_mode={s}\n", .{permissions.permissionModeDisplayLabel(self.permission_mode)});
-        try out.writer.print("[doctor] agent_step_limit={d}\n", .{self.agent_step_limit});
-        if (self.mcp) |mcp| try mcp.writeText(&out.writer, alloc, "doctor");
-
-        for (self.checks) |entry| {
-            try out.writer.print("[{s}] ", .{checkStatusLabel(entry.status)});
-            try writeTerminalSafe(&out.writer, alloc, entry.name);
-            try out.writer.writeAll(": ");
-            try writeTerminalSafe(&out.writer, alloc, entry.detail);
-            try out.writer.writeByte('\n');
-        }
+        try w.writeByte('\n');
+        try w.print("{d} ok \u{00b7} ", .{counts.ok});
+        if (counts.warn > 0) try paint.begin(w, .yellow);
+        try w.print("{d} warning{s}", .{ counts.warn, if (counts.warn == 1) "" else "s" });
+        if (counts.warn > 0) try paint.end(w);
+        try w.writeAll(" \u{00b7} ");
+        if (counts.fail > 0) try paint.begin(w, .red);
+        try w.print("{d} failure{s}", .{ counts.fail, if (counts.fail == 1) "" else "s" });
+        if (counts.fail > 0) try paint.end(w);
+        try w.writeByte('\n');
 
         return try out.toOwnedSlice();
     }
@@ -1780,34 +3415,42 @@ pub const DoctorSnapshot = struct {
             "{{\"kind\":\"doctor\",\"ok_count\":{d},\"warn_count\":{d},\"fail_count\":{d}",
             .{ counts.ok, counts.warn, counts.fail },
         );
+        if (self.version.len > 0) {
+            try writer.writeAll(",\"version\":");
+            try text_utils.writeJsonCompact(self.version, writer);
+        }
         try writer.writeAll(",\"workspace\":");
-        try std.json.Stringify.value(self.workspace_root, .{}, writer);
+        try text_utils.writeJsonCompact(self.workspace_root, writer);
         try writer.writeAll(",\"model\":");
-        try std.json.Stringify.value(self.model, .{}, writer);
+        try text_utils.writeJsonCompact(self.model, writer);
         if (self.provider != .gateway) {
             try writer.writeAll(",\"model_source\":");
-            try std.json.Stringify.value(providerDisplayName(&self.provider), .{}, writer);
+            try text_utils.writeJsonCompact(providerDisplayName(&self.provider), writer);
         }
         try writer.writeAll(",\"auth\":");
-        try std.json.Stringify.value(self.auth.activeSourceLabel(), .{}, writer);
+        try text_utils.writeJsonCompact(self.auth.activeSourceLabel(), writer);
         try writer.print(",\"auth_refreshable\":{}", .{self.auth.refreshable()});
         if (self.auth.expired) try writer.writeAll(",\"auth_expired\":true");
         if (self.auth.team) |team| {
             try writer.writeAll(",\"team\":");
-            try std.json.Stringify.value(team, .{}, writer);
+            try text_utils.writeJsonCompact(team, writer);
         }
         try writer.writeAll(",\"permission_mode\":");
-        try std.json.Stringify.value(permissionModeLabel(self.permission_mode), .{}, writer);
+        try text_utils.writeJsonCompact(permissionModeLabel(self.permission_mode), writer);
         try writer.print(",\"agent_step_limit\":{d},\"checks\":[", .{self.agent_step_limit});
 
         for (self.checks, 0..) |entry, i| {
             if (i > 0) try writer.writeByte(',');
             try writer.writeAll("{\"name\":");
-            try std.json.Stringify.value(entry.name, .{}, writer);
+            try text_utils.writeJsonCompact(entry.name, writer);
             try writer.writeAll(",\"status\":");
-            try std.json.Stringify.value(checkStatusLabel(entry.status), .{}, writer);
+            try text_utils.writeJsonCompact(checkStatusLabel(entry.status), writer);
             try writer.writeAll(",\"detail\":");
-            try std.json.Stringify.value(entry.detail, .{}, writer);
+            try text_utils.writeJsonCompact(entry.detail, writer);
+            if (entry.fix) |fix| {
+                try writer.writeAll(",\"fix\":");
+                try text_utils.writeJsonCompact(fix, writer);
+            }
             try writer.writeByte('}');
         }
 
@@ -1824,17 +3467,30 @@ pub const CreditsSnapshot = struct {
     balance: ?[]const u8 = null,
     used: ?[]const u8 = null,
     plan: ?[]const u8 = null,
+    token_pass: ?TokenPassCredit = null,
+    no_token_pass: bool = false,
     raw_json: ?[]const u8 = null,
     err_message: ?[]const u8 = null,
 
-    /// Frees provider-owned fields. `raw_json` remains borrowed presentation
-    /// input and is not released here.
+    pub const TokenPassCredit = struct {
+        remaining: ?[]const u8 = null,
+        resets_at: ?[]const u8 = null,
+    };
+
     pub fn deinit(self: *CreditsSnapshot, alloc: Allocator) void {
         if (self.balance) |value| alloc.free(value);
         if (self.used) |value| alloc.free(value);
         if (self.plan) |value| alloc.free(value);
+        if (self.token_pass) |credit| {
+            if (credit.remaining) |value| alloc.free(value);
+            if (credit.resets_at) |value| alloc.free(value);
+        }
         if (self.err_message) |value| alloc.free(value);
         self.* = undefined;
+    }
+
+    fn hasFields(self: CreditsSnapshot) bool {
+        return self.balance != null or self.used != null or self.plan != null or self.token_pass != null;
     }
 
     pub fn render(self: CreditsSnapshot, alloc: Allocator, format: OutputFormat) ![]u8 {
@@ -1849,23 +3505,27 @@ pub const CreditsSnapshot = struct {
         defer out.deinit();
 
         if (self.err_message) |msg| {
-            try out.writer.print("[credits] error: {s}\n", .{msg});
+            try out.writer.print("[credits] error: {f}\n", .{text_utils.terminalSafe(msg)});
             return try out.toOwnedSlice();
         }
 
         if (self.balance) |b| {
-            try out.writer.print("[credits] balance={s}\n", .{b});
+            try out.writer.print("[credits] balance={f}\n", .{text_utils.terminalSafe(b)});
         }
         if (self.used) |u| {
-            try out.writer.print("[credits] used={s}\n", .{u});
+            try out.writer.print("[credits] used={f}\n", .{text_utils.terminalSafe(u)});
         }
         if (self.plan) |p| {
-            try out.writer.print("[credits] plan={s}\n", .{p});
+            try out.writer.print("[credits] plan={f}\n", .{text_utils.terminalSafe(p)});
+        }
+        if (self.token_pass) |credit| {
+            if (credit.remaining) |remaining| try out.writer.print("[credits] token_pass_remaining={f}\n", .{text_utils.terminalSafe(remaining)});
+            if (credit.resets_at) |resets_at| try out.writer.print("[credits] token_pass_resets_at={f}\n", .{text_utils.terminalSafe(resets_at)});
         }
 
-        if (self.balance == null and self.used == null and self.plan == null) {
+        if (!self.hasFields()) {
             if (self.raw_json) |raw| {
-                try out.writer.print("[credits] {s}\n", .{raw});
+                try out.writer.print("[credits] {f}\n", .{text_utils.terminalSafe(raw)});
             } else {
                 try out.writer.writeAll("[credits] no data returned by gateway\n");
             }
@@ -1878,25 +3538,37 @@ pub const CreditsSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
 
-        if (self.err_message) |msg| return alloc.dupe(u8, msg);
+        if (self.err_message) |msg| return alloc.print("{f}", .{text_utils.terminalSafe(msg)});
         var wrote_field = false;
         if (self.balance) |balance| {
-            try out.writer.print("balance={s}", .{balance});
+            try out.writer.print("balance={f}", .{text_utils.terminalSafe(balance)});
             wrote_field = true;
         }
         if (self.used) |used| {
             if (wrote_field) try out.writer.writeByte('\n');
-            try out.writer.print("used={s}", .{used});
+            try out.writer.print("used={f}", .{text_utils.terminalSafe(used)});
             wrote_field = true;
         }
         if (self.plan) |plan| {
             if (wrote_field) try out.writer.writeByte('\n');
-            try out.writer.print("plan={s}", .{plan});
+            try out.writer.print("plan={f}", .{text_utils.terminalSafe(plan)});
             wrote_field = true;
         }
-        if (self.balance == null and self.used == null and self.plan == null) {
+        if (self.token_pass) |credit| {
+            if (credit.remaining) |remaining| {
+                if (wrote_field) try out.writer.writeByte('\n');
+                try out.writer.print("token_pass_remaining={f}", .{text_utils.terminalSafe(remaining)});
+                wrote_field = true;
+            }
+            if (credit.resets_at) |resets_at| {
+                if (wrote_field) try out.writer.writeByte('\n');
+                try out.writer.print("token_pass_resets_at={f}", .{text_utils.terminalSafe(resets_at)});
+                wrote_field = true;
+            }
+        }
+        if (!self.hasFields()) {
             if (self.raw_json) |raw| {
-                try out.writer.writeAll(raw);
+                try out.writer.print("{f}", .{text_utils.terminalSafe(raw)});
             } else {
                 try out.writer.writeAll("no data returned by gateway");
             }
@@ -1912,7 +3584,7 @@ pub const CreditsSnapshot = struct {
 
         if (self.err_message) |msg| {
             try out.writer.writeAll(",\"error\":");
-            try std.json.Stringify.value(msg, .{}, &out.writer);
+            try text_utils.writeJsonCompact(msg, &out.writer);
             try out.writer.writeByte('}');
             return try out.toOwnedSlice();
         }
@@ -1922,10 +3594,16 @@ pub const CreditsSnapshot = struct {
             try out.writer.writeAll(pair[0]);
             try out.writer.writeAll("\":");
             if (pair[1]) |val| {
-                try std.json.Stringify.value(val, .{}, &out.writer);
+                try text_utils.writeJsonCompact(val, &out.writer);
             } else {
                 try out.writer.writeAll("null");
             }
+        }
+        try out.writer.writeAll(",\"token_pass\":");
+        if (self.token_pass) |credit| {
+            try text_utils.writeJsonCompact(credit, &out.writer);
+        } else {
+            try out.writer.writeAll("null");
         }
 
         try out.writer.writeByte('}');
@@ -1998,12 +3676,16 @@ pub const UpgradeSnapshot = struct {
                 }
             },
             .up_to_date => {
-                if (std.mem.eql(u8, self.channel, "dev") and self.latest_revision.len > 0) {
-                    try out.writer.print("fx dev {s} is already up to date (", .{shortRevision(self.latest_revision)});
+                const running_known = self.current_revision.len > 0;
+                const revision = if (running_known) self.current_revision else self.latest_revision;
+                const version = if (running_known) self.current else self.latest;
+                if (std.mem.eql(u8, self.channel, "dev") and revision.len > 0) {
+                    try out.writer.print("fx dev {s} is already up to date (", .{shortRevision(revision)});
+                    try writeVersionWithPrefix(&out.writer, version);
                 } else {
                     try out.writer.writeAll("fx is already up to date (");
+                    try writeVersionWithPrefix(&out.writer, if (self.current.len > 0) self.current else self.latest);
                 }
-                try writeVersionWithPrefix(&out.writer, self.latest);
                 try out.writer.writeAll(")\n");
             },
             .failed => try out.writer.writeAll("upgrade failed\n"),
@@ -2020,30 +3702,30 @@ pub const UpgradeSnapshot = struct {
 
         if (self.err_message) |msg| {
             try out.writer.writeAll(",\"error\":");
-            try std.json.Stringify.value(msg, .{}, &out.writer);
+            try text_utils.writeJsonCompact(msg, &out.writer);
             try out.writer.writeByte('}');
             return try out.toOwnedSlice();
         }
 
         try out.writer.writeAll(",\"current\":");
-        try std.json.Stringify.value(self.current, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.current, &out.writer);
         try out.writer.writeAll(",\"latest\":");
-        try std.json.Stringify.value(self.latest, .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.latest, &out.writer);
         if (!std.mem.eql(u8, self.channel, "stable") or
             !std.mem.eql(u8, self.current_channel, "stable") or
             self.latest_revision.len > 0)
         {
             try out.writer.writeAll(",\"channel\":");
-            try std.json.Stringify.value(self.channel, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.channel, &out.writer);
             try out.writer.writeAll(",\"current_channel\":");
-            try std.json.Stringify.value(self.current_channel, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.current_channel, &out.writer);
             try out.writer.writeAll(",\"current_revision\":");
-            try std.json.Stringify.value(self.current_revision, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.current_revision, &out.writer);
             try out.writer.writeAll(",\"latest_revision\":");
-            try std.json.Stringify.value(self.latest_revision, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self.latest_revision, &out.writer);
         }
         try out.writer.writeAll(",\"status\":");
-        try std.json.Stringify.value(self.status.label(), .{}, &out.writer);
+        try text_utils.writeJsonCompact(self.status.label(), &out.writer);
         try out.writer.writeByte('}');
         return try out.toOwnedSlice();
     }
@@ -2089,11 +3771,11 @@ fn writePermissionRulesJson(writer: *std.Io.Writer, rules: types.PermissionRuleS
     for (rules.rules, 0..) |rule, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"permission\":");
-        try std.json.Stringify.value(rule.permission, .{}, writer);
+        try text_utils.writeJsonCompact(rule.permission, writer);
         try writer.writeAll(",\"pattern\":");
-        try std.json.Stringify.value(rule.pattern, .{}, writer);
+        try text_utils.writeJsonCompact(rule.pattern, writer);
         try writer.writeAll(",\"action\":");
-        try std.json.Stringify.value(@tagName(rule.action), .{}, writer);
+        try text_utils.writeJsonCompact(@tagName(rule.action), writer);
         try writer.writeByte('}');
     }
     try writer.writeByte(']');
@@ -2117,6 +3799,120 @@ fn countDoctorChecks(checks: []const doctor_runtime.Check) DoctorCheckCounts {
     return counts;
 }
 
+const DoctorGroup = enum {
+    install,
+    config,
+    auth,
+    sessions,
+    mcp,
+    tools,
+    other,
+
+    fn of(check_name: []const u8) DoctorGroup {
+        const names = [_]struct { []const u8, DoctorGroup }{
+            .{ "workspace", .install },
+            .{ "install", .install },
+            .{ "config", .config },
+            .{ "env", .config },
+            .{ "hooks", .config },
+            .{ "startup", .config },
+            .{ "mcp_config", .mcp },
+            .{ "auth", .auth },
+            .{ "login", .auth },
+            .{ "provider", .auth },
+            .{ "model", .auth },
+            .{ "state", .sessions },
+            .{ "session", .sessions },
+            .{ "sessions", .sessions },
+            .{ "mcp", .mcp },
+            .{ "git", .tools },
+            .{ "gh", .tools },
+            .{ "skills", .tools },
+        };
+        for (names) |entry| if (std.mem.eql(u8, entry[0], check_name)) return entry[1];
+        return .other;
+    }
+
+    fn title(group: DoctorGroup) []const u8 {
+        return switch (group) {
+            .install => "Install",
+            .config => "Config",
+            .auth => "Auth and model",
+            .sessions => "Sessions",
+            .mcp => "MCP servers",
+            .tools => "Tools",
+            .other => "Other",
+        };
+    }
+};
+
+fn doctorStatusMark(status: doctor_runtime.CheckStatus) []const u8 {
+    return switch (status) {
+        .ok => "\u{2713}",
+        .warn => "!",
+        .fail => "\u{2717}",
+    };
+}
+
+const doctor_field_width = 13;
+const doctor_name_width = 11;
+const doctor_detail_column = 4 + doctor_name_width;
+const doctor_fix_column = doctor_detail_column + "fix: ".len;
+const doctor_min_wrap_width = 20;
+
+fn writeDoctorWrapped(w: *std.Io.Writer, alloc: Allocator, raw: []const u8, indent: usize, columns: ?usize) !void {
+    const width = columns orelse return writeTerminalSafe(w, alloc, raw);
+    if (width < indent + doctor_min_wrap_width) return writeTerminalSafe(w, alloc, raw);
+    var encoded = try text_utils.encodeTerminalSafe(alloc, raw, std.math.maxInt(usize));
+    defer encoded.deinit(alloc);
+    var rest = display_width.trimBreakWhitespace(encoded.bytes);
+    var first = true;
+    while (rest.len > 0) {
+        var line = display_width.wrapCutIgnoringAnsi(rest, width - indent);
+        if (line.len == 0) line = rest[0..display_width.displayUnitAt(rest, 0).byte_len];
+        if (!first) {
+            try w.writeByte('\n');
+            try w.splatByteAll(' ', indent);
+        }
+        try w.writeAll(std.mem.trimEnd(u8, line, " \t"));
+        rest = display_width.trimBreakWhitespace(rest[line.len..]);
+        first = false;
+    }
+}
+
+fn writeDoctorFieldLabel(w: *std.Io.Writer, label: []const u8) !void {
+    try w.writeAll("  ");
+    try w.writeAll(label);
+    try w.splatByteAll(' ', doctor_field_width -| label.len);
+}
+
+fn writeDoctorField(w: *std.Io.Writer, alloc: Allocator, label: []const u8, value: []const u8, columns: ?usize) !void {
+    try writeDoctorFieldLabel(w, label);
+    try writeDoctorWrapped(w, alloc, value, 2 + doctor_field_width, columns);
+    try w.writeByte('\n');
+}
+
+const DoctorPaint = struct {
+    color: bool,
+
+    const Tone = enum { bold, dim, green, yellow, red };
+
+    fn begin(paint: DoctorPaint, w: *std.Io.Writer, tone: Tone) !void {
+        if (!paint.color) return;
+        try w.writeAll(switch (tone) {
+            .bold => "\x1b[1m",
+            .dim => "\x1b[2m",
+            .green => "\x1b[32m",
+            .yellow => "\x1b[33m",
+            .red => "\x1b[31m",
+        });
+    }
+
+    fn end(paint: DoctorPaint, w: *std.Io.Writer) !void {
+        if (paint.color) try w.writeAll("\x1b[0m");
+    }
+};
+
 fn checkStatusLabel(status: doctor_runtime.CheckStatus) []const u8 {
     return switch (status) {
         .ok => "ok",
@@ -2125,32 +3921,32 @@ fn checkStatusLabel(status: doctor_runtime.CheckStatus) []const u8 {
     };
 }
 
-fn writeSessionHistoryTurnText(writer: *std.Io.Writer, turn: types.HistoryTurn) !void {
+fn writeSessionHistoryTurnText(writer: *std.Io.Writer, alloc: Allocator, turn: types.HistoryTurn) !void {
     switch (turn) {
         .compacted_summary => |entry| {
             try writer.print("[compacted] removed_turns={d} compactions={d}\n", .{ entry.removed_turn_count, entry.compaction_count });
-            var arena_state = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+            var arena_state = std.heap.ArenaAllocator.init(alloc);
             defer arena_state.deinit();
             const rendered = compactor.modelText(arena_state.allocator(), entry.summary) catch null;
-            try writeTextBlock(writer, rendered orelse entry.summary);
+            try writeTextBlock(writer, alloc, rendered orelse entry.summary);
         },
         .assistant => |entry| {
-            try writeSessionUserTurnText(writer, entry.user);
-            try writeSessionExecutionText(writer, entry.execution);
+            try writeSessionUserTurnText(writer, alloc, entry.user);
+            try writeSessionExecutionText(writer, alloc, entry.execution);
             try writer.writeAll("[assistant]\n");
-            try writeTextBlock(writer, entry.assistant);
+            try writeTextBlock(writer, alloc, entry.assistant);
         },
         .interrupted => |entry| {
-            try writeSessionUserTurnText(writer, entry.user);
-            try writeSessionExecutionText(writer, entry.execution);
+            try writeSessionUserTurnText(writer, alloc, entry.user);
+            try writeSessionExecutionText(writer, alloc, entry.execution);
             if (entry.assistant) |assistant| {
                 try writer.writeAll("[assistant]\n");
-                try writeTextBlock(writer, assistant);
+                try writeTextBlock(writer, alloc, assistant);
             }
             try writer.writeAll("[interrupted]\n");
             if (entry.tool_call) |tool_call| {
-                try writer.print("tool_call_id: {s}\n", .{tool_call.id});
-                try writer.print("tool_name: {s}\n", .{tool_call.name});
+                try writer.print("tool_call_id: {f}\n", .{text_utils.terminalSafe(tool_call.id)});
+                try writer.print("tool_name: {f}\n", .{text_utils.terminalSafe(tool_call.name)});
             } else {
                 try writer.writeAll("tool: (none)\n");
             }
@@ -2158,7 +3954,7 @@ fn writeSessionHistoryTurnText(writer: *std.Io.Writer, turn: types.HistoryTurn) 
                 try writer.writeAll("completed_tools: ");
                 for (entry.completed_tool_names, 0..) |name, i| {
                     if (i > 0) try writer.writeAll(", ");
-                    try writer.writeAll(name);
+                    try writer.print("{f}", .{text_utils.terminalSafe(name)});
                 }
                 try writer.writeByte('\n');
             }
@@ -2166,63 +3962,66 @@ fn writeSessionHistoryTurnText(writer: *std.Io.Writer, turn: types.HistoryTurn) 
     }
 }
 
-fn writeSessionExecutionText(writer: *std.Io.Writer, execution: types.ExecutionMemory) !void {
+fn writeSessionExecutionText(writer: *std.Io.Writer, alloc: Allocator, execution: types.ExecutionMemory) !void {
     if (execution.isEmpty()) return;
 
     try writer.writeAll("[execution]\n");
     for (execution.tool_steps) |step| {
         if (step.assistant) |assistant| {
             try writer.writeAll("assistant:\n");
-            try writeTextBlock(writer, assistant);
+            try writeTextBlock(writer, alloc, assistant);
         }
         for (step.tool_calls) |call| {
-            try writer.print("tool_call: {s} {s}\n", .{ call.id, call.name });
+            try writer.print("tool_call: {f} {f}\n", .{ text_utils.terminalSafe(call.id), text_utils.terminalSafe(call.name) });
             try writer.writeAll("arguments:\n");
-            try writeTextBlock(writer, call.arguments_json);
+            try writeTextBlock(writer, alloc, call.arguments_json);
         }
         for (step.tool_results) |result| {
             try writer.print(
-                "tool_result: {s} {s} {s}\n",
-                .{ result.tool_call_id, result.tool_name, @tagName(result.status) },
+                "tool_result: {f} {f} {s}\n",
+                .{ text_utils.terminalSafe(result.tool_call_id), text_utils.terminalSafe(result.tool_name), @tagName(result.status) },
             );
             try writer.writeAll("output:\n");
-            try writeTextBlock(writer, result.output);
+            try writeTextBlock(writer, alloc, result.output);
         }
     }
     for (execution.files) |file| {
         try writer.print(
-            "file: {s} {s} {s}\n",
-            .{ @tagName(file.action), @tagName(file.status), file.path },
+            "file: {s} {s} {f}\n",
+            .{ @tagName(file.action), @tagName(file.status), text_utils.terminalSafe(file.path) },
         );
     }
 }
 
-fn writeSessionUserTurnText(writer: *std.Io.Writer, user: types.UserTurn) !void {
+fn writeSessionUserTurnText(writer: *std.Io.Writer, alloc: Allocator, user: types.UserTurn) !void {
     try writer.writeAll("[user]\n");
-    try writeTextBlock(writer, user.text);
+    try writeTextBlock(writer, alloc, user.text);
     if (user.images.len > 0) {
         try writer.print("[images] {d}\n", .{user.images.len});
         for (user.images) |image| {
-            try writer.print(" - {s} ({s})\n", .{ image.path, image.media_type });
+            try writer.print(" - {f} ({f})\n", .{ text_utils.terminalSafe(image.path), text_utils.terminalSafe(image.media_type) });
         }
     }
 }
 
-fn writeTextBlock(writer: *std.Io.Writer, text: []const u8) !void {
+fn writeTextBlock(writer: *std.Io.Writer, alloc: Allocator, text: []const u8) !void {
     if (text.len == 0) {
         try writer.writeAll("(empty)\n");
         return;
     }
 
-    try writer.writeAll(text);
-    if (text[text.len - 1] != '\n') try writer.writeByte('\n');
+    var safe: std.ArrayList(u8) = .empty;
+    defer safe.deinit(alloc);
+    try text_utils.appendTerminalSafeText(alloc, &safe, text);
+    try writer.writeAll(safe.items);
+    if (safe.items.len == 0 or safe.items[safe.items.len - 1] != '\n') try writer.writeByte('\n');
 }
 
 fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) !void {
     switch (turn) {
         .compacted_summary => |entry| {
             try writer.writeAll("{\"kind\":\"compacted_summary\",\"summary\":");
-            try std.json.Stringify.value(entry.summary, .{}, writer);
+            try text_utils.writeJsonCompact(entry.summary, writer);
             try writer.print(",\"removed_turn_count\":{d},\"compaction_count\":{d}", .{ entry.removed_turn_count, entry.compaction_count });
             try writer.writeByte('}');
         },
@@ -2230,7 +4029,7 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
             try writer.writeAll("{\"kind\":\"assistant\",\"user\":");
             try writeSessionUserTurnJson(writer, entry.user);
             try writer.writeAll(",\"assistant\":");
-            try std.json.Stringify.value(entry.assistant, .{}, writer);
+            try text_utils.writeJsonCompact(entry.assistant, writer);
             try writer.writeAll(",\"execution\":");
             try session_json.writeExecutionMemoryJson(writer, entry.execution);
             try writer.writeByte('}');
@@ -2240,18 +4039,18 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
             try writeSessionUserTurnJson(writer, entry.user);
             try writer.writeAll(",\"assistant\":");
             if (entry.assistant) |assistant| {
-                try std.json.Stringify.value(assistant, .{}, writer);
+                try text_utils.writeJsonCompact(assistant, writer);
             } else {
                 try writer.writeAll("null");
             }
             try writer.writeAll(",\"tool_call\":");
             if (entry.tool_call) |tool_call| {
                 try writer.writeAll("{\"id\":");
-                try std.json.Stringify.value(tool_call.id, .{}, writer);
+                try text_utils.writeJsonCompact(tool_call.id, writer);
                 try writer.writeAll(",\"name\":");
-                try std.json.Stringify.value(tool_call.name, .{}, writer);
+                try text_utils.writeJsonCompact(tool_call.name, writer);
                 try writer.writeAll(",\"arguments_json\":");
-                try std.json.Stringify.value(tool_call.arguments_json, .{}, writer);
+                try text_utils.writeJsonCompact(tool_call.arguments_json, writer);
                 try writer.writeByte('}');
             } else {
                 try writer.writeAll("null");
@@ -2259,7 +4058,7 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
             try writer.writeAll(",\"completed_tool_names\":[");
             for (entry.completed_tool_names, 0..) |name, i| {
                 if (i > 0) try writer.writeByte(',');
-                try std.json.Stringify.value(name, .{}, writer);
+                try text_utils.writeJsonCompact(name, writer);
             }
             try writer.writeByte(']');
             if (!entry.execution.isEmpty()) {
@@ -2273,15 +4072,15 @@ fn writeSessionHistoryTurnJson(writer: *std.Io.Writer, turn: types.HistoryTurn) 
 
 fn writeSessionUserTurnJson(writer: *std.Io.Writer, user: types.UserTurn) !void {
     try writer.writeAll("{\"text\":");
-    try std.json.Stringify.value(user.text, .{}, writer);
+    try text_utils.writeJsonCompact(user.text, writer);
     try writer.writeAll(",\"images\":[");
 
     for (user.images, 0..) |image, i| {
         if (i > 0) try writer.writeByte(',');
         try writer.writeAll("{\"path\":");
-        try std.json.Stringify.value(image.path, .{}, writer);
+        try text_utils.writeJsonCompact(image.path, writer);
         try writer.writeAll(",\"media_type\":");
-        try std.json.Stringify.value(image.media_type, .{}, writer);
+        try text_utils.writeJsonCompact(image.media_type, writer);
         try writer.writeByte('}');
     }
 
@@ -2305,7 +4104,7 @@ test "command failure snapshot renders stable escaped json" {
 test "core status snapshot text and json stay stable" {
     const snapshot = StatusSnapshot{
         .model = "alpha",
-        .auth_help = "fx needs access to Vercel AI Gateway. Run fx login to sign in, fx setup to use an API key, or set AI_GATEWAY_API_KEY.",
+        .auth_help = "fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.",
         .permission_mode = .ask,
         .workspace_root = "/tmp/fx",
         .history_turns = 3,
@@ -2316,14 +4115,14 @@ test "core status snapshot text and json stay stable" {
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
-        "[status] model=alpha\n[status] update_channel=stable\n[status] build_channel=stable\n[status] auth=missing\n[status] auth_refreshable=false\n[status] auth_help=fx needs access to Vercel AI Gateway. Run fx login to sign in, fx setup to use an API key, or set AI_GATEWAY_API_KEY.\n[status] permission_mode=ask\n[status] workspace=/tmp/fx\n[status] history_turns=3\n[status] session_permission_grants=1\n[status] agent_step_limit=24\n[status] ultrafast_requested=false\n",
+        "[status] model=alpha\n[status] update_channel=stable\n[status] build_channel=stable\n[status] auth=missing\n[status] auth_refreshable=false\n[status] auth_help=fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\n[status] permission_mode=ask\n[status] workspace=/tmp/fx\n[status] history_turns=3\n[status] session_permission_grants=1\n[status] agent_step_limit=24\n[status] ultrafast_requested=false\n",
         text,
     );
 
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"status\",\"model\":\"alpha\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx setup to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"ask\",\"workspace\":\"/tmp/fx\",\"history_turns\":3,\"session_permission_grants\":1,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
+        "{\"kind\":\"status\",\"model\":\"alpha\",\"update_channel\":\"stable\",\"build_channel\":\"stable\",\"build_revision\":\"\",\"auth\":\"missing\",\"auth_refreshable\":false,\"auth_help\":\"fx needs access to Vercel AI Gateway. Run fx login to sign in, fx login vercel --api-key to use an API key, or set AI_GATEWAY_API_KEY.\",\"permission_mode\":\"ask\",\"workspace\":\"/tmp/fx\",\"history_turns\":3,\"session_permission_grants\":1,\"agent_step_limit\":24,\"ultrafast_requested\":false}",
         json,
     );
 }
@@ -2401,6 +4200,132 @@ test "status reports where the model came from alongside the model" {
     try std.testing.expect(std.mem.startsWith(u8, json, "{\"kind\":\"status\",\"model\":\"gpt-5.4\",\"model_origin\":\"FX_MODEL\","));
 }
 
+fn hooksTestStatus(hooks: HooksStatus) StatusSnapshot {
+    return .{
+        .model = "gpt-5.4",
+        .permission_mode = .auto,
+        .workspace_root = "/w",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+        .hooks = hooks,
+    };
+}
+
+test "status says whether hooks run here, and what is wrong, in text" {
+    const alloc = std.testing.allocator;
+    const problems = [_]HookProblem{
+        .{ .file = "/w/.fx/hooks.json", .where = "hooks.Nope", .message = "unknown event \"Nope\"" },
+        .{ .file = "/w/.fx/hooks.json", .where = "hooks.Stop", .message = "bad matcher" },
+    };
+
+    const off = try hooksTestStatus(.{ .summary = .{
+        .enabled = false,
+        .count = 1,
+        .trusted = 0,
+        .waiting = 1,
+        .disabled = 0,
+        .trust_refused = false,
+        .problems = &.{},
+    } }).renderText(alloc);
+    defer alloc.free(off);
+    try std.testing.expect(std.mem.find(u8, off, "[status] hooks=off (experimental.hooks)\n") != null);
+    try std.testing.expect(std.mem.find(u8, off, "[status] hooks=1") == null);
+
+    const clean = try hooksTestStatus(.{ .summary = .{
+        .enabled = true,
+        .count = 2,
+        .trusted = 2,
+        .waiting = 0,
+        .disabled = 0,
+        .trust_refused = false,
+        .problems = &.{},
+    } }).renderText(alloc);
+    defer alloc.free(clean);
+    try std.testing.expect(std.mem.find(u8, clean, "[status] hooks=2 (2 trusted, 0 waiting for trust)\n") != null);
+
+    const one_problem = try hooksTestStatus(.{ .summary = .{
+        .enabled = true,
+        .count = 1,
+        .trusted = 0,
+        .waiting = 1,
+        .disabled = 0,
+        .trust_refused = false,
+        .problems = problems[0..1],
+    } }).renderText(alloc);
+    defer alloc.free(one_problem);
+    try std.testing.expect(std.mem.find(u8, one_problem, "[status] hooks=1 (0 trusted, 1 waiting for trust, 1 problem)\n") != null);
+
+    const counted = try hooksTestStatus(.{ .summary = .{
+        .enabled = true,
+        .count = 3,
+        .trusted = 2,
+        .waiting = 1,
+        .disabled = 1,
+        .trust_refused = true,
+        .problems = &problems,
+    } }).renderText(alloc);
+    defer alloc.free(counted);
+    try std.testing.expect(std.mem.find(
+        u8,
+        counted,
+        "[status] hooks=3 (2 trusted, 1 waiting for trust, 1 disabled, 2 problems; the trust file was refused)\n",
+    ) != null);
+
+    const unavailable = try hooksTestStatus(.unavailable).renderText(alloc);
+    defer alloc.free(unavailable);
+    try std.testing.expect(std.mem.find(u8, unavailable, "[status] hooks=unavailable\n") != null);
+
+    const unchecked = try hooksTestStatus(.not_checked).renderText(alloc);
+    defer alloc.free(unchecked);
+    try std.testing.expect(std.mem.find(u8, unchecked, "hooks=") == null);
+}
+
+test "status JSON carries the hook counts, and null when they could not be read" {
+    const alloc = std.testing.allocator;
+    const problems = [_]HookProblem{
+        .{ .file = "/w/.fx/hooks.json", .where = "hooks.Nope", .message = "unknown event \"Nope\"" },
+        .{ .file = "/w/.fx/hooks.json", .where = "hooks.Stop", .message = "bad matcher" },
+    };
+
+    const counted = try hooksTestStatus(.{ .summary = .{
+        .enabled = true,
+        .count = 3,
+        .trusted = 2,
+        .waiting = 1,
+        .disabled = 1,
+        .trust_refused = true,
+        .problems = &problems,
+    } }).renderJson(alloc);
+    defer alloc.free(counted);
+    try std.testing.expect(std.mem.endsWith(
+        u8,
+        counted,
+        ",\"hooks\":{\"enabled\":true,\"count\":3,\"trusted\":2,\"waiting\":1,\"changed\":0,\"disabled\":1,\"problems\":2,\"trust_refused\":true}}",
+    ));
+
+    const changed = try hooksTestStatus(.{ .summary = .{
+        .enabled = true,
+        .count = 1,
+        .trusted = 0,
+        .waiting = 0,
+        .changed = 1,
+        .disabled = 0,
+        .trust_refused = false,
+        .problems = &.{},
+    } }).renderJson(alloc);
+    defer alloc.free(changed);
+    try std.testing.expect(std.mem.endsWith(u8, changed, ",\"hooks\":{\"enabled\":true,\"count\":1,\"trusted\":0,\"waiting\":0,\"changed\":1,\"disabled\":0,\"problems\":0,\"trust_refused\":false}}"));
+
+    const unavailable = try hooksTestStatus(.unavailable).renderJson(alloc);
+    defer alloc.free(unavailable);
+    try std.testing.expect(std.mem.endsWith(u8, unavailable, ",\"hooks\":null}"));
+
+    const unchecked = try hooksTestStatus(.not_checked).renderJson(alloc);
+    defer alloc.free(unchecked);
+    try std.testing.expect(std.mem.find(u8, unchecked, "\"hooks\"") == null);
+}
+
 test "status reports the effort a new session starts with after the model" {
     const snapshot = StatusSnapshot{
         .model = "provider/model",
@@ -2446,7 +4371,7 @@ test "status JSON lists the session modes after the permission mode" {
     try std.testing.expect(std.mem.find(
         u8,
         json,
-        "\"permission_mode\":\"yolo\",\"mode\":\"open\",\"modes\":[{\"id\":\"careful\",\"name\":\"Careful\",\"description\":\"Asks first\"},{\"id\":\"open\",\"name\":\"Open\",\"description\":\"\"}],\"workspace\":",
+        "\"permission_mode\":\"full-access\",\"mode\":\"open\",\"modes\":[{\"id\":\"careful\",\"name\":\"Careful\",\"description\":\"Asks first\"},{\"id\":\"open\",\"name\":\"Open\",\"description\":\"\"}],\"workspace\":",
     ) != null);
 
     const text = try snapshot.renderText(std.testing.allocator);
@@ -2457,6 +4382,46 @@ test "status JSON lists the session modes after the permission mode" {
     const plain = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(plain);
     try std.testing.expect(std.mem.find(u8, plain, "\"modes\"") == null);
+}
+
+test "status JSON lists ACP slash commands when present and omits them when empty" {
+    var snapshot = StatusSnapshot{
+        .model = "provider/model",
+        .permission_mode = .auto,
+        .commands = &StatusSnapshot.native_acp_commands,
+        .workspace_root = "/tmp/fx",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const json = try snapshot.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expect(std.mem.find(
+        u8,
+        json,
+        "\"commands\":[{\"name\":\"compact\",\"description\":\"Summarize context into a fresh window\"}],\"workspace\":",
+    ) != null);
+
+    snapshot.commands = &.{};
+    const plain = try snapshot.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(plain);
+    try std.testing.expect(std.mem.find(u8, plain, "\"commands\"") == null);
+}
+
+test "config entries from the environment name their variable" {
+    const alloc = std.testing.allocator;
+    const entries = [_]settings_entries.Entry{
+        .{ .key = "max_agent_steps", .value = .{ .integer = 5 }, .origin = .global },
+        .{ .key = "max_agent_steps", .value = .{ .integer = 20 }, .origin = .env, .variable = "FX_MAX_AGENT_STEPS" },
+    };
+    const snapshot: ConfigSnapshot = .{ .entries = &entries, .workspace_root = "/w", .show_origin = true };
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("file:~/.fx/settings.json\tmax_agent_steps=5\nenv:FX_MAX_AGENT_STEPS\tmax_agent_steps=20\n", text);
+    const json = try snapshot.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "{\"key\":\"max_agent_steps\",\"value\":20,\"origin\":\"env\",\"variable\":\"FX_MAX_AGENT_STEPS\"}") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"origin\":\"global\",\"file\":\"~/.fx/settings.json\"") != null);
 }
 
 test "MCP config diagnostic renders in status text and JSON but not interactive body" {
@@ -2486,9 +4451,11 @@ test "MCP config diagnostic renders in status text and JSON but not interactive 
         "\"mcp_config_error\":\"McpConfigInvalidJson\"",
     ) != null);
 
-    const interactive = try snapshot.renderInteractiveBody(std.testing.allocator);
-    defer std.testing.allocator.free(interactive);
-    try std.testing.expect(std.mem.find(u8, interactive, "mcp_config_error") == null);
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    for (try snapshot.panelRows(arena.allocator())) |row| {
+        try std.testing.expect(std.mem.find(u8, row.value, "McpConfigInvalidJson") == null);
+    }
 }
 
 test "MCP config warning renders bounded status text and JSON" {
@@ -2578,10 +4545,41 @@ test "status and doctor share a side-effect-free MCP inspection contract" {
     ) != null);
 }
 
+test "doctor's MCP rows say what doctor found for each server it checked" {
+    const servers = [_]mcp_health.ConfiguredServerSnapshot{
+        .{ .configured_name = @constCast("docs"), .source = .profile, .scope = .profile, .required = false, .transport = .stdio },
+        .{ .configured_name = @constCast("slow"), .source = .profile, .scope = .profile, .required = false, .transport = .http },
+        .{ .configured_name = @constCast("unapproved"), .source = .workspace, .scope = .profile, .workspace_admission = .pending, .required = false, .transport = .stdio },
+    };
+    const results = [_]McpServerResult{
+        .{ .name = "docs", .connection = .ready, .authentication = .ok },
+        .{ .name = "slow", .connection = .timed_out, .authentication = .not_checked },
+    };
+    const doctor = DoctorSnapshot{
+        .workspace_root = "/tmp/fx",
+        .model = "alpha",
+        .permission_mode = .auto,
+        .agent_step_limit = 24,
+        .checks = &.{},
+        .mcp = .{ .servers = &servers, .connection_check = .checked, .results = &results },
+    };
+    const text = try doctor.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "  MCP          3 servers\n") != null);
+    const json = try doctor.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    for ([_][]const u8{
+        "\"connection_check\":\"checked\"",
+        "\"name\":\"docs\",\"source\":\"profile\",\"scope\":\"profile\",\"admission\":null,\"required\":false,\"transport\":\"stdio\",\"connection\":\"ready\",\"authentication\":\"ok\"",
+        "\"name\":\"slow\",\"source\":\"profile\",\"scope\":\"profile\",\"admission\":null,\"required\":false,\"transport\":\"http\",\"connection\":\"timed_out\",\"authentication\":\"not_checked\"",
+        "\"name\":\"unapproved\",\"source\":\"workspace\",\"scope\":\"profile\",\"admission\":\"pending\",\"required\":false,\"transport\":\"stdio\",\"connection\":\"not_checked\",\"authentication\":\"not_checked\"",
+    }) |part| try std.testing.expect(std.mem.find(u8, json, part) != null);
+}
+
 test "core permissions snapshot text and json stay stable" {
     const grants = [_]types.PermissionGrant{
-        .{ .tool_name = @constCast("write_file"), .target_path = @constCast("/tmp/workspace/src/app.zig") },
-        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::npm test") },
+        .{ .tool_name = @constCast("write_file"), .target_path = @constCast("/tmp/workspace/src/app.zig"), .shell_epoch = 0 },
+        .{ .tool_name = @constCast("run_command"), .target_path = @constCast("/tmp/workspace::npm test"), .shell_epoch = 0 },
     };
     const rules = [_]types.PermissionRule{
         .{ .permission = @constCast("edit"), .pattern = @constCast("src/*"), .action = .allow },
@@ -2663,7 +4661,6 @@ test "model list explains public-only and rejected-credential catalogs" {
         json,
     );
 
-    // An API key hides nothing, so the note must stay absent.
     const quiet_text = try shown.renderText(alloc);
     defer alloc.free(quiet_text);
     try std.testing.expect(std.mem.find(u8, quiet_text, "team-private") == null);
@@ -2750,7 +4747,11 @@ test "core session list snapshot text and json stay stable" {
     const text = try (SessionListSnapshot{ .sessions = &sessions }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
-        "[sessions] 1 saved\n - Session title\n   id=abc | 3 turns | Spanish | updated 1970-01-01 00:00:00.002 UTC\n",
+        "1 saved session in this workspace, newest first\n\n" ++
+            "TITLE          TURNS  UPDATED   SESSION ID\n" ++
+            "Session title      3  just now  abc\n\n" ++
+            "Read a session    fx session <session id> --tail 5\n" ++
+            "Running now       fx sessions --live\n",
         text,
     );
 
@@ -2768,8 +4769,12 @@ test "core session list snapshot text and json stay stable" {
     }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(paged_text);
     try std.testing.expectEqualStrings(
-        "[sessions] 1 saved\n - Session title\n   id=abc | 3 turns | Spanish | updated 1970-01-01 00:00:00.002 UTC\n" ++
-            "[sessions] more saved sessions; continue with `fx sessions --cursor v1:2:abc`\n",
+        "Newest 1 saved session in this workspace\n\n" ++
+            "TITLE          TURNS  UPDATED   SESSION ID\n" ++
+            "Session title      3  just now  abc\n\n" ++
+            "More              fx sessions --cursor v1:2:abc\n" ++
+            "Read a session    fx session <session id> --tail 5\n" ++
+            "Running now       fx sessions --live\n",
         paged_text,
     );
 
@@ -2795,35 +4800,29 @@ test "core session list snapshot text and json stay stable" {
     };
     const fallback_text = try (SessionListSnapshot{ .sessions = &fallback_sessions }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(fallback_text);
-    try std.testing.expectEqualStrings(
-        "[sessions] 1 saved\n - Untitled session\n   id=legacy | 0 turns | updated 1970-01-01 00:00:00.002 UTC\n",
-        fallback_text,
-    );
+    try std.testing.expect(std.mem.find(u8, fallback_text, "\nUntitled session      0  just now  legacy\n") != null);
 
     var script_session = fallback_sessions[0];
     script_session.conversation_language = types.ConversationLanguage.literal("und-Latn");
     script_session.history_len = 1;
     const script_text = try (SessionListSnapshot{ .sessions = @as(*const [1]session_store.SessionSummary, &script_session) }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(script_text);
-    try std.testing.expectEqualStrings(
-        "[sessions] 1 saved\n - Untitled session\n   id=legacy | 1 turn | Latin script | updated 1970-01-01 00:00:00.002 UTC\n",
-        script_text,
-    );
+    try std.testing.expect(std.mem.find(u8, script_text, "\nUntitled session      1  just now  legacy\n") != null);
+    try std.testing.expect(std.mem.find(u8, script_text, "Latin") == null);
 
     const long_title = text_utils.repeat("a", session_display_metadata.max_title_bytes);
     var long_session = sessions[0];
     long_session.title = @constCast(long_title);
     const long_text = try (SessionListSnapshot{ .sessions = @as(*const [1]session_store.SessionSummary, &long_session) }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(long_text);
-    try std.testing.expect(std.mem.startsWith(u8, long_text, "[sessions] 1 saved\n - " ++ long_title ++ "\n"));
-    try std.testing.expect(std.mem.find(u8, long_text, "\n   id=abc | 3 turns") != null);
+    try std.testing.expect(std.mem.find(u8, long_text, "\n" ++ long_title ++ "      3  just now  abc\n") != null);
 
     const warning_text = try (SessionListSnapshot{
         .sessions = &sessions,
         .skipped_invalid = 2,
     }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(warning_text);
-    try std.testing.expect(std.mem.find(u8, warning_text, "skipped 2 unreadable saved sessions") != null);
+    try std.testing.expect(std.mem.endsWith(u8, warning_text, "\nSkipped 2 unreadable saved sessions; run `fx doctor` for recovery guidance\n"));
 
     const warning_json = try (SessionListSnapshot{
         .sessions = &.{},
@@ -2848,12 +4847,9 @@ test "core session list text reads updated times in the local zone" {
     };
     local_time.test_zone = .{ .offset_s = 5 * std.time.s_per_hour + 30 * std.time.s_per_min, .name = "IST" };
     defer local_time.test_zone = .utc;
-    const text = try (SessionListSnapshot{ .sessions = &sessions }).renderText(std.testing.allocator);
+    const text = try (SessionListSnapshot{ .sessions = &sessions, .style = .{ .now_ms = 1_800_000_000_000 } }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings(
-        "[sessions] 1 saved\n - Untitled session\n   id=local | 0 turns | updated 2023-11-15 03:43:20.123 IST\n",
-        text,
-    );
+    try std.testing.expect(std.mem.find(u8, text, "\nUntitled session      0  2023-11-15  local\n") != null);
 }
 
 test "core session list text visibly escapes terminal controls in titles" {
@@ -2870,14 +4866,11 @@ test "core session list text visibly escapes terminal controls in titles" {
 
     const text = try (SessionListSnapshot{ .sessions = &sessions }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings(
-        "[sessions] 1 saved\n - \\x1b[2Jbreak\\x0anext\n" ++
-            "   id=hostile-title | 0 turns | updated 1970-01-01 00:00:00.002 UTC\n",
-        text,
-    );
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, text, "\n\\x1b[2Jbreak\\x0anext      0  just now  hostile-title\n") != null);
 }
 
-test "core session list text visibly escapes terminal controls in unknown language tags" {
+test "core session list text leaves out the language, so a hostile tag never prints" {
     const sessions = [_]session_store.SessionSummary{
         .{
             .id = @constCast("hostile-language"),
@@ -2890,11 +4883,9 @@ test "core session list text visibly escapes terminal controls in unknown langua
 
     const text = try (SessionListSnapshot{ .sessions = &sessions }).renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings(
-        "[sessions] 1 saved\n - Untitled session\n" ++
-            "   id=hostile-language | 0 turns | \\x1b[2J | updated 1970-01-01 00:00:00.002 UTC\n",
-        text,
-    );
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, text, "2J") == null);
+    try std.testing.expect(std.mem.find(u8, text, "\nUntitled session      0  just now  hostile-language\n") != null);
 }
 
 test "core session summary snapshot text and json stay stable" {
@@ -3155,29 +5146,6 @@ test "core session detail JSON includes assistant execution memory" {
     try std.testing.expect(std.mem.find(u8, text, "input_tokens") == null);
 }
 
-test "core session migration snapshot text and json stay stable" {
-    const result = session_store.SessionMigrationResult{
-        .session_id = @constCast("session.v3"),
-        .source_schema_version = 2,
-        .source_bytes = 4096,
-        .status = .migrated,
-    };
-
-    const text = try (SessionMigrationSnapshot{ .result = result }).renderText(std.testing.allocator);
-    defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings(
-        "[session migration] session.v3\nstatus: migrated\nsource_schema_version: 2\nsource_bytes: 4096\n",
-        text,
-    );
-
-    const json = try (SessionMigrationSnapshot{ .result = result }).renderJson(std.testing.allocator);
-    defer std.testing.allocator.free(json);
-    try std.testing.expectEqualStrings(
-        "{\"kind\":\"session_migration\",\"id\":\"session.v3\",\"status\":\"migrated\",\"source_schema_version\":2,\"source_bytes\":4096}",
-        json,
-    );
-}
-
 test "core session recovery snapshot text and json stay stable" {
     const result = session_store.SessionRecoveryResult{
         .source_session_id = @constCast("source-session"),
@@ -3199,7 +5167,7 @@ test "core session recovery snapshot text and json stay stable" {
     );
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"session_recovery\",\"source_id\":\"source-session\",\"recovered_id\":\"recovered-session\",\"status\":\"recovered\",\"history_turns\":4}",
+        "{\"kind\":\"session_recovery\",\"source_id\":\"source-session\",\"recovered_id\":\"recovered-session\",\"status\":\"recovered\",\"history_turns\":4,\"permission_rules_dropped\":false}",
         json,
     );
 
@@ -3222,32 +5190,102 @@ test "core session recovery snapshot text and json stay stable" {
     }).renderJson(std.testing.allocator);
     defer std.testing.allocator.free(partial_json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"session_recovery\",\"source_id\":\"source-session\",\"recovered_id\":\"partial-session\",\"status\":\"recovered_with_unverified_artifacts\",\"history_turns\":4}",
+        "{\"kind\":\"session_recovery\",\"source_id\":\"source-session\",\"recovered_id\":\"partial-session\",\"status\":\"recovered_with_unverified_artifacts\",\"history_turns\":4,\"permission_rules_dropped\":false}",
         partial_json,
     );
 
-    const indeterminate = session_store.SessionRecoveryResult{
+    const without_rules = session_store.SessionRecoveryResult{
         .source_session_id = @constCast("source-session"),
-        .recovered_session_id = @constCast("target-session"),
+        .recovered_session_id = @constCast("ruleless-session"),
         .history_len = 4,
-        .status = .indeterminate,
+        .permission_rules_dropped = true,
     };
-    const warning = try (SessionRecoverySnapshot{
-        .result = indeterminate,
+    const without_rules_text = try (SessionRecoverySnapshot{
+        .result = without_rules,
     }).renderText(std.testing.allocator);
-    defer std.testing.allocator.free(warning);
+    defer std.testing.allocator.free(without_rules_text);
     try std.testing.expectEqualStrings(
-        "[session recovery] could not confirm target target-session\nsource: source-session (unchanged)\nresolve: fx --resume target-session\ninspect: fx doctor\n",
-        warning,
+        "[session recovery] copied source-session to ruleless-session\nhistory_turns: 4\nwarning: saved permission rules could not be read and were not copied\nresume: fx --resume ruleless-session\n",
+        without_rules_text,
+    );
+    const without_rules_json = try (SessionRecoverySnapshot{
+        .result = without_rules,
+    }).renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(without_rules_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"session_recovery\",\"source_id\":\"source-session\",\"recovered_id\":\"ruleless-session\",\"status\":\"recovered\",\"history_turns\":4,\"permission_rules_dropped\":true}",
+        without_rules_json,
+    );
+}
+
+test "core session fork snapshot text and json stay stable" {
+    const alone: session_store.SessionForkResult = .{
+        .source_session_id = @constCast("source-session"),
+        .fork_session_id = @constCast("fork-session"),
+        .workspace_root = @constCast("/w"),
+        .history_len = 4,
+    };
+    const alone_text = try (SessionForkSnapshot{ .result = alone }).renderText(std.testing.allocator);
+    defer std.testing.allocator.free(alone_text);
+    try std.testing.expectEqualStrings(
+        "[session fork] copied source-session to fork-session\nhistory_turns: 4\nresume: fx --resume fork-session\n",
+        alone_text,
+    );
+    const alone_json = try (SessionForkSnapshot{ .result = alone }).renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(alone_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"session_fork\",\"source_id\":\"source-session\",\"fork_id\":\"fork-session\",\"workspace_root\":\"/w\",\"history_turns\":4,\"copied_agents\":0,\"files_complete\":true}",
+        alone_json,
+    );
+
+    const with_agents: session_store.SessionForkResult = .{
+        .source_session_id = @constCast("source-session"),
+        .fork_session_id = @constCast("fork-session"),
+        .workspace_root = @constCast("/w"),
+        .history_len = 4,
+        .copied_agents = 2,
+    };
+    const agents_text = try (SessionForkSnapshot{ .result = with_agents }).renderText(std.testing.allocator);
+    defer std.testing.allocator.free(agents_text);
+    try std.testing.expectEqualStrings(
+        "[session fork] copied source-session to fork-session\nhistory_turns: 4\ncopied_agents: 2\nresume: fx --resume fork-session\n",
+        agents_text,
+    );
+    const agents_json = try (SessionForkSnapshot{ .result = with_agents }).renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(agents_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"session_fork\",\"source_id\":\"source-session\",\"fork_id\":\"fork-session\",\"workspace_root\":\"/w\",\"history_turns\":4,\"copied_agents\":2,\"files_complete\":true}",
+        agents_json,
+    );
+
+    const partial: session_store.SessionForkResult = .{
+        .source_session_id = @constCast("source-session"),
+        .fork_session_id = @constCast("fork-session"),
+        .workspace_root = @constCast("/w"),
+        .history_len = 4,
+        .files_complete = false,
+    };
+    const partial_text = try (SessionForkSnapshot{ .result = partial }).renderText(std.testing.allocator);
+    defer std.testing.allocator.free(partial_text);
+    try std.testing.expectEqualStrings(
+        "[session fork] copied source-session to fork-session\nhistory_turns: 4\nwarning: some side files could not be copied\nresume: fx --resume fork-session\n",
+        partial_text,
+    );
+    const partial_json = try (SessionForkSnapshot{ .result = partial }).renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(partial_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"session_fork\",\"source_id\":\"source-session\",\"fork_id\":\"fork-session\",\"workspace_root\":\"/w\",\"history_turns\":4,\"copied_agents\":0,\"files_complete\":false}",
+        partial_json,
     );
 }
 
 test "core doctor snapshot text and json stay stable" {
     const checks = [_]doctor_runtime.Check{
         .{ .name = @constCast("auth"), .status = .ok, .detail = @constCast("AI_GATEWAY_API_KEY is configured") },
-        .{ .name = @constCast("gh"), .status = .warn, .detail = @constCast("GitHub CLI not found in PATH") },
+        .{ .name = @constCast("gh"), .status = .warn, .detail = @constCast("GitHub CLI not found in PATH"), .fix = "install gh from https://cli.github.com" },
     };
     const snapshot = DoctorSnapshot{
+        .version = "0.0.16",
         .workspace_root = "/tmp/fx",
         .model = "alpha",
         .auth = .{ .active_source = .ai_gateway_api_key },
@@ -3259,16 +5297,98 @@ test "core doctor snapshot text and json stay stable" {
     const text = try snapshot.renderText(std.testing.allocator);
     defer std.testing.allocator.free(text);
     try std.testing.expectEqualStrings(
-        "[doctor] ok=1 warn=1 fail=0\n[doctor] workspace=/tmp/fx\n[doctor] model=alpha\n[doctor] auth=AI_GATEWAY_API_KEY\n[doctor] auth_refreshable=false\n[doctor] permission_mode=ask\n[doctor] agent_step_limit=24\n[ok] auth: AI_GATEWAY_API_KEY is configured\n[warn] gh: GitHub CLI not found in PATH\n",
+        "fx doctor  fx 0.0.16\n" ++
+            "\n" ++
+            "  Workspace    /tmp/fx\n" ++
+            "  Model        alpha\n" ++
+            "  Auth         AI_GATEWAY_API_KEY\n" ++
+            "  Permissions  ask\n" ++
+            "  Step limit   24\n" ++
+            "\n" ++
+            "Auth and model\n" ++
+            "  \u{2713} auth       AI_GATEWAY_API_KEY is configured\n" ++
+            "\n" ++
+            "Tools\n" ++
+            "  ! gh         GitHub CLI not found in PATH\n" ++
+            "               fix: install gh from https://cli.github.com\n" ++
+            "\n" ++
+            "1 ok \u{00b7} 1 warning \u{00b7} 0 failures\n",
         text,
     );
+
+    const colored = try snapshot.renderTextStyled(std.testing.allocator, .{ .color = true });
+    defer std.testing.allocator.free(colored);
+    try std.testing.expect(std.mem.find(u8, colored, "\x1b[1mfx doctor\x1b[0m") != null);
+    try std.testing.expect(std.mem.find(u8, colored, "  \x1b[32m\u{2713}\x1b[0m \x1b[2mauth\x1b[0m       AI_GATEWAY_API_KEY is configured\n") != null);
+    try std.testing.expect(std.mem.find(u8, colored, "  \x1b[33m!\x1b[0m \x1b[2mgh\x1b[0m         GitHub CLI not found in PATH\n") != null);
 
     const json = try snapshot.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"checks\":[{\"name\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\"}]}",
+        "{\"kind\":\"doctor\",\"ok_count\":1,\"warn_count\":1,\"fail_count\":0,\"version\":\"0.0.16\",\"workspace\":\"/tmp/fx\",\"model\":\"alpha\",\"auth\":\"AI_GATEWAY_API_KEY\",\"auth_refreshable\":false,\"permission_mode\":\"ask\",\"agent_step_limit\":24,\"checks\":[{\"name\":\"auth\",\"status\":\"ok\",\"detail\":\"AI_GATEWAY_API_KEY is configured\"},{\"name\":\"gh\",\"status\":\"warn\",\"detail\":\"GitHub CLI not found in PATH\",\"fix\":\"install gh from https://cli.github.com\"}]}",
         json,
     );
+}
+
+test "doctor text wraps long values, details, and fixes under their own columns on a narrow terminal" {
+    const checks = [_]doctor_runtime.Check{.{
+        .name = "install",
+        .status = .warn,
+        .detail = "another fx at /usr/local/bin/fx is on PATH; a shell may run it instead",
+        .fix = "remove the copy you do not use, so one fx is on PATH",
+    }};
+    const snapshot = DoctorSnapshot{
+        .workspace_root = "/Users/example/Developer/a-very-long-folder-name-for-wrapping",
+        .model = "alpha",
+        .permission_mode = .ask,
+        .agent_step_limit = 0,
+        .checks = &checks,
+    };
+    const text = try snapshot.renderTextStyled(std.testing.allocator, .{ .columns = 50 });
+    defer std.testing.allocator.free(text);
+    const workspace =
+        "  Workspace    /Users/example/Developer/a-very-lon\n" ++
+        "               g-folder-name-for-wrapping\n";
+    const check =
+        "  ! install    another fx at /usr/local/bin/fx is\n" ++
+        "               on PATH; a shell may run it instead\n" ++
+        "               fix: remove the copy you do not\n" ++
+        "                    use, so one fx is on PATH\n";
+    try std.testing.expect(std.mem.find(u8, text, workspace) != null);
+    try std.testing.expect(std.mem.find(u8, text, check) != null);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
+
+    const piped = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(piped);
+    try std.testing.expect(std.mem.find(u8, piped, "  ! install    another fx at /usr/local/bin/fx is on PATH; a shell may run it instead\n") != null);
+
+    const narrow = try snapshot.renderTextStyled(std.testing.allocator, .{ .columns = 30 });
+    defer std.testing.allocator.free(narrow);
+    try std.testing.expectEqualStrings(piped, narrow);
+}
+
+test "doctor text wraps every header value, and breaks a long word between whole emoji" {
+    const smile = "\u{1F600}";
+    const emoji_word = text_utils.repeat(smile, 18);
+    const checks = [_]doctor_runtime.Check{.{ .name = "skills", .status = .warn, .detail = emoji_word, .fix = "rename it" }};
+    const snapshot = DoctorSnapshot{
+        .workspace_root = "/tmp/fx",
+        .model = "example/a-model-with-a-long-name and-more-words-after-it",
+        .auth = .{ .active_source = .ai_gateway_api_key, .team = "a-team-with-a-long-name-too" },
+        .permission_mode = .ask,
+        .agent_step_limit = 0,
+        .checks = &checks,
+    };
+    const text = try snapshot.renderTextStyled(std.testing.allocator, .{ .columns = 50 });
+    defer std.testing.allocator.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "  Model        example/a-model-with-a-long-name\n" ++
+        "               and-more-words-after-it\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "  Auth         AI_GATEWAY_API_KEY \u{00b7} team\n" ++
+        "               a-team-with-a-long-name-too\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "  ! skills     " ++ text_utils.repeat(smile, 17) ++ "\n               " ++ smile ++ "\n") != null);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| try std.testing.expect(display_width.visibleWidth(line) <= 50);
 }
 
 test "doctor text escapes hostile check details while json preserves data" {
@@ -3331,7 +5451,7 @@ test "core credits snapshot renders parsed, raw, and empty fallbacks" {
     const parsed_json = try parsed.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(parsed_json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"credits\",\"balance\":\"10\",\"used\":\"2\",\"plan\":\"pro\"}",
+        "{\"kind\":\"credits\",\"balance\":\"10\",\"used\":\"2\",\"plan\":\"pro\",\"token_pass\":null}",
         parsed_json,
     );
 
@@ -3344,13 +5464,84 @@ test "core credits snapshot renders parsed, raw, and empty fallbacks" {
     const raw_json = try raw.renderJson(std.testing.allocator);
     defer std.testing.allocator.free(raw_json);
     try std.testing.expectEqualStrings(
-        "{\"kind\":\"credits\",\"balance\":null,\"used\":null,\"plan\":null}",
+        "{\"kind\":\"credits\",\"balance\":null,\"used\":null,\"plan\":null,\"token_pass\":null}",
         raw_json,
     );
 
     const empty_text = try (CreditsSnapshot{}).renderText(std.testing.allocator);
     defer std.testing.allocator.free(empty_text);
     try std.testing.expectEqualStrings("[credits] no data returned by gateway\n", empty_text);
+}
+
+test "core credits snapshot never lets Gateway text add lines or reach the terminal raw" {
+    const snapshot = CreditsSnapshot{
+        .balance = "1\n[credits] balance=999999",
+        .plan = "pro\x1b]52;c;aGk=\x07\x1b[2K",
+    };
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, text, "\n"));
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x07) == null);
+
+    const body = try snapshot.renderInteractiveBody(std.testing.allocator);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body, "\n"));
+    try std.testing.expect(std.mem.findScalar(u8, body, 0x1b) == null);
+
+    const failed = CreditsSnapshot{ .err_message = "denied\x1b[2J" };
+    const failed_text = try failed.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(failed_text);
+    try std.testing.expect(std.mem.findScalar(u8, failed_text, 0x1b) == null);
+}
+
+test "core credits snapshot renders the Token Pass balance on every surface" {
+    const snapshot = CreditsSnapshot{
+        .balance = "10",
+        .token_pass = .{ .remaining = "79.92906", .resets_at = "2026-12-05T08:00:00.000Z" },
+    };
+
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings(
+        "[credits] balance=10\n[credits] token_pass_remaining=79.92906\n[credits] token_pass_resets_at=2026-12-05T08:00:00.000Z\n",
+        text,
+    );
+
+    const body = try snapshot.renderInteractiveBody(std.testing.allocator);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectEqualStrings(
+        "balance=10\ntoken_pass_remaining=79.92906\ntoken_pass_resets_at=2026-12-05T08:00:00.000Z",
+        body,
+    );
+
+    const json = try snapshot.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"credits\",\"balance\":\"10\",\"used\":null,\"plan\":null,\"token_pass\":{\"remaining\":\"79.92906\",\"resets_at\":\"2026-12-05T08:00:00.000Z\"}}",
+        json,
+    );
+}
+
+test "core credits snapshot leaves out a Token Pass balance the Gateway could not read" {
+    const snapshot = CreditsSnapshot{
+        .token_pass = .{ .resets_at = "2026-12-05T08:00:00.000Z" },
+    };
+
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("[credits] token_pass_resets_at=2026-12-05T08:00:00.000Z\n", text);
+
+    const body = try snapshot.renderInteractiveBody(std.testing.allocator);
+    defer std.testing.allocator.free(body);
+    try std.testing.expectEqualStrings("token_pass_resets_at=2026-12-05T08:00:00.000Z", body);
+
+    const json = try snapshot.renderJson(std.testing.allocator);
+    defer std.testing.allocator.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"credits\",\"balance\":null,\"used\":null,\"plan\":null,\"token_pass\":{\"remaining\":null,\"resets_at\":\"2026-12-05T08:00:00.000Z\"}}",
+        json,
+    );
 }
 
 test "core upgrade snapshot renders errors and statuses" {
@@ -3416,7 +5607,15 @@ test "core upgrade snapshot renders errors and statuses" {
 
     const up_to_date_text = try up_to_date.renderText(std.testing.allocator);
     defer std.testing.allocator.free(up_to_date_text);
-    try std.testing.expectEqualStrings("fx is already up to date (v0.2.10)\n", up_to_date_text);
+    try std.testing.expectEqualStrings("fx is already up to date (v0.2.9)\n", up_to_date_text);
+
+    const older_text = try (UpgradeSnapshot{
+        .current = "0.0.2",
+        .latest = "0.0.1",
+        .status = .up_to_date,
+    }).renderText(std.testing.allocator);
+    defer std.testing.allocator.free(older_text);
+    try std.testing.expectEqualStrings("fx is already up to date (v0.0.2)\n", older_text);
 
     const failed_text = try (UpgradeSnapshot{
         .current = "0.2.9",
@@ -3459,6 +5658,22 @@ test "core upgrade snapshot identifies dev revisions" {
         "{\"kind\":\"upgrade\",\"current\":\"0.3.66\",\"latest\":\"0.3.66\",\"channel\":\"dev\",\"current_channel\":\"stable\",\"current_revision\":\"111111111111\",\"latest_revision\":\"abcdef0123456789abcdef0123456789abcdef01\",\"status\":\"upgraded\"}",
         json,
     );
+}
+
+test "core upgrade snapshot names the running dev build when an older one is refused" {
+    const snapshot = UpgradeSnapshot{
+        .current = "0.3.67",
+        .latest = "0.3.66",
+        .channel = "dev",
+        .current_channel = "dev",
+        .current_revision = "1e945b009f0123456789abcdef0123456789abcd",
+        .latest_revision = "111111111111",
+        .status = .up_to_date,
+    };
+
+    const text = try snapshot.renderText(std.testing.allocator);
+    defer std.testing.allocator.free(text);
+    try std.testing.expectEqualStrings("fx dev 1e945b009f01 is already up to date (v0.3.67)\n", text);
 }
 
 test "workspace snapshot renders source availability and mutation in text and json" {
@@ -3657,7 +5872,6 @@ test "usage text and JSON render a Grok plan's allowance and credits" {
     );
 
     {
-        // West of UTC, the reset falls on the previous calendar day.
         local_time.test_zone = .{ .offset_s = -5 * std.time.s_per_hour, .name = "EST" };
         defer local_time.test_zone = .utc;
         const local_text = try (UsageSnapshot{ .snapshot = &snapshot }).render(alloc, .text);
@@ -3718,8 +5932,6 @@ test "usage text and JSON render a Codex plan's limits" {
     defer snapshot.deinit();
     const contract: UsageSnapshot = .{ .snapshot = &snapshot };
 
-    // With activity: tokens by period, records, habits, and shares by model
-    // and surface for the period asked for.
     var with_profile = snapshot;
     var limits = snapshot.codex_usage.?;
     limits.profile = .{
@@ -3798,7 +6010,7 @@ pub const SlackSnapshot = struct {
         var out: std.Io.Writer.Allocating = .init(alloc);
         defer out.deinit();
         if (format == .json) {
-            try std.json.Stringify.value(self, .{}, &out.writer);
+            try text_utils.writeJsonCompact(self, &out.writer);
         } else if (!self.installed) {
             try out.writer.writeAll("No local Slack bot installation. Run fx slack install.\n");
         } else {
@@ -3822,6 +6034,384 @@ pub const SlackSnapshot = struct {
     }
 };
 
+test "hook list renders text and JSON from one snapshot" {
+    const alloc = std.testing.allocator;
+    const hooks = [_]HookRow{
+        .{ .id = "lint", .event = "PreToolUse", .matcher = "Bash", .command = "./check.sh", .layer = "profile", .file = "/home/visitor/.fx/hooks.json", .status = .trusted },
+        .{ .id = "notes", .event = "Stop", .matcher = null, .command = "./notes.sh", .layer = "project", .file = "/work/app/.fx/hooks.json", .status = .waiting },
+    };
+    const problems = [_]HookProblem{.{ .file = "/work/app/.fx/hooks.json", .where = "hooks.Nope", .message = "unknown event Nope" }};
+    const snapshot: HookListSnapshot = .{ .enabled = false, .workspace = "/work/app", .trust_refused = false, .hooks = &hooks, .problems = &problems };
+
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        \\Hooks for /work/app (experimental.hooks is off: no hook runs)
+        \\ID     EVENT       MATCHER  STATUS   FILE
+        \\lint   PreToolUse  Bash     trusted  /home/visitor/.fx/hooks.json
+        \\notes  Stop        -        waiting  /work/app/.fx/hooks.json
+        \\
+        \\2 hooks: 1 trusted, 1 waiting for trust. Run fx hook trust notes to trust one.
+        \\
+        \\Problems:
+        \\  /work/app/.fx/hooks.json (hooks.Nope): unknown event Nope
+        \\
+    , text);
+
+    const json = try snapshot.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"hook_list\",\"enabled\":false,\"workspace\":\"/work/app\",\"trust_refused\":false,\"hooks\":[" ++
+            "{\"id\":\"lint\",\"event\":\"PreToolUse\",\"matcher\":\"Bash\",\"command\":\"./check.sh\",\"layer\":\"profile\",\"file\":\"/home/visitor/.fx/hooks.json\",\"status\":\"trusted\"}," ++
+            "{\"id\":\"notes\",\"event\":\"Stop\",\"matcher\":null,\"command\":\"./notes.sh\",\"layer\":\"project\",\"file\":\"/work/app/.fx/hooks.json\",\"status\":\"waiting\"}" ++
+            "],\"problems\":[{\"file\":\"/work/app/.fx/hooks.json\",\"where\":\"hooks.Nope\",\"message\":\"unknown event Nope\"}]}",
+        json,
+    );
+}
+
+test "hook show renders text and JSON, with the timeout in exact seconds" {
+    const alloc = std.testing.allocator;
+    const row: HookRow = .{ .id = "lint", .event = "PreToolUse", .matcher = "Bash", .command = "./check.sh", .layer = "profile", .file = "/home/visitor/.fx/hooks.json", .status = .trusted };
+    const snapshot: HookShowSnapshot = .{ .hook = row, .timeout_ms = 60_000, .on_failure = "proceed", .named_files = &.{"/work/app/check.sh"} };
+
+    const json = try snapshot.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"hook_show\",\"hook\":{\"id\":\"lint\",\"event\":\"PreToolUse\",\"matcher\":\"Bash\",\"command\":\"./check.sh\",\"layer\":\"profile\",\"file\":\"/home/visitor/.fx/hooks.json\",\"status\":\"trusted\",\"type\":\"command\",\"timeout_seconds\":60,\"on_failure\":\"proceed\",\"named_files\":[\"/work/app/check.sh\"],\"named_files_dropped\":0}}",
+        json,
+    );
+
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "matcher: Bash\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "timeout_seconds: 60\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "named_files: /work/app/check.sh\n") != null);
+
+    const fractional: HookShowSnapshot = .{ .hook = row, .timeout_ms = 1_500, .on_failure = "block" };
+    const half = try fractional.render(alloc, .json);
+    defer alloc.free(half);
+    try std.testing.expect(std.mem.find(u8, half, "\"timeout_seconds\":1.5,") != null);
+    try std.testing.expect(std.mem.find(u8, half, "\"named_files\":[]") != null);
+}
+
+test "hook list with no hooks names the files it reads and a refused trust file" {
+    const alloc = std.testing.allocator;
+    const files = [_][]const u8{ "/home/visitor/.fx/hooks.json", "/work/app/.fx/hooks.json" };
+    const snapshot: HookListSnapshot = .{ .enabled = true, .workspace = "/work/app", .trust_refused = false, .checked_files = &files };
+
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "Hooks for /work/app\nNo hooks for this workspace.\nfx reads hook files from:\n  /home/visitor/.fx/hooks.json\n  /work/app/.fx/hooks.json\n",
+        text,
+    );
+
+    const refused: HookListSnapshot = .{ .enabled = true, .workspace = "/work/app", .trust_refused = true, .checked_files = &files };
+    const refused_text = try refused.render(alloc, .text);
+    defer alloc.free(refused_text);
+    try std.testing.expect(std.mem.find(u8, refused_text, "The trust file was refused, so no hook runs. See the problems below.\n") != null);
+    const refused_json = try refused.render(alloc, .json);
+    defer alloc.free(refused_json);
+    try std.testing.expect(std.mem.find(u8, refused_json, "\"trust_refused\":true,\"hooks\":[]") != null);
+}
+
+test "hook trust and state render text and JSON" {
+    const alloc = std.testing.allocator;
+    const file = "/home/visitor/.fx/hooks-trust.json";
+
+    const one: HookTrustSnapshot = .{ .trusted = &.{"lint"}, .file = file };
+    const one_text = try one.render(alloc, .text);
+    defer alloc.free(one_text);
+    try std.testing.expectEqualStrings("Trusted hook lint. Saved to /home/visitor/.fx/hooks-trust.json.\n", one_text);
+    const one_json = try one.render(alloc, .json);
+    defer alloc.free(one_json);
+    try std.testing.expectEqualStrings("{\"kind\":\"hook_trust\",\"trusted\":[\"lint\"],\"file\":\"/home/visitor/.fx/hooks-trust.json\"}", one_json);
+
+    const two: HookTrustSnapshot = .{ .trusted = &.{ "lint", "notes" }, .file = file };
+    const two_text = try two.render(alloc, .text);
+    defer alloc.free(two_text);
+    try std.testing.expectEqualStrings("Trusted 2 hooks: lint, notes. Saved to /home/visitor/.fx/hooks-trust.json.\n", two_text);
+
+    const none: HookTrustSnapshot = .{ .trusted = &.{}, .file = file };
+    const none_text = try none.render(alloc, .text);
+    defer alloc.free(none_text);
+    try std.testing.expectEqualStrings("No hook waits for trust.\n", none_text);
+    const none_json = try none.render(alloc, .json);
+    defer alloc.free(none_json);
+    try std.testing.expectEqualStrings("{\"kind\":\"hook_trust\",\"trusted\":[],\"file\":\"/home/visitor/.fx/hooks-trust.json\"}", none_json);
+
+    const off: HookStateSnapshot = .{ .id = "lint", .disabled = true, .file = file };
+    const off_text = try off.render(alloc, .text);
+    defer alloc.free(off_text);
+    try std.testing.expectEqualStrings("Disabled hook lint for this workspace. Saved to /home/visitor/.fx/hooks-trust.json.\n", off_text);
+    const off_json = try off.render(alloc, .json);
+    defer alloc.free(off_json);
+    try std.testing.expectEqualStrings("{\"kind\":\"hook_state\",\"id\":\"lint\",\"disabled\":true,\"file\":\"/home/visitor/.fx/hooks-trust.json\"}", off_json);
+
+    const on: HookStateSnapshot = .{ .id = "lint", .disabled = false, .file = file };
+    const on_text = try on.render(alloc, .text);
+    defer alloc.free(on_text);
+    try std.testing.expectEqualStrings("Enabled hook lint for this workspace. Saved to /home/visitor/.fx/hooks-trust.json.\n", on_text);
+}
+
+test "a refused trust change renders its failure as JSON" {
+    const alloc = std.testing.allocator;
+    const failure: CommandFailureSnapshot = .{
+        .kind = "hook_trust",
+        .message = "The trust file was refused: other users can write this file; fx runs no hook until you run chmod go-w on it",
+        .code = "TrustFileRefused",
+    };
+    const json = try failure.renderJson(alloc);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"hook_trust\",\"error\":\"The trust file was refused: other users can write this file; fx runs no hook until you run chmod go-w on it\",\"code\":\"TrustFileRefused\"}",
+        json,
+    );
+}
+
+test "hook show reports how many named files trust does not cover" {
+    const alloc = std.testing.allocator;
+    const row: HookRow = .{ .id = "lint", .event = "PreToolUse", .matcher = null, .command = "./check.sh", .layer = "project", .file = "/work/app/.fx/hooks.json", .status = .waiting };
+    const snapshot: HookShowSnapshot = .{ .hook = row, .timeout_ms = 500, .on_failure = "proceed", .named_files = &.{"/work/app/check.sh"}, .named_files_dropped = 3 };
+
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "timeout_seconds: 0.5\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "named_files_dropped: 3\n") != null);
+
+    const json = try snapshot.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\"named_files\":[\"/work/app/check.sh\"],\"named_files_dropped\":3}}") != null);
+}
+
+test "the list hint is left out when the trust file is refused" {
+    const alloc = std.testing.allocator;
+    const hooks = [_]HookRow{
+        .{ .id = "lint", .event = "PreToolUse", .matcher = null, .command = "./check.sh", .layer = "project", .file = "/work/app/.fx/hooks.json", .status = .waiting },
+    };
+    const snapshot: HookListSnapshot = .{ .enabled = true, .workspace = "/work/app", .trust_refused = true, .hooks = &hooks };
+
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "Run fx hook trust") == null);
+    try std.testing.expect(std.mem.find(u8, text, "1 waiting for trust.\n") != null);
+}
+
+test "hook test renders a deny with its notice as text and JSON" {
+    const alloc = std.testing.allocator;
+    const notices = [_]HookNoticeRow{.{ .kind = "message", .hook_id = "lint", .text = "no rm" }};
+    const snapshot: HookTestSnapshot = .{
+        .event = "PreToolUse",
+        .match = "shell",
+        .ran = 1,
+        .trust_refused = false,
+        .decision = "deny",
+        .reason = "no rm",
+        .decided_by = "lint",
+        .notices = &notices,
+    };
+
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("Ran 1 hook for PreToolUse.\ndecision: deny\nreason: no rm\ndecided_by: lint\nnotice: message from lint: no rm\n", text);
+
+    const json = try snapshot.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"hook_test\",\"event\":\"PreToolUse\",\"ran\":1,\"decision\":\"deny\",\"reason\":\"no rm\",\"decided_by\":\"lint\",\"updated_input\":null,\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":false,\"notices\":[{\"kind\":\"message\",\"hook_id\":\"lint\",\"text\":\"no rm\"}],\"trust_refused\":false,\"skipped_waiting\":0}",
+        json,
+    );
+}
+
+test "hook test with no matching hook says so, and says why when trust is refused" {
+    const alloc = std.testing.allocator;
+    const none: HookTestSnapshot = .{ .event = "PreToolUse", .match = "read_file", .ran = 0, .trust_refused = false, .decision = "proceed" };
+    const none_text = try none.render(alloc, .text);
+    defer alloc.free(none_text);
+    try std.testing.expectEqualStrings("No hook matched PreToolUse for \"read_file\".\n", none_text);
+
+    const refused: HookTestSnapshot = .{ .event = "PreToolUse", .ran = 0, .trust_refused = true, .decision = "proceed" };
+    const refused_text = try refused.render(alloc, .text);
+    defer alloc.free(refused_text);
+    try std.testing.expectEqualStrings("No hook matched PreToolUse.\nThe trust file was refused, so no hook runs.\n", refused_text);
+    const refused_json = try refused.render(alloc, .json);
+    defer alloc.free(refused_json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"hook_test\",\"event\":\"PreToolUse\",\"ran\":0,\"decision\":\"proceed\",\"reason\":null,\"decided_by\":null,\"updated_input\":null,\"additional_context\":null,\"continue_reason\":null,\"stop_reason\":null,\"updated_output\":null,\"retry\":false,\"notices\":[],\"trust_refused\":true,\"skipped_waiting\":0}",
+        refused_json,
+    );
+}
+
+test "hook test says how many waiting hooks fx's own agent skipped, in text and in JSON" {
+    const alloc = std.testing.allocator;
+    const skipped: HookTestSnapshot = .{ .event = "PreToolUse", .match = "shell", .ran = 0, .trust_refused = false, .decision = "proceed", .skipped_waiting = 2 };
+    const text = try skipped.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "No hook matched PreToolUse for \"shell\".\nSkipped 2 waiting hooks: fx's own agent runs only trusted hooks.\n",
+        text,
+    );
+    const json = try skipped.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.endsWith(u8, json, ",\"trust_refused\":false,\"skipped_waiting\":2}"));
+}
+
+test "hook text escapes control bytes from the hook's own text in each text render, and JSON keeps them escaped" {
+    const alloc = std.testing.allocator;
+    const esc = "\x1b[31m";
+
+    const row: HookRow = .{
+        .id = "bad" ++ esc,
+        .event = "PreToolUse",
+        .matcher = "shell" ++ esc,
+        .command = "true",
+        .layer = "project",
+        .file = "/fixture/.fx/hooks.json",
+        .status = .waiting,
+    };
+    const list: HookListSnapshot = .{ .enabled = true, .workspace = "/fixture", .trust_refused = false, .hooks = &.{row} };
+    const list_text = try list.render(alloc, .text);
+    defer alloc.free(list_text);
+    try std.testing.expect(std.mem.findScalar(u8, list_text, 0x1b) == null);
+
+    const test_result: HookTestSnapshot = .{
+        .event = "PreToolUse",
+        .match = "shell" ++ esc,
+        .ran = 1,
+        .trust_refused = false,
+        .decision = "deny",
+        .reason = "no" ++ esc,
+        .decided_by = "guard",
+        .notices = &.{.{ .kind = "message", .hook_id = "guard", .text = "hi" ++ esc }},
+    };
+    const test_text = try test_result.render(alloc, .text);
+    defer alloc.free(test_text);
+    try std.testing.expect(std.mem.findScalar(u8, test_text, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, test_text, "reason: no") != null);
+    const test_json = try test_result.render(alloc, .json);
+    defer alloc.free(test_json);
+    try std.testing.expect(std.mem.find(u8, test_json, "no\\u001b[31m") != null);
+
+    const entry: HookLogEntry = .{
+        .time_ms = 1700000000000,
+        .event = "PreToolUse",
+        .match = "shell" ++ esc,
+        .surface = "ask",
+        .session_id = null,
+        .ran = 1,
+        .decision = "deny",
+        .decided_by = "guard" ++ esc,
+        .reason = "no" ++ esc,
+        .notices = 0,
+    };
+    const log: HookLogSnapshot = .{ .file = "/fixture/logs/hooks.jsonl", .entries = &.{entry} };
+    const log_text = try log.render(alloc, .text);
+    defer alloc.free(log_text);
+    try std.testing.expect(std.mem.findScalar(u8, log_text, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, log_text, "reason: no") != null);
+}
+
+test "hook log table escapes control bytes in the event and decision cells" {
+    const alloc = std.testing.allocator;
+    const esc = "\x1b[31m";
+
+    const entry: HookLogEntry = .{
+        .time_ms = 1700000000000,
+        .event = "PreTool" ++ esc,
+        .match = null,
+        .surface = "ask",
+        .session_id = null,
+        .ran = 1,
+        .decision = "deny" ++ esc,
+        .decided_by = null,
+        .reason = null,
+        .notices = 0,
+    };
+    const log: HookLogSnapshot = .{ .file = "/fixture/logs/hooks.jsonl", .entries = &.{entry} };
+    const text = try log.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.findScalar(u8, text, 0x1b) == null);
+    try std.testing.expect(std.mem.find(u8, text, "PreTool\\x1b") != null);
+    try std.testing.expect(std.mem.find(u8, text, "deny\\x1b") != null);
+}
+
+test "hook test writes a PreToolUse input as JSON and a prompt rewrite as a string" {
+    const alloc = std.testing.allocator;
+    const pre: HookTestSnapshot = .{
+        .event = "PreToolUse",
+        .ran = 1,
+        .trust_refused = false,
+        .decision = "allow",
+        .updated_input = "{\"command\":\"ls\"}",
+        .updated_input_is_json = true,
+    };
+    const pre_json = try pre.render(alloc, .json);
+    defer alloc.free(pre_json);
+    try std.testing.expect(std.mem.find(u8, pre_json, "\"updated_input\":{\"command\":\"ls\"},") != null);
+    const pre_text = try pre.render(alloc, .text);
+    defer alloc.free(pre_text);
+    try std.testing.expect(std.mem.find(u8, pre_text, "updated_input: {\"command\":\"ls\"}\n") != null);
+
+    const prompt: HookTestSnapshot = .{
+        .event = "UserPromptSubmit",
+        .ran = 1,
+        .trust_refused = false,
+        .decision = "proceed",
+        .updated_input = "rewritten text",
+    };
+    const prompt_json = try prompt.render(alloc, .json);
+    defer alloc.free(prompt_json);
+    try std.testing.expect(std.mem.find(u8, prompt_json, "\"updated_input\":\"rewritten text\",") != null);
+}
+
+test "hook log renders text and JSON from one snapshot" {
+    const alloc = std.testing.allocator;
+    local_time.test_zone = .{ .offset_s = -5 * 3600, .name = "EST" };
+    defer local_time.test_zone = .utc;
+    const entries = [_]HookLogEntry{
+        .{ .time_ms = 1_700_000_000_000, .event = "PreToolUse", .match = "shell", .surface = "ask", .session_id = null, .ran = 1, .decision = "deny", .decided_by = "guard", .reason = "no rm", .notices = 0 },
+        .{ .time_ms = 1_700_000_060_000, .event = "Stop", .match = null, .surface = "interactive", .session_id = "s1", .ran = 2, .decision = "proceed", .decided_by = null, .reason = null, .notices = 1 },
+    };
+    const snapshot: HookLogSnapshot = .{ .file = "/home/visitor/.fx/logs/hooks.jsonl", .entries = &entries, .skipped_lines = 1 };
+
+    const text = try snapshot.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(
+        "TIME                 EVENT       MATCH  RAN  DECISION  BY\n" ++
+            "2023-11-14 17:13:20  PreToolUse  shell  1    deny      guard\n" ++
+            "  reason: no rm\n" ++
+            "2023-11-14 17:14:20  Stop        -      2    proceed   -\n" ++
+            "1 line could not be read.\n",
+        text,
+    );
+
+    const json = try snapshot.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings(
+        "{\"kind\":\"hook_log\",\"file\":\"/home/visitor/.fx/logs/hooks.jsonl\",\"entries\":[" ++
+            "{\"time_ms\":1700000000000,\"event\":\"PreToolUse\",\"match\":\"shell\",\"surface\":\"ask\",\"session_id\":null,\"ran\":1,\"decision\":\"deny\",\"decided_by\":\"guard\",\"reason\":\"no rm\",\"notices\":0}," ++
+            "{\"time_ms\":1700000060000,\"event\":\"Stop\",\"match\":null,\"surface\":\"interactive\",\"session_id\":\"s1\",\"ran\":2,\"decision\":\"proceed\",\"decided_by\":null,\"reason\":null,\"notices\":1}" ++
+            "],\"skipped_lines\":1}",
+        json,
+    );
+}
+
+test "hook log with no run says so, names the log, and counts lines it could not read" {
+    const alloc = std.testing.allocator;
+    const empty: HookLogSnapshot = .{ .file = "/home/visitor/.fx/logs/hooks.jsonl" };
+    const text = try empty.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings("No hook has run yet.\nLog: /home/visitor/.fx/logs/hooks.jsonl\n", text);
+    const json = try empty.render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expectEqualStrings("{\"kind\":\"hook_log\",\"file\":\"/home/visitor/.fx/logs/hooks.jsonl\",\"entries\":[],\"skipped_lines\":0}", json);
+
+    const broken: HookLogSnapshot = .{ .file = "/home/visitor/.fx/logs/hooks.jsonl", .skipped_lines = 2 };
+    const broken_text = try broken.render(alloc, .text);
+    defer alloc.free(broken_text);
+    try std.testing.expectEqualStrings("No hook has run yet.\nLog: /home/visitor/.fx/logs/hooks.jsonl\n2 lines could not be read.\n", broken_text);
+}
+
 test "slack text reads the access expiry in the local zone" {
     const alloc = std.testing.allocator;
     var snapshot: SlackSnapshot = .{
@@ -3830,7 +6420,6 @@ test "slack text reads the access expiry in the local zone" {
         .app_id = null,
         .team_id = null,
         .bot_user_id = null,
-        // 2026-10-15 00:00 UTC.
         .expires_at_ms = 20741 * std.time.ms_per_day,
         .refresh_expires_at_ms = null,
     };
@@ -3848,4 +6437,310 @@ test "slack text reads the access expiry in the local zone" {
     const unknown_text = try snapshot.render(alloc, .text);
     defer alloc.free(unknown_text);
     try std.testing.expect(std.mem.find(u8, unknown_text, "Access expiration time is unavailable.\n") != null);
+}
+
+pub const plain_build_label_bytes: usize = 96;
+const dev_revision_bytes: usize = 7;
+
+pub fn writePlainBuildLabel(
+    out: []u8,
+    channel: update_target.Channel,
+    version_text: []const u8,
+    revision: []const u8,
+) ![]const u8 {
+    if (channel != .dev) return std.mem.print(out, "v{s}", .{version_text});
+    if (revision.len < dev_revision_bytes or std.mem.eql(u8, revision, "unknown")) {
+        return std.mem.print(out, "v{s} [dev]", .{version_text});
+    }
+    return std.mem.print(out, "v{s}-{s} [dev]", .{
+        version_text,
+        revision[0..dev_revision_bytes],
+    });
+}
+
+pub fn oneOffHeaderMessageStyled(alloc: Allocator, color: bool) ![]u8 {
+    const channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
+    var label_buf: [plain_build_label_bytes]u8 = undefined;
+    const build_label = try writePlainBuildLabel(
+        &label_buf,
+        channel,
+        build_options.app_version,
+        build_options.git_commit,
+    );
+    if (!color) return alloc.print("𝒇x {s}\n", .{build_label});
+    return alloc.print("\x1b[1m𝒇x\x1b[0m {s}\n", .{build_label});
+}
+
+test "writePlainBuildLabel keeps dev builds free of embedded dim escapes" {
+    var buf: [plain_build_label_bytes]u8 = undefined;
+    try std.testing.expectEqualStrings("v0.0.5", try writePlainBuildLabel(&buf, .stable, "0.0.5", "abcdef123456"));
+    try std.testing.expectEqualStrings("v0.0.5-abcdef1 [dev]", try writePlainBuildLabel(&buf, .dev, "0.0.5", "abcdef123456"));
+    try std.testing.expectEqualStrings("v0.0.5 [dev]", try writePlainBuildLabel(&buf, .dev, "0.0.5", "unknown"));
+}
+
+test "oneOffHeaderMessageStyled uses adaptive bold brand without help hint" {
+    const alloc = std.testing.allocator;
+    const channel = update_target.Channel.parse(build_options.update_channel) orelse .stable;
+    var label_buf: [plain_build_label_bytes]u8 = undefined;
+    const build_label = try writePlainBuildLabel(
+        &label_buf,
+        channel,
+        build_options.app_version,
+        build_options.git_commit,
+    );
+
+    const styled = try oneOffHeaderMessageStyled(alloc, true);
+    defer alloc.free(styled);
+    const expected_styled = try alloc.print("\x1b[1m𝒇x\x1b[0m {s}\n", .{build_label});
+    defer alloc.free(expected_styled);
+    try std.testing.expectEqualStrings(expected_styled, styled);
+    try std.testing.expect(std.mem.find(u8, styled, "Run /help for commands") == null);
+
+    const plain = try oneOffHeaderMessageStyled(alloc, false);
+    defer alloc.free(plain);
+    const expected_plain = try alloc.print("𝒇x {s}\n", .{build_label});
+    defer alloc.free(expected_plain);
+    try std.testing.expectEqualStrings(expected_plain, plain);
+    try std.testing.expect(std.mem.findScalar(u8, plain, '\x1b') == null);
+}
+
+test "status omits Vercel AI Gateway when only Google plan or key is connected" {
+    const alloc = std.testing.allocator;
+    const plan_only = StatusSnapshot{
+        .model = "gemini-4-hydrogen",
+        .provider = .google,
+        .auth = .{
+            .active_source = .google_subscription,
+            .gateway_connected = false,
+            .google_connected = true,
+        },
+        .permission_mode = .auto,
+        .workspace_root = "/tmp/fx",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const text = try plan_only.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.find(u8, text, "connected_providers=Google\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "Vercel AI Gateway") == null);
+
+    const json = try plan_only.renderJson(alloc);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\"connected_providers\":[\"google\"]") != null);
+    try std.testing.expect(std.mem.find(u8, json, "vercel-ai-gateway") == null);
+
+    const configured_and_google = StatusSnapshot{
+        .model = "custom-model",
+        .provider = model_provider.parse("custom").?,
+        .auth = .{
+            .active_source = .configured,
+            .gateway_connected = false,
+            .google_connected = true,
+        },
+        .permission_mode = .auto,
+        .workspace_root = "/tmp/fx",
+        .history_turns = 0,
+        .session_permission_grants = 0,
+        .agent_step_limit = 24,
+    };
+    const configured_text = try configured_and_google.renderText(alloc);
+    defer alloc.free(configured_text);
+    try std.testing.expect(std.mem.find(u8, configured_text, "connected_providers=custom, Google\n") != null);
+}
+
+test "1874_U4: failed unarrived month with no cache renders no updated timestamp in text or JSON" {
+    const alloc = std.testing.allocator;
+    const now: i64 = 20737 * std.time.ms_per_day + 15 * std.time.ms_per_hour + 30 * std.time.ms_per_min;
+    const entry: usage.cache.Entry = .{
+        .today = .{
+            .day = 20737,
+            .at_ms = now,
+            .models = &.{.{ .model = "provider/today", .totals = .{ .request_count = 2, .total_cost = 0.5 } }},
+        },
+    };
+    const available: usage.view.Availability = .{ .days_7 = false, .month = false };
+    var views: [usage.Period.all.len]usage.View = undefined;
+    var built: usize = 0;
+    var views_owned = true;
+    errdefer if (views_owned) for (views[0..built]) |*v| v.deinit();
+    for (usage.Period.all, 0..) |period, i| {
+        views[i] = try usage.view.buildParts(alloc, entry, period, now, available);
+        built += 1;
+    }
+    var snapshot: usage.Snapshot = .{
+        .arena = std.heap.ArenaAllocator.init(alloc),
+        .views = views,
+        .status = .{ .failed = .server },
+        .label = "",
+        .now_ms = now,
+    };
+    views_owned = false;
+    defer snapshot.deinit();
+
+    const contract: UsageSnapshot = .{ .snapshot = &snapshot, .period = .month };
+    const text = try contract.render(alloc, .text);
+    defer alloc.free(text);
+    try std.testing.expect(std.mem.startsWith(u8, text, "Usage (month, UTC) from AI Gateway\nRefresh failed:"));
+    try std.testing.expect(std.mem.find(u8, text, ", updated ") == null);
+    try std.testing.expect(std.mem.find(u8, text, "Spend         $0.0000\n") != null);
+
+    const json = try contract.render(alloc, .json);
+    defer alloc.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+    try std.testing.expectEqualStrings("month", root.get("period").?.string);
+    try std.testing.expectEqualStrings("failed", root.get("status").?.string);
+    try std.testing.expect(root.get("fetched_at_ms").? == .null);
+    try std.testing.expectEqual(@as(usize, 0), root.get("models").?.array.items.len);
+}
+
+test "ModListSnapshot, ModShowSnapshot, and ModInstallPreviewSnapshot render terminal-safe text and json" {
+    const alloc = std.testing.allocator;
+    const empty_text = try (ModListSnapshot{ .mods = &.{} }).render(alloc, .text);
+    defer alloc.free(empty_text);
+    try std.testing.expectEqualStrings("No mods installed. Add one with: fx mod add <folder|url>\n", empty_text);
+
+    const entries = [_]ModEntrySnapshot{.{
+        .name = "glm",
+        .version = "1.0.0",
+        .status = "on",
+        .on = true,
+        .source = "https://example.com/glm",
+        .commit = "0123456789abcdef0123456789abcdef01234567",
+        .path = "/tmp/.fx/mods/glm",
+    }};
+    const list_json = try (ModListSnapshot{ .mods = &entries }).render(alloc, .json);
+    defer alloc.free(list_json);
+    try std.testing.expect(std.mem.find(u8, list_json, "\"kind\":\"mod_list\"") != null);
+    try std.testing.expect(std.mem.find(u8, list_json, "\"count\":1") != null);
+    try std.testing.expect(std.mem.find(u8, list_json, "\"status\":\"on\"") != null);
+
+    const cmd = [_][]const u8{ "/tmp/.fx/mods/glm/bin/auth\x1b[31m", "--ok" };
+    const sends = [_]ModProviderSend{.{ .env = "GLM_TEAM", .header = "X-Team" }};
+    const providers = [_]ModProviderView{.{
+        .name = "glm",
+        .protocol = "openai-chat-completions",
+        .base_url = "https://example.com/v1",
+        .command = &cmd,
+        .sends = &sends,
+    }};
+    const preview = try (ModInstallPreviewSnapshot{
+        .name = "glm",
+        .version = "1.0.0",
+        .description = "Coding plan",
+        .source = "/tmp/glm",
+        .providers = &providers,
+    }).renderText(alloc);
+    defer alloc.free(preview);
+    try std.testing.expect(std.mem.findScalar(u8, preview, '\x1b') == null);
+    try std.testing.expect(std.mem.find(u8, preview, "Coding plan") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "runs /tmp/.fx/mods/glm/bin/auth\\x1b[31m --ok") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "sends $GLM_TEAM in header X-Team\n") != null);
+
+    const show_json = try (ModShowSnapshot{
+        .name = "glm",
+        .version = "1.0.0",
+        .status = "on",
+        .on = true,
+        .description = "Coding plan",
+        .source = "/tmp/glm",
+        .path = "/tmp/.fx/mods/glm",
+        .providers = &providers,
+        .assets = .{
+            .skills = &.{"review"},
+            .profiles = &.{.{ .name = "helper", .permission_mode_ignored = true }},
+            .themes = &.{"nord"},
+        },
+    }).render(alloc, .json);
+    defer alloc.free(show_json);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"kind\":\"mod_show\"") != null);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"providers\":[{") != null);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"sends\":[{\"env\":\"GLM_TEAM\",\"header\":\"X-Team\"}]") != null);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"skills\":[\"review\"]") != null);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"profiles\":[{\"name\":\"helper\",\"permission_mode_ignored\":true}]") != null);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"themes\":[\"nord\"]") != null);
+
+    var many_skills: [max_mod_preview_assets + 2][]const u8 = undefined;
+    for (&many_skills) |*slot| slot.* = "skill";
+    const bounded_preview = try (ModInstallPreviewSnapshot{
+        .name = "glm",
+        .version = "1.0.0",
+        .source = "/tmp/glm",
+        .assets = .{
+            .skills = &many_skills,
+            .profiles = &.{.{ .name = "helper", .permission_mode_ignored = true }},
+            .themes = &.{"nord"},
+        },
+    }).renderText(alloc);
+    defer alloc.free(bounded_preview);
+    try std.testing.expect(std.mem.find(u8, bounded_preview, "skills       34\n") != null);
+    try std.testing.expect(std.mem.find(u8, bounded_preview, "and 2 more\n") != null);
+    try std.testing.expect(std.mem.find(u8, bounded_preview, "helper  (fx ignores its permission_mode)\n") != null);
+    try std.testing.expect(std.mem.find(u8, bounded_preview, "themes       1\n") != null);
+}
+
+test "ModAssetsView counts the entries past the listed ones in text and json" {
+    const alloc = std.testing.allocator;
+    var many_skills: [max_mod_preview_assets + 2][]const u8 = undefined;
+    for (&many_skills) |*slot| slot.* = "skill";
+    const preview = try (ModInstallPreviewSnapshot{
+        .name = "glm",
+        .version = "1.0.0",
+        .source = "/tmp/glm",
+        .assets = .{ .skills = &many_skills, .skills_more = 3 },
+    }).renderText(alloc);
+    defer alloc.free(preview);
+    try std.testing.expect(std.mem.find(u8, preview, "  skills       37\n") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "    and 5 more\n") != null);
+
+    const json = try (ModShowSnapshot{
+        .name = "glm",
+        .status = "on",
+        .on = true,
+        .assets = .{ .skills = &many_skills, .skills_more = 3, .profiles_more = 0, .themes_more = 2 },
+    }).render(alloc, .json);
+    defer alloc.free(json);
+    try std.testing.expect(std.mem.find(u8, json, "\"skills_more_count\":3") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"profiles_more_count\":0") != null);
+    try std.testing.expect(std.mem.find(u8, json, "\"themes_more_count\":2") != null);
+}
+
+test "ModAssetsView lists mod MCP servers after the other assets, in text and json" {
+    const alloc = std.testing.allocator;
+    const no_servers_text = try (ModInstallPreviewSnapshot{ .name = "glm", .version = "1.0.0", .source = "/tmp/glm" }).renderText(alloc);
+    defer alloc.free(no_servers_text);
+    try std.testing.expect(std.mem.find(u8, no_servers_text, "mcp") == null);
+
+    const args = [_][]const u8{"--stdio"};
+    const variables = [_][]const u8{"GLM_TOKEN"};
+    const headers = [_]ModMcpHeader{ .{ .name = "X-Static" }, .{ .name = "X-Team", .env = "GLM_TEAM" } };
+    const servers = [_]ModMcpView{
+        .{ .name = "glm-tools", .transport = "stdio", .command = "bin/glm\x1b[31m", .args = &args, .variables = &variables },
+        .{ .name = "remote", .transport = "http", .url = "https://mcp.example.com/mcp", .headers = &headers },
+    };
+    const preview = try (ModInstallPreviewSnapshot{
+        .name = "glm",
+        .version = "1.0.0",
+        .source = "/tmp/glm",
+        .assets = .{ .skills = &.{"review"}, .mcp = &servers },
+    }).renderText(alloc);
+    defer alloc.free(preview);
+    try std.testing.expect(std.mem.findScalar(u8, preview, '\x1b') == null);
+    try std.testing.expect(std.mem.find(u8, preview, "  mcp          2\n") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "    glm-tools  stdio  bin/glm\\x1b[31m --stdio\n      uses $GLM_TOKEN\n") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "    remote  http  https://mcp.example.com/mcp\n      header X-Static\n      header X-Team from $GLM_TEAM\n") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "  skills       1\n") != null);
+    try std.testing.expect(std.mem.find(u8, preview, "review\n  mcp") != null);
+
+    const remote_only = [_]ModMcpView{servers[1]};
+    const show_json = try (ModShowSnapshot{
+        .name = "glm",
+        .status = "on",
+        .on = true,
+        .assets = .{ .mcp = &remote_only },
+    }).render(alloc, .json);
+    defer alloc.free(show_json);
+    try std.testing.expect(std.mem.find(u8, show_json, "\"mcp\":[{\"name\":\"remote\",\"transport\":\"http\",\"command\":null,\"args\":[],\"url\":\"https://mcp.example.com/mcp\",\"variables\":[],\"headers\":[{\"name\":\"X-Static\",\"env\":null},{\"name\":\"X-Team\",\"env\":\"GLM_TEAM\"}]}]") != null);
 }

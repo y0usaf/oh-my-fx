@@ -1,10 +1,4 @@
 #!/usr/bin/env bun
-/**
- * Runs the eval suite once per model in EVAL_MODELS.
- *
- *   bun run tests/evals/run-matrix.ts           # all models
- *   bun run tests/evals/run-matrix.ts grok      # fuzzy-filter to matching models
- */
 import { spawn } from "node:child_process";
 import { EVAL_MODELS } from "./eval-helpers";
 

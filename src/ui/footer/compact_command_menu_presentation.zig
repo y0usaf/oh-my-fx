@@ -5,9 +5,7 @@ const text_utils = @import("../../core/shared/text_utils.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
 const workspace_menu = @import("../../core/workspace/workspace_menu.zig");
 const render_input = @import("render_input.zig");
-const usage_presentation = @import("usage_presentation.zig");
-
-pub const usageVisibleModelItems = usage_presentation.visibleModelItems;
+const info_panel_presentation = @import("info_panel_presentation.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
 
@@ -16,7 +14,6 @@ const CompactCommandMenuProjection = render_input.CompactCommandMenuProjection;
 
 const column_gap: usize = 4;
 const workspace_pinned_rows = 5;
-/// Title row plus the blank row above the first toggle choice.
 const settings_row_offset: usize = 2;
 
 const ChoiceView = struct {
@@ -27,14 +24,20 @@ const ChoiceView = struct {
 };
 
 pub fn desiredRowCount(projection: CompactCommandMenuProjection, width: u16) u16 {
-    _ = width;
     const count: usize = switch (projection) {
         .statusline => settings_row_offset + settings_catalog.statuslineChoiceCount(),
-        .usage => |usage| usage_presentation.desiredRowCount(usage),
+        .info_panel => |panel| info_panel_presentation.desiredRowCount(panel, width),
         .workspace => |workspace| workspace_pinned_rows +
             workspace_menu.State.rowCount(workspace.entries),
     };
     return std.math.cast(u16, count) orelse std.math.maxInt(u16);
+}
+
+pub fn footerRowCount(projection: CompactCommandMenuProjection, width: u16, terminal_rows: u16) u16 {
+    return switch (projection) {
+        .info_panel => |panel| info_panel_presentation.footerRows(panel, width, terminal_rows),
+        else => @min(desiredRowCount(projection, width), terminal_rows -| 3),
+    };
 }
 
 pub noinline fn composeCompactCommandMenuRow(
@@ -48,7 +51,7 @@ pub noinline fn composeCompactCommandMenuRow(
     if (width == 0 or row_index >= visible_rows) return empty;
     return switch (projection) {
         .statusline => composeSettingsRow(alloc, projection, row_index, visible_rows, width),
-        .usage => |usage| usage_presentation.composeRow(alloc, usage, row_index, visible_rows, width),
+        .info_panel => |panel| info_panel_presentation.composeRow(alloc, panel, row_index, visible_rows, width),
         .workspace => |workspace| composeWorkspaceRow(alloc, workspace, row_index, visible_rows, width),
     };
 }
@@ -63,7 +66,7 @@ fn composeSettingsRow(
     const empty: std.ArrayList(u8) = .empty;
     const statusline = switch (projection) {
         .statusline => |value| value,
-        .usage, .workspace => return empty,
+        .info_panel, .workspace => return empty,
     };
     const choice_count = settings_catalog.statuslineChoiceCount();
     if (choice_count == 0) return empty;
@@ -103,7 +106,7 @@ fn choiceView(projection: CompactCommandMenuProjection, choice_index: usize) ?Ch
                 .selected = choice_index == statusline.selected_index % settings_catalog.statuslineChoiceCount(),
             };
         },
-        .usage, .workspace => null,
+        .info_panel, .workspace => null,
     };
 }
 
@@ -455,7 +458,6 @@ test "compact status line menu renders toggled items without choose copy" {
         },
     } };
 
-    // Every catalog choice must be reachable as a rendered row.
     const rows = desiredRowCount(projection, 80);
     try std.testing.expectEqual(
         @as(u16, @intCast(settings_row_offset + settings_catalog.statuslineChoiceCount())),

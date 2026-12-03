@@ -6,8 +6,6 @@ const pathing = @import("pathing.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_additional_directories: usize = 16;
-/// Returns an owned identity for an existing directory. The caller frees it
-/// with the allocator passed here.
 pub fn addDirectoryIdentityAlloc(
     alloc: Allocator,
     primary_directory: []const u8,
@@ -16,9 +14,6 @@ pub fn addDirectoryIdentityAlloc(
     return canonicalExistingDirectory(alloc, primary_directory, input_path);
 }
 
-/// Returns an owned identity for a stored directory. Existing directories use
-/// their real path; unavailable directories use their normalized absolute path.
-/// The caller frees it with the allocator passed here.
 pub fn storedDirectoryIdentityAlloc(
     alloc: Allocator,
     primary_directory: []const u8,
@@ -61,6 +56,10 @@ pub const AccessScope = struct {
 
     pub fn primaryOnly(primary_directory: []const u8) AccessScope {
         return .{ .primary_directory = primary_directory, .additional_directories = &.{} };
+    }
+
+    pub fn primaryDirectoryOf(scope: ?AccessScope, workspace_root: []const u8) []const u8 {
+        return (scope orelse primaryOnly(workspace_root)).primary_directory;
     }
 
     pub fn additionalRootForPath(self: AccessScope, absolute_path: []const u8) ?[]const u8 {
@@ -296,8 +295,6 @@ pub const WorkspaceAccess = struct {
         return replacement;
     }
 
-    /// Returns an owned slice and owned paths. The caller frees every path and
-    /// then the slice with the allocator passed here.
     pub fn savedDirectoriesAlloc(self: *const WorkspaceAccess, alloc: Allocator) Allocator.Error![][]u8 {
         var paths: std.ArrayList([]u8) = .empty;
         errdefer {
@@ -311,8 +308,6 @@ pub const WorkspaceAccess = struct {
         return paths.toOwnedSlice(alloc);
     }
 
-    /// Returns owned source spellings in durable order. The caller frees every
-    /// path and then the slice with the allocator passed here.
     pub fn savedSourcePathsAlloc(self: *const WorkspaceAccess, alloc: Allocator) Allocator.Error![][]u8 {
         var paths: std.ArrayList([]u8) = .empty;
         errdefer {

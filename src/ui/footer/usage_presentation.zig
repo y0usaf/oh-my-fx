@@ -1,21 +1,19 @@
-//! Draws the `/usage` dashboard from a `usage.Snapshot`, one row at a time,
-//! the way `df` prints: lowercase headers (table name bold, column labels
-//! dim), numbers right-aligned under them, and the current model in bold
-//! behind a `❯`. No color, in any theme. Tables are as wide as their content, never stretched
-//! to the terminal; narrow terminals drop columns before clipping names.
-
 const std = @import("std");
 const usage = @import("../../usage/usage.zig");
+const usage_menu = @import("../../core/session/usage_menu.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const list_window = @import("../../core/shared/list_window.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const row_text = @import("row_text.zig");
 const ui_render = @import("../render.zig");
+
+pub const no_matching_models_text = "No matching models";
+const no_matching_products_text = "No matching products";
 
 const Allocator = std.mem.Allocator;
 const ModelRow = usage.report.ModelRow;
 const Period = usage.Period;
 
-/// Most model rows on screen at once; the window scrolls over the rest.
 pub const max_model_rows: usize = 10;
 
 pub const Projection = struct {
@@ -23,15 +21,14 @@ pub const Projection = struct {
     period: Period = .month,
     selected_model: usize = 0,
     model_window_start: usize = 0,
-    /// The selected model's detail screen instead of the tables.
     detail: bool = false,
+    query: []const u8 = "",
     snapshot: ?*const usage.Snapshot = null,
 };
 
 const Line = union(enum) {
     heading,
     blank,
-    /// One line of guidance when there is nothing to tabulate.
     message,
     period_header,
     period_row: Period,
@@ -39,7 +36,6 @@ const Line = union(enum) {
     budget_row,
     model_header,
     model_row: usize,
-    /// The models below the window, summed; carries the first one's index.
     more_row: usize,
     no_models,
     detail_period_header,
@@ -51,13 +47,10 @@ const Line = union(enum) {
     codex_plan_header,
     codex_plan_row,
     codex_limit_header,
-    /// One window of one limit, in `codexWindows` order.
     codex_limit_row: usize,
     codex_tokens_header,
     codex_tokens_row: CodexSpan,
     codex_model_header,
-    /// One of the model list's reserved rows: a model, the "N more" row, the
-    /// empty message, or padding that keeps the tables below in place.
     codex_model_line: usize,
     codex_where_header,
     codex_where_row,
@@ -65,23 +58,33 @@ const Line = union(enum) {
     codex_record_row,
     codex_habits_header,
     codex_habits_row,
-    /// A team's usage page, or no billing data, in the limit table's place.
     grok_note,
     grok_limit_header,
     grok_limit_row,
     grok_product_header,
     grok_product_row: usize,
+    grok_no_products,
     grok_plan_header,
     grok_plan_row,
 };
 
 const max_lines = 40;
 
-// ---------------------------------------------------------------- layout
-
-fn listedModels(p: Projection) []const ModelRow {
+fn rawModels(p: Projection) []const ModelRow {
     const s = p.snapshot orelse return &.{};
     return s.of(p.period).models;
+}
+
+fn modelFilter(p: Projection) usage_menu.NameFilter {
+    return usage_menu.modelFilter(rawModels(p), p.query);
+}
+
+fn listedModelCount(p: Projection) usize {
+    return usage_menu.filterCount(modelFilter(p));
+}
+
+fn clampedSelectedModel(p: Projection, count: usize) usize {
+    return if (count == 0) 0 else @min(p.selected_model, count - 1);
 }
 
 fn hasBudget(p: Projection) bool {
@@ -89,7 +92,6 @@ fn hasBudget(p: Projection) bool {
     return s.budget() != null;
 }
 
-/// Nothing to tabulate: not signed in, or nothing cached yet.
 fn messageOnly(p: Projection) bool {
     const s = p.snapshot orelse return true;
     if (s.status == .unavailable) return true;
@@ -99,40 +101,31 @@ fn messageOnly(p: Projection) bool {
     return s.status != .ready;
 }
 
-/// A ChatGPT plan through Codex: limits instead of spend.
 pub fn isCodex(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return s.scope == .codex;
 }
 
-/// A Grok plan: its allowance and credits instead of spend.
 pub fn isGrok(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return s.scope == .grok;
 }
 
-/// A provider's plan (Codex, Grok) rather than AI Gateway spend: nothing to
-/// select or open.
 pub fn isPlan(p: Projection) bool {
     return isCodex(p) or isGrok(p);
 }
 
-/// The service the numbers come from, for messages.
 fn serviceName(p: Projection) []const u8 {
     if (isCodex(p)) return "ChatGPT";
     if (isGrok(p)) return "Grok";
     return "AI Gateway";
 }
 
-/// Whether there are tables to move around in; otherwise only Esc applies.
 pub fn showsTables(p: Projection) bool {
     return !messageOnly(p);
 }
 
-/// Rows of the main view above the model rows.
 fn tableRows(p: Projection) usize {
-    // heading, blank, period header + 3 rows, blank, [budget header + row,
-    // blank], model header.
     return 2 + 4 + 1 + (if (hasBudget(p)) @as(usize, 3) else 0) + 1;
 }
 
@@ -143,16 +136,14 @@ pub fn desiredRowCount(p: Projection) usize {
     if (isCodex(p)) return codexRows(p, codexSections(p, max_lines));
     if (isGrok(p)) return grokRows(grokSections(p, max_lines));
     if (p.detail) return detail_rows;
-    const models = listedModels(p).len;
+    const models = listedModelCount(p);
     if (models == 0) return tableRows(p) + 1;
     return tableRows(p) + @min(models, max_model_rows) + @intFromBool(models > max_model_rows);
 }
 
-/// How many model rows fit when the dashboard gets `visible_rows`, keeping
-/// one row for the "N more" line when not every model fits.
 pub fn visibleModelItems(p: Projection, visible_rows: u16) usize {
     if (isCodex(p)) return codexModelWindow(p, visible_rows).items;
-    const models = listedModels(p).len;
+    const models = listedModelCount(p);
     const area = @as(usize, visible_rows) -| tableRows(p);
     if (models <= @min(area, max_model_rows)) return @max(models, 1);
     return @max(@min(area -| 1, max_model_rows), 1);
@@ -226,6 +217,10 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
             push(buf, &n, .grok_product_header);
             for (0..sections.products) |i| push(buf, &n, .{ .grok_product_row = i });
             push(buf, &n, .blank);
+        } else if (sections.no_products) {
+            push(buf, &n, .grok_product_header);
+            push(buf, &n, .grok_no_products);
+            push(buf, &n, .blank);
         }
         push(buf, &n, .grok_plan_header);
         push(buf, &n, .grok_plan_row);
@@ -251,13 +246,19 @@ fn layout(p: Projection, visible_rows: usize, buf: *[max_lines]Line) []const Lin
         push(buf, &n, .blank);
     }
     push(buf, &n, .model_header);
-    const models = listedModels(p).len;
+    const models = listedModelCount(p);
     if (models == 0) {
         push(buf, &n, .no_models);
         return buf[0..n];
     }
     const visible = visibleModelItems(p, @intCast(@min(visible_rows, std.math.maxInt(u16))));
-    const start = @min(p.model_window_start, models -| visible);
+    const selected = clampedSelectedModel(p, models);
+    const start = list_window.updateEdgeStart(
+        p.model_window_start,
+        models,
+        selected,
+        @intCast(@min(visible, std.math.maxInt(u16))),
+    );
     const end = @min(start + visible, models);
     for (start..end) |index| push(buf, &n, .{ .model_row = index });
     if (end < models) push(buf, &n, .{ .more_row = end });
@@ -280,7 +281,13 @@ pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows:
         .model_header => composeModelHeader(alloc, p, limit),
         .model_row => |index| composeModelRow(alloc, p, index, limit),
         .more_row => |first| composeMoreRow(alloc, p, first, limit),
-        .no_models => row_text.composeTextRow(alloc, noModelsText(p.period), width, ui_render.dim_style, 2),
+        .no_models => row_text.composeTextRow(
+            alloc,
+            if (rawModels(p).len > 0) no_matching_models_text else noModelsRowText(p),
+            width,
+            ui_render.dim_style,
+            2,
+        ),
         .detail_period_header => composeCells(alloc, &detail_period_header, .header, "", limit),
         .detail_period_row => |period| composeDetailPeriodRow(alloc, p, period, limit),
         .tokens_header => composeCells(alloc, if (limit >= wideTokensWidth()) &tokens_header_wide else &tokens_header_narrow, .header, "", limit),
@@ -306,12 +313,11 @@ pub fn composeRow(alloc: Allocator, p: Projection, row_index: u16, visible_rows:
         .grok_limit_row => composeGrokLimitRow(alloc, p, limit),
         .grok_product_header => composeGrokProductHeader(alloc, p, limit),
         .grok_product_row => |index| composeGrokProductRow(alloc, p, index, limit),
+        .grok_no_products => row_text.composeTextRow(alloc, no_matching_products_text, width, ui_render.dim_style, 2),
         .grok_plan_header => composeGrokPlanHeader(alloc, p, limit),
         .grok_plan_row => composeGrokPlanRow(alloc, p, limit),
     };
 }
-
-// ----------------------------------------------------------------- cells
 
 const Cell = struct {
     text: []const u8,
@@ -320,17 +326,11 @@ const Cell = struct {
 };
 
 const Kind = enum {
-    /// A table's header row: the first cell (the table name) bold, the
-    /// column labels dim.
     header,
-    /// More column labels on the same header row: all dim.
     header_labels,
     data,
 };
 
-/// Appends `cells` padded to their widths, stopping before a cell that would
-/// pass `limit` columns. Headers style the first cell bold and the rest dim;
-/// data rows use `row_style` throughout.
 fn composeCells(alloc: Allocator, cells: []const Cell, kind: Kind, row_style: []const u8, limit: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
@@ -360,10 +360,6 @@ fn appendCells(alloc: Allocator, row: *std.ArrayList(u8), cells: []const Cell, k
     return used;
 }
 
-/// Model names and labels come from the network and the credential: keep
-/// them on one line, and show `?` for anything fx would escape on a terminal
-/// (control bytes, C1 controls, bidi and zero-width characters, invalid
-/// UTF-8). Cuts only between characters, so `buf` always holds whole ones.
 fn safeText(buf: []u8, text: []const u8) []const u8 {
     var in: usize = 0;
     var out: usize = 0;
@@ -381,42 +377,189 @@ fn safeText(buf: []u8, text: []const u8) []const u8 {
     return buf[0..out];
 }
 
-// ---------------------------------------------------------------- heading
+fn headingShowsCatalogTabs(p: Projection) bool {
+    if (messageOnly(p) or p.detail) return false;
+    if (isCodex(p)) return codexHasPeriods(p);
+    return !isGrok(p);
+}
 
-/// `usage: <who>` on the left; the status ("updated 2m ago", "updating…",
-/// a failure) in the right corner. A narrow terminal shortens the left part
-/// first and drops the status only when even a short name would not fit.
+fn headingListCount(p: Projection) ?usize {
+    if (messageOnly(p) or p.detail) return null;
+    if (isCodex(p)) {
+        if (!codexHasPeriods(p)) return null;
+        return usage_menu.codexModelCount(p.snapshot.?, p.period, p.query);
+    }
+    if (isGrok(p)) {
+        const u = grokUsage(p) orelse return null;
+        if (grokTeamUrl(u) != null or !u.hasBilling() or u.products.len == 0) return null;
+        return usage_menu.filterCount(usage_menu.grokProductFilter(u.products, p.query));
+    }
+    return listedModelCount(p);
+}
+
+fn appendStyled(alloc: Allocator, row: *std.ArrayList(u8), style: []const u8, text: []const u8) !void {
+    try row.appendSlice(alloc, style);
+    try row.appendSlice(alloc, text);
+    try row.appendSlice(alloc, ui_render.reset_style);
+}
+
+fn appendHeadingTabs(alloc: Allocator, row: *std.ArrayList(u8), active_period: Period, compact_only: bool) !void {
+    for (Period.all) |period| {
+        const active = period == active_period;
+        if (compact_only and !active) continue;
+        const style = if (active) ui_render.selected_completion_style else ui_render.dim_style;
+        try row.appendSlice(alloc, "  ");
+        try row.appendSlice(alloc, style);
+        if (active) try row.append(alloc, '[');
+        try row.appendSlice(alloc, period.label());
+        if (active) try row.append(alloc, ']');
+        try row.appendSlice(alloc, ui_render.reset_style);
+    }
+}
+
+fn appendHeadingStatus(alloc: Allocator, row: *std.ArrayList(u8), p: Projection, status: []const u8) !void {
+    const failed = if (p.snapshot) |snap| snap.status == .failed else false;
+    if (failed) {
+        try row.appendSlice(alloc, status);
+    } else {
+        try appendStyled(alloc, row, ui_render.dim_style, status);
+    }
+}
+
+const HeadingRightPlan = struct {
+    account_room: usize = 0,
+    show_status: bool = false,
+};
+
+fn tryFitHeadingRight(left_width: usize, account_width: usize, status_width: usize, limit: usize) ?HeadingRightPlan {
+    if (left_width > limit) return null;
+    const show_status = status_width > 0;
+    const status_gap: usize = if (show_status) 3 + status_width else 0;
+    if (account_width > 0) {
+        const full_needed = left_width + 2 + account_width + status_gap;
+        if (full_needed <= limit) {
+            return .{ .account_room = account_width, .show_status = show_status };
+        }
+        const min_needed = left_width + 2 + status_gap;
+        if (limit > min_needed) {
+            const room = limit - min_needed;
+            if (room >= @min(account_width, 8)) {
+                return .{ .account_room = room, .show_status = show_status };
+            }
+        }
+    }
+    if (left_width + (if (show_status) 2 + status_width else 0) <= limit) {
+        return .{ .show_status = show_status };
+    }
+    return null;
+}
+
+fn appendHeadingLeft(alloc: Allocator, out: *std.ArrayList(u8), title: []const u8, show_tabs: bool, period: Period, compact_only: bool) !void {
+    try appendStyled(alloc, out, ui_render.selected_completion_style, title);
+    if (show_tabs) try appendHeadingTabs(alloc, out, period, compact_only);
+}
+
+fn headingLeftWidth(title: []const u8, show_tabs: bool, active_period: Period, compact_only: bool) usize {
+    var width = title.len;
+    if (!show_tabs) return width;
+    for (Period.all) |period| {
+        const active = period == active_period;
+        if (compact_only and !active) continue;
+        width += 2 + period.label().len + if (active) @as(usize, 2) else 0;
+    }
+    return width;
+}
+
 fn composeHeading(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
-    var left_buf: [320]u8 = undefined;
-    const left = headingLeft(&left_buf, p);
     var status_buf: [96]u8 = undefined;
     const status = headingStatus(&status_buf, p);
-    const prefix_width: usize = "usage: ".len;
-    const min_left: usize = 12;
     const status_width = display_width.visibleWidth(status);
+
+    if (headingListCount(p)) |count| {
+        const show_tabs = headingShowsCatalogTabs(p);
+        var account_buf: [256]u8 = undefined;
+        const account = headingSourceText(&account_buf, p);
+        const account_width = display_width.visibleWidth(account);
+
+        var title_buf: [32]u8 = undefined;
+        const title = std.mem.print(&title_buf, "Usage {d}", .{count}) catch "Usage";
+
+        var chosen_compact = false;
+        var left_width: usize = 0;
+        var right_plan: ?HeadingRightPlan = null;
+
+        for ([_]bool{ false, true }) |compact_only| {
+            if (compact_only and !show_tabs) break;
+            chosen_compact = compact_only;
+            left_width = headingLeftWidth(title, show_tabs, p.period, compact_only);
+            if (tryFitHeadingRight(left_width, account_width, status_width, limit)) |plan| {
+                right_plan = plan;
+                break;
+            }
+        }
+        if (right_plan == null and left_width <= limit) {
+            right_plan = .{};
+        }
+
+        if (right_plan) |plan| {
+            try appendHeadingLeft(alloc, &row, title, show_tabs, p.period, chosen_compact);
+            const shown_account = if (plan.account_room > 0) @min(account_width, plan.account_room) else 0;
+            const sep_width: usize = if (plan.account_room > 0 and plan.show_status) 3 else 0;
+            const right_width = shown_account + sep_width + (if (plan.show_status) status_width else 0);
+            if (right_width > 0) {
+                try row.appendNTimes(alloc, ' ', limit - left_width - right_width);
+                if (plan.account_room > 0) {
+                    try row.appendSlice(alloc, ui_render.dim_style);
+                    try row_text.appendSingleLineEllipsized(alloc, &row, account, plan.account_room);
+                    if (plan.show_status) try row.appendSlice(alloc, " · ");
+                    try row.appendSlice(alloc, ui_render.reset_style);
+                }
+                if (plan.show_status) {
+                    try appendHeadingStatus(alloc, &row, p, status);
+                }
+            }
+            return row;
+        }
+        return row_text.composeTextRow(alloc, title, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.selected_completion_style, 0);
+    }
+
+    var left_buf: [320]u8 = undefined;
+    const left = headingLeft(&left_buf, p);
+    const prefix_width: usize = "Usage: ".len;
+    const min_left: usize = 12;
     const show_status = status_width > 0 and prefix_width + min_left + 2 + status_width <= limit;
     const left_room = if (show_status) limit - prefix_width - 2 - status_width else limit -| prefix_width;
 
-    try row.print(alloc, "{s}usage:{s} ", .{ ui_render.bold_style, ui_render.reset_style });
+    try appendStyled(alloc, &row, ui_render.selected_completion_style, "Usage:");
+    try row.append(alloc, ' ');
     const left_start = row.items.len;
-    try row_text.appendSingleLineMiddleEllipsized(alloc, &row, left, left_room);
+    if (p.detail) {
+        try row_text.appendSingleLineMiddleEllipsized(alloc, &row, left, left_room);
+    } else {
+        try row_text.appendSingleLineEllipsized(alloc, &row, left, left_room);
+    }
     if (show_status) {
         const used = prefix_width + display_width.visibleWidth(row.items[left_start..]);
         try row.appendNTimes(alloc, ' ', limit - used - status_width);
-        // A failure reads in normal weight; routine freshness stays dim.
-        const failed = if (p.snapshot) |snap| snap.status == .failed else false;
-        if (failed) {
-            try row.appendSlice(alloc, status);
-        } else {
-            try row.print(alloc, "{s}{s}{s}", .{ ui_render.dim_style, status, ui_render.reset_style });
-        }
+        try appendHeadingStatus(alloc, &row, p, status);
     }
     return row;
 }
 
-/// Whose numbers these are, or on a detail screen which model.
+fn headingSourceText(buf: []u8, p: Projection) []const u8 {
+    const s = p.snapshot orelse return "AI Gateway";
+    if (s.label.len == 0) return "AI Gateway";
+    if (codexProfile(p)) |profile| if (profile.name) |name| {
+        var label_buf: [128]u8 = undefined;
+        var name_buf: [64]u8 = undefined;
+        const label = safeText(&label_buf, s.label);
+        return std.mem.print(buf, "{s}, {s}", .{ label, safeText(&name_buf, name) }) catch safeText(buf, s.label);
+    };
+    return safeText(buf, s.label);
+}
+
 fn headingLeft(buf: []u8, p: Projection) []const u8 {
     const s = p.snapshot orelse return "AI Gateway";
     if (s.status == .unavailable) return switch (s.status.unavailable) {
@@ -426,21 +569,17 @@ fn headingLeft(buf: []u8, p: Projection) []const u8 {
         .refresh_needed => "the sign-in needs a refresh",
     };
     if (p.detail) {
-        const models = listedModels(p);
-        if (p.selected_model < models.len) {
+        const models = rawModels(p);
+        const filter = modelFilter(p);
+        const count = usage_menu.filterCount(filter);
+        const selected = clampedSelectedModel(p, count);
+        if (usage_menu.filterAt(filter, selected)) |raw_index| {
             var name_buf: [256]u8 = undefined;
-            const name = safeText(&name_buf, models[p.selected_model].model);
-            return std.mem.print(buf, "{s}, model {d} of {d}", .{ name, p.selected_model + 1, models.len }) catch name;
+            const name = safeText(&name_buf, models[raw_index].model);
+            return std.mem.print(buf, "{s}, model {d} of {d}", .{ name, selected + 1, count }) catch name;
         }
     }
-    if (s.label.len == 0) return "AI Gateway";
-    if (codexProfile(p)) |profile| if (profile.name) |name| {
-        var label_buf: [128]u8 = undefined;
-        var name_buf: [64]u8 = undefined;
-        const label = safeText(&label_buf, s.label);
-        return std.mem.print(buf, "{s}, {s}", .{ label, safeText(&name_buf, name) }) catch safeText(buf, s.label);
-    };
-    return safeText(buf, s.label);
+    return headingSourceText(buf, p);
 }
 
 fn headingStatus(buf: []u8, p: Projection) []const u8 {
@@ -462,7 +601,6 @@ fn headingStatus(buf: []u8, p: Projection) []const u8 {
     };
 }
 
-/// `just now`, `2m ago`, `3h ago`, `2d ago`.
 fn agoText(buf: []u8, elapsed_ms: i64) []const u8 {
     const minutes = @divFloor(@max(elapsed_ms, 0), std.time.ms_per_min);
     if (minutes < 1) return "just now";
@@ -496,11 +634,33 @@ fn composeMessage(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(
                 .refresh_needed => "(send a message to renew it, then reopen /usage)",
             },
             .fetching => std.mem.print(&fetching_buf, "fetching usage from {s}", .{serviceName(p)}) catch "fetching usage",
-            .failed => "(press r to retry)",
+            .failed => "(press ctrl+r to retry)",
             .ready => "no usage yet",
         };
     };
     return row_text.composeTextRow(alloc, text, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.dim_style, 2);
+}
+
+fn periodHasData(p: Projection, period: Period) bool {
+    const s = p.snapshot orelse return false;
+    return !s.of(period).empty();
+}
+
+fn noModelsRowText(p: Projection) []const u8 {
+    if (!periodHasData(p, p.period)) {
+        const s = p.snapshot.?;
+        if (s.status == .fetching) return switch (p.period) {
+            .today => "fetching today's usage…",
+            .days_7 => "fetching 7d usage…",
+            .month => "fetching month usage…",
+        };
+        return switch (p.period) {
+            .today => "today's usage unavailable",
+            .days_7 => "7d usage unavailable",
+            .month => "month usage unavailable",
+        };
+    }
+    return noModelsText(p.period);
 }
 
 fn noModelsText(period: Period) []const u8 {
@@ -511,8 +671,6 @@ fn noModelsText(period: Period) []const u8 {
     };
 }
 
-// ---------------------------------------------------------------- period
-
 const period_header = [_]Cell{
     .{ .text = "period", .width = 8, .left = true },
     .{ .text = "spent", .width = 11 },
@@ -521,20 +679,19 @@ const period_header = [_]Cell{
 };
 
 fn composePeriodRow(alloc: Allocator, p: Projection, period: Period, limit: usize) !std.ArrayList(u8) {
+    const ready = periodHasData(p, period);
     const t = p.snapshot.?.of(period).totals;
     var spent: [32]u8 = undefined;
     var requests: [32]u8 = undefined;
     var tokens: [16]u8 = undefined;
     const cells = [_]Cell{
         .{ .text = period.label(), .width = 8, .left = true },
-        .{ .text = money(&spent, t.total_cost), .width = 11 },
-        .{ .text = grouped(&requests, t.request_count), .width = 10 },
-        .{ .text = compact(&tokens, t.totalTokens()), .width = 8 },
+        .{ .text = if (ready) money(&spent, t.total_cost) else "-", .width = 11 },
+        .{ .text = if (ready) grouped(&requests, t.request_count) else "-", .width = 10 },
+        .{ .text = if (ready) compact(&tokens, t.totalTokens()) else "-", .width = 8 },
     };
     return composeCells(alloc, &cells, .data, "", limit);
 }
-
-// ---------------------------------------------------------------- budget
 
 const BudgetColumns = enum { full, no_resets, small };
 
@@ -594,14 +751,11 @@ fn composeBudgetRow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayLis
     };
 }
 
-/// `nov 1`.
 fn shortDay(buf: []u8, day: i64) []const u8 {
     const months = [_][]const u8{ "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec" };
     const md = usage.report.monthDay(day);
     return std.mem.print(buf, "{s} {d}", .{ months[md.month - 1], md.day }) catch "";
 }
-
-// ----------------------------------------------------------------- models
 
 const ModelColumns = enum { full, no_share, small };
 
@@ -620,23 +774,15 @@ fn modelColumnsWidth(columns: ModelColumns) usize {
     };
 }
 
-/// The name column is as wide as the longest listed name (or the header),
-/// so the table never stretches; share, then tokens, give way first.
 fn modelLayout(p: Projection, limit: usize) ModelLayout {
-    var header_buf: [24]u8 = undefined;
-    var name_width = display_width.visibleWidth(modelHeaderText(&header_buf, p.period));
+    var name_width = display_width.visibleWidth("model");
     var safe_buf: [256]u8 = undefined;
-    // Measure what is drawn: control bytes are shown as `?`.
-    for (listedModels(p)) |model| name_width = @max(name_width, display_width.visibleWidth(safeText(&safe_buf, model.model)));
+    for (rawModels(p)) |model| name_width = @max(name_width, display_width.visibleWidth(safeText(&safe_buf, model.model)));
     const room = limit -| gutter;
     for ([_]ModelColumns{ .full, .no_share, .small }) |columns| {
         if (name_width + modelColumnsWidth(columns) <= room) return .{ .columns = columns, .name_width = name_width };
     }
     return .{ .columns = .small, .name_width = @max(room -| modelColumnsWidth(.small), 8) };
-}
-
-fn modelHeaderText(buf: []u8, period: Period) []const u8 {
-    return std.mem.print(buf, "model ({s})", .{period.label()}) catch "model";
 }
 
 fn modelCells(columns: ModelColumns, spent: []const u8, share: []const u8, requests: []const u8, tokens: []const u8, out: *[4]Cell) []const Cell {
@@ -662,21 +808,21 @@ fn modelCells(columns: ModelColumns, spent: []const u8, share: []const u8, reque
 
 fn composeModelHeader(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
     const l = modelLayout(p, limit);
-    var header_buf: [24]u8 = undefined;
     var rest: [4]Cell = undefined;
     const numbers = modelCells(l.columns, "spent", "share", "requests", "tokens", &rest);
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
     try row.appendNTimes(alloc, ' ', gutter);
-    const name = [_]Cell{.{ .text = modelHeaderText(&header_buf, p.period), .width = l.name_width, .left = true }};
+    const name = [_]Cell{.{ .text = "model", .width = l.name_width, .left = true }};
     const used = try appendCells(alloc, &row, &name, .header, gutter, limit);
     _ = try appendCells(alloc, &row, numbers, .header_labels, used, limit);
     return row;
 }
 
 fn composeModelRow(alloc: Allocator, p: Projection, index: usize, limit: usize) !std.ArrayList(u8) {
-    const models = listedModels(p);
-    const model = models[index];
+    const models = rawModels(p);
+    const info = usage_menu.filterAtWithCount(modelFilter(p), index);
+    const model = models[info.raw_index orelse return .empty];
     const total = p.snapshot.?.of(p.period).totals.total_cost;
     const l = modelLayout(p, limit);
     var spent: [32]u8 = undefined;
@@ -692,17 +838,14 @@ fn composeModelRow(alloc: Allocator, p: Projection, index: usize, limit: usize) 
         compact(&tokens, model.totals.totalTokens()),
         &rest,
     );
-    const selected = index == p.selected_model;
+    const selected = index == clampedSelectedModel(p, info.count);
     var row: std.ArrayList(u8) = .empty;
     errdefer row.deinit(alloc);
-    if (selected) {
-        try row.print(alloc, "{s}❯ ", .{ui_render.bold_style});
-    } else {
-        try row.appendNTimes(alloc, ' ', gutter);
-    }
+    try row.appendNTimes(alloc, ' ', gutter);
+    try row.appendSlice(alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
     try appendName(alloc, &row, model.model, l.name_width);
     _ = try appendCells(alloc, &row, numbers, .data, gutter + l.name_width, limit);
-    if (selected) try row.appendSlice(alloc, ui_render.reset_style);
+    try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
@@ -716,9 +859,17 @@ fn appendName(alloc: Allocator, row: *std.ArrayList(u8), name: []const u8, name_
 }
 
 fn composeMoreRow(alloc: Allocator, p: Projection, first: usize, limit: usize) !std.ArrayList(u8) {
-    const models = listedModels(p);
+    const models = rawModels(p);
+    const filter = modelFilter(p);
     var sum: usage.report.Totals = .{};
-    for (models[first..]) |model| sum.add(model.totals);
+    var count: usize = 0;
+    var display_index: usize = 0;
+    for (models, 0..) |model, raw_index| {
+        if (!usage_menu.filterKeeps(filter, raw_index)) continue;
+        if (display_index >= first) sum.add(model.totals);
+        display_index += 1;
+        count += 1;
+    }
     const total = p.snapshot.?.of(p.period).totals.total_cost;
     const l = modelLayout(p, limit);
     var label_buf: [32]u8 = undefined;
@@ -739,20 +890,20 @@ fn composeMoreRow(alloc: Allocator, p: Projection, first: usize, limit: usize) !
     errdefer row.deinit(alloc);
     try row.appendSlice(alloc, ui_render.dim_style);
     try row.appendNTimes(alloc, ' ', gutter);
-    try appendName(alloc, &row, std.mem.print(&label_buf, "{d} more", .{models.len - first}) catch "more", l.name_width);
+    try appendName(alloc, &row, std.mem.print(&label_buf, "{d} more", .{count -| first}) catch "more", l.name_width);
     _ = try appendCells(alloc, &row, numbers, .data, gutter + l.name_width, limit);
     try row.appendSlice(alloc, ui_render.reset_style);
     return row;
 }
 
-// ----------------------------------------------------------------- detail
-
 fn selectedName(p: Projection) ?[]const u8 {
-    const models = listedModels(p);
-    return if (p.selected_model < models.len) models[p.selected_model].model else null;
+    const models = rawModels(p);
+    const filter = modelFilter(p);
+    const count = usage_menu.filterCount(filter);
+    const raw_index = usage_menu.filterAt(filter, clampedSelectedModel(p, count)) orelse return null;
+    return models[raw_index].model;
 }
 
-/// The selected model's row for `period`, or null when it had no usage then.
 fn detailRow(p: Projection, period: Period) ?ModelRow {
     const name = selectedName(p) orelse return null;
     for (p.snapshot.?.of(period).models) |model| {
@@ -844,7 +995,6 @@ const perf_header_wide = [_]Cell{
     .{ .text = "errors", .width = 8 },
 };
 
-/// 38 columns, so every perf column shows down to 40-column terminals.
 const perf_header_narrow = [_]Cell{
     .{ .text = "perf", .width = 5, .left = true },
     .{ .text = "cache hit", .width = 10 },
@@ -874,8 +1024,6 @@ fn composePerfRow(alloc: Allocator, p: Projection, period: Period, limit: usize)
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-// ------------------------------------------------------------------ codex
-
 const CodexWindow = struct {
     limit: *const usage.codex.Limit,
     window: usage.codex.Window,
@@ -893,7 +1041,6 @@ fn codexWindowCount(p: Projection) usize {
     return n;
 }
 
-/// The `index`-th window: each limit's primary, then its secondary.
 fn codexWindowAt(p: Projection, index: usize) ?CodexWindow {
     const u = codexUsage(p) orelse return null;
     var n: usize = 0;
@@ -939,7 +1086,6 @@ fn composeCodexPlanRow(alloc: Allocator, p: Projection, limit: usize) !std.Array
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-/// As wide as the longest limit name, plus room between columns.
 fn codexNameWidth(p: Projection) usize {
     var width: usize = "limit".len;
     if (codexUsage(p)) |u| for (u.limits) |l| {
@@ -978,8 +1124,6 @@ fn composeCodexLimitRow(alloc: Allocator, p: Projection, index: usize, limit: us
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-// ------------------------------------------------------------------- grok
-
 fn grokUsage(p: Projection) ?usage.grok.Usage {
     const s = p.snapshot orelse return null;
     return s.grok_usage;
@@ -989,23 +1133,31 @@ const GrokSections = struct {
     note: bool = false,
     limit: bool = false,
     products: usize = 0,
+    no_products: bool = false,
 };
 
 fn grokRows(sections: GrokSections) usize {
-    var rows: usize = 2 + 2; // heading, blank; plan header and row
+    var rows: usize = 2 + 2;
     if (sections.note) rows += 2;
     if (sections.limit) rows += 3;
     if (sections.products > 0) rows += 2 + sections.products;
+    if (sections.no_products) rows += 3;
     return rows;
 }
 
-/// A team's usage page or missing billing replaces the limit and product
-/// tables. A short terminal drops the products; the plan stays.
 fn grokSections(p: Projection, visible_rows: usize) GrokSections {
     const u = grokUsage(p) orelse return .{};
     if (grokTeamUrl(u) != null or !u.hasBilling()) return .{ .note = true };
-    var sections: GrokSections = .{ .limit = u.used_percent != null, .products = u.products.len };
-    if (grokRows(sections) > visible_rows) sections.products = 0;
+    const matched = if (u.products.len > 0) usage_menu.filterCount(usage_menu.grokProductFilter(u.products, p.query)) else 0;
+    var sections: GrokSections = .{
+        .limit = u.used_percent != null,
+        .products = matched,
+        .no_products = u.products.len > 0 and matched == 0,
+    };
+    if (grokRows(sections) > visible_rows) {
+        sections.products = 0;
+        sections.no_products = false;
+    }
     return sections;
 }
 
@@ -1025,7 +1177,6 @@ fn composeGrokNote(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList
     return row_text.composeTextRow(alloc, text, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.dim_style, 2);
 }
 
-/// The Codex limit table's columns, so both plans read alike.
 const grok_limit_header = [_]Cell{
     .{ .text = "limit", .width = 7, .left = true },
     .{ .text = "window", .width = 6 },
@@ -1044,7 +1195,6 @@ fn composeGrokLimitRow(alloc: Allocator, p: Projection, limit: usize) !std.Array
             .weekly => "7d",
             .monthly => "month",
         } else "-", .width = 6 },
-        // Floored, as Grok truncates it.
         .{ .text = std.mem.print(&used_buf, "{d:.0}%", .{@floor(u.used_percent orelse 0)}) catch "-", .width = 7 },
         .{ .text = "", .width = 2 },
         .{ .text = if (u.resets_at_ms) |at| resetsIn(&resets_buf, at - p.snapshot.?.now_ms) else "-", .width = 10, .left = true },
@@ -1068,8 +1218,8 @@ fn composeGrokProductHeader(alloc: Allocator, p: Projection, limit: usize) !std.
 
 fn composeGrokProductRow(alloc: Allocator, p: Projection, index: usize, limit: usize) !std.ArrayList(u8) {
     const u = grokUsage(p).?;
-    if (index >= u.products.len) return .empty;
-    const product = u.products[index];
+    const raw_index = usage_menu.filterAt(usage_menu.grokProductFilter(u.products, p.query), index) orelse return .empty;
+    const product = u.products[raw_index];
     const name_width = grokProductNameWidth(u);
     var name_buf: [64]u8 = undefined;
     var used_buf: [8]u8 = undefined;
@@ -1086,15 +1236,12 @@ fn grokPlanWidth(u: usage.grok.Usage) usize {
     return std.math.clamp(display_width.visibleWidth(plan) + 2, 10, 24);
 }
 
-/// `$1,250.00` for an amount in US cents.
 fn centsText(buf: []u8, cents: i64) []const u8 {
     const magnitude: u64 = @intCast(@max(cents, 0));
     var whole: [24]u8 = undefined;
     return std.mem.print(buf, "${s}.{d:0>2}", .{ grouped(&whole, magnitude / 100), magnitude % 100 }) catch "-";
 }
 
-/// `$3.00 of $100.00` when pay-as-you-go has a cap, else `off`. Settings
-/// that turn it off win over a leftover cap.
 fn grokPayg(buf: *[64]u8, u: usage.grok.Usage) []const u8 {
     const cap = u.on_demand_cap_cents orelse 0;
     const turned_off = if (u.settings) |s| (if (s.on_demand_enabled) |on| !on else false) else false;
@@ -1104,7 +1251,6 @@ fn grokPayg(buf: *[64]u8, u: usage.grok.Usage) []const u8 {
     return std.mem.print(buf, "{s} of {s}", .{ centsText(&used_buf, u.on_demand_used_cents orelse 0), centsText(&cap_buf, cap) }) catch "-";
 }
 
-/// Header and value share one width, so a narrow terminal drops both.
 fn grokPaygWidth(u: usage.grok.Usage) usize {
     var buf: [64]u8 = undefined;
     return @max(display_width.visibleWidth(grokPayg(&buf, u)), "pay as you go".len);
@@ -1139,9 +1285,6 @@ fn composeGrokPlanRow(alloc: Allocator, p: Projection, limit: usize) !std.ArrayL
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-// Codex activity: tokens by period, usage by model and by surface, and the
-// account's records and habits.
-
 const CodexSpan = enum {
     today,
     days_7,
@@ -1168,15 +1311,19 @@ fn codexProfile(p: Projection) ?usage.codex.Profile {
     return u.profile;
 }
 
-/// Whether Tab has periods to switch: the model and surface tables.
 pub fn codexHasPeriods(p: Projection) bool {
     const s = p.snapshot orelse return false;
     return isCodex(p) and s.codexBreakdown() != null;
 }
 
-fn modelShares(p: Projection, buf: *[max_shares]Share) []Share {
+fn rawModelShares(p: Projection, buf: *[max_shares]Share) []Share {
     const s = p.snapshot orelse return buf[0..0];
     return s.codexModelShares(p.period, buf);
+}
+
+fn modelShares(p: Projection, buf: *[max_shares]Share) []Share {
+    const s = p.snapshot orelse return buf[0..0];
+    return usage_menu.filteredCodexShares(s, p.period, p.query, buf);
 }
 
 fn surfaceShares(p: Projection, buf: *[max_shares]Share) []Share {
@@ -1194,17 +1341,13 @@ fn hasHabits(profile: usage.codex.Profile) bool {
 }
 
 const CodexSections = struct {
-    /// The model table, shown whenever ChatGPT sent a breakdown.
     model_table: bool = false,
-    /// Rows reserved for the model list. The same in every period, so Tab
-    /// never moves the tables below it.
     model_rows: usize = 0,
     where: bool = false,
     record: bool = false,
     habits: bool = false,
 };
 
-/// The most models any period lists, and at least the empty message's row.
 fn codexMostModels(p: Projection) usize {
     const s = p.snapshot orelse return 1;
     var buf: [max_shares]Share = undefined;
@@ -1213,9 +1356,8 @@ fn codexMostModels(p: Projection) usize {
     return most;
 }
 
-/// Rows the Codex view takes with `sections`.
 fn codexRows(p: Projection, sections: CodexSections) usize {
-    var rows: usize = 2 + 2; // heading, blank; plan header and row
+    var rows: usize = 2 + 2;
     if (codexProfile(p) != null) rows += 1 + CodexSpan.all.len + 1;
     if (sections.model_table) rows += 1 + sections.model_rows + 1;
     if (sections.where) rows += 3;
@@ -1226,9 +1368,6 @@ fn codexRows(p: Projection, sections: CodexSections) usize {
     return rows;
 }
 
-/// What fits in `visible_rows`, the same in every period. A short terminal
-/// loses habits first, then records, then the surface table, then model
-/// rows, which then scroll; the plan and its limits stay on screen.
 fn codexSections(p: Projection, visible_rows: usize) CodexSections {
     var sections: CodexSections = .{};
     if (p.snapshot) |s| if (s.codexBreakdown() != null) {
@@ -1255,8 +1394,6 @@ fn codexSections(p: Projection, visible_rows: usize) CodexSections {
     return sections;
 }
 
-/// The models on screen: all of them when they fit, else a scroll window
-/// and one "N more" row in the last reserved row.
 const ModelWindow = struct {
     start: usize = 0,
     items: usize = 0,
@@ -1264,8 +1401,8 @@ const ModelWindow = struct {
 };
 
 fn codexModelWindow(p: Projection, visible_rows: usize) ModelWindow {
-    var buf: [max_shares]Share = undefined;
-    const count = modelShares(p, &buf).len;
+    const s = p.snapshot orelse return .{};
+    const count = usage_menu.codexModelCount(s, p.period, p.query);
     const rows = codexSections(p, visible_rows).model_rows;
     if (count <= rows) return .{ .items = count };
     const items = @max(rows -| 1, 1);
@@ -1293,13 +1430,10 @@ fn composeCodexTokensRow(alloc: Allocator, p: Projection, span: CodexSpan, limit
     return composeCells(alloc, &cells, .data, "", limit);
 }
 
-/// A gap, the speed (`standard`, `fast`) and the share.
 const model_tail_width: usize = 2 + 8 + 7;
 
-/// As wide as the longest name in any period and the widest header, so Tab
-/// never moves the columns.
 fn codexModelNameWidth(p: Projection, limit: usize) usize {
-    var width: usize = "model (month)".len;
+    var width: usize = "model".len;
     if (p.snapshot) |s| {
         var buf: [max_shares]Share = undefined;
         var safe_buf: [64]u8 = undefined;
@@ -1309,9 +1443,8 @@ fn codexModelNameWidth(p: Projection, limit: usize) usize {
 }
 
 fn composeCodexModelHeader(alloc: Allocator, p: Projection, limit: usize) !std.ArrayList(u8) {
-    var header_buf: [24]u8 = undefined;
     const cells = [_]Cell{
-        .{ .text = modelHeaderText(&header_buf, p.period), .width = codexModelNameWidth(p, limit), .left = true },
+        .{ .text = "model", .width = codexModelNameWidth(p, limit), .left = true },
         .{ .text = "", .width = 2 },
         .{ .text = "speed", .width = 8, .left = true },
         .{ .text = "share", .width = 7 },
@@ -1323,7 +1456,12 @@ fn composeCodexModelLine(alloc: Allocator, p: Projection, slot: usize, visible_r
     var buf: [max_shares]Share = undefined;
     const shares = modelShares(p, &buf);
     if (shares.len == 0) {
-        if (slot == 0) return row_text.composeTextRow(alloc, codexEmptyText(p.period), @intCast(@min(limit, std.math.maxInt(u16))), ui_render.dim_style, 2);
+        if (slot == 0) {
+            var raw_buf: [max_shares]Share = undefined;
+            const has_raw = rawModelShares(p, &raw_buf).len > 0;
+            const text = if (has_raw) no_matching_models_text else codexEmptyText(p.period);
+            return row_text.composeTextRow(alloc, text, @intCast(@min(limit, std.math.maxInt(u16))), ui_render.dim_style, 2);
+        }
         return .empty;
     }
     const window = codexModelWindow(p, visible_rows);
@@ -1348,8 +1486,6 @@ fn composeCodexModelRow(alloc: Allocator, p: Projection, share: Share, limit: us
     return row;
 }
 
-/// The models outside the window, summed. The arrow points to where more
-/// rows are: down until the window reaches the end, then up.
 fn composeCodexModelMore(alloc: Allocator, p: Projection, shares: []const Share, window: ModelWindow, limit: usize) !std.ArrayList(u8) {
     var rest: f64 = 0;
     for (shares, 0..) |s, i| {
@@ -1368,20 +1504,14 @@ fn composeCodexModelMore(alloc: Allocator, p: Projection, shares: []const Share,
 
 fn codexEmptyText(period: Period) []const u8 {
     return switch (period) {
-        // ChatGPT reports days late, so an empty period may still fill in.
         .today => "no Codex usage reported today",
         .days_7 => "no Codex usage reported in the last 7 days",
         .month => "no Codex usage reported this month",
     };
 }
 
-/// Wide enough for `where (month)`, so Tab never shifts the columns.
 const where_label_width: usize = 16;
 
-/// The surface table on one header row and one data row. The columns are
-/// every surface over the breakdown, largest first, in every period; a
-/// period without a surface reads `-`. A narrow terminal drops the
-/// smallest surfaces.
 fn composeCodexWhere(alloc: Allocator, p: Projection, kind: Kind, limit: usize) !std.ArrayList(u8) {
     const s = p.snapshot.?;
     var column_buf: [max_shares]Share = undefined;
@@ -1410,7 +1540,6 @@ fn composeCodexWhere(alloc: Allocator, p: Projection, kind: Kind, limit: usize) 
     return composeCells(alloc, cells[0 .. columns.len + 1], kind, "", limit);
 }
 
-/// A column that gives way on narrow terminals: lower ranks stay longer.
 const Column = struct {
     header: []const u8,
     width: usize,
@@ -1435,8 +1564,6 @@ const habits_columns = [_]Column{
 
 const max_columns = 8;
 
-/// Which columns fit in `limit`, by rank, keeping their order. Header and
-/// data rows share the answer, so their columns always line up.
 fn fitColumns(columns: []const Column, limit: usize, keep: []bool) void {
     @memset(keep, false);
     var used: usize = 0;
@@ -1451,7 +1578,6 @@ fn fitColumns(columns: []const Column, limit: usize, keep: []bool) void {
     }
 }
 
-/// The header row when `values` is null, else a data row.
 fn composeColumns(alloc: Allocator, columns: []const Column, values: ?[]const []const u8, limit: usize) !std.ArrayList(u8) {
     var keep: [max_columns]bool = undefined;
     fitColumns(columns, limit, keep[0..columns.len]);
@@ -1500,7 +1626,6 @@ fn composeCodexHabitsRow(alloc: Allocator, p: Projection, limit: usize) !std.Arr
     return composeColumns(alloc, &habits_columns, &values, limit);
 }
 
-/// `950`, `39.9M`, `401.5M`, `315.7B`: one decimal, as Codex shows tokens.
 fn tenths(buf: *[16]u8, value: u64) []const u8 {
     const units = [_]struct { div: u64, suffix: []const u8 }{
         .{ .div = 1_000_000_000_000, .suffix = "T" },
@@ -1517,7 +1642,6 @@ fn tenths(buf: *[16]u8, value: u64) []const u8 {
     return std.mem.print(buf, "{d}", .{value}) catch "";
 }
 
-/// `41m`, `30h 41m`.
 fn turnLength(buf: []u8, seconds: ?u64) []const u8 {
     const s = seconds orelse return "-";
     const minutes = s / 60;
@@ -1525,19 +1649,16 @@ fn turnLength(buf: []u8, seconds: ?u64) []const u8 {
     return std.mem.print(buf, "{d}h {d}m", .{ minutes / 60, minutes % 60 }) catch "-";
 }
 
-/// `132d`.
 fn dayCount(buf: []u8, days: ?u64) []const u8 {
     const d = days orelse return "-";
     return std.mem.print(buf, "{d}d", .{d}) catch "-";
 }
 
-/// `67%`.
 fn wholePercent(buf: []u8, value: ?f64) []const u8 {
     const v = value orelse return "-";
     return std.mem.print(buf, "{d:.0}%", .{v}) catch "-";
 }
 
-/// `5h`, `7d`, `90m`.
 fn windowLength(buf: []u8, seconds: i64) []const u8 {
     const day = 24 * 60 * 60;
     if (seconds >= day and @mod(seconds, day) == 0) return std.mem.print(buf, "{d}d", .{@divFloor(seconds, day)}) catch "-";
@@ -1545,7 +1666,6 @@ fn windowLength(buf: []u8, seconds: i64) []const u8 {
     return std.mem.print(buf, "{d}m", .{@divFloor(seconds + 59, 60)}) catch "-";
 }
 
-/// `in 12m`, `in 2h 13m`, `in 3d 4h`, `now`.
 fn resetsIn(buf: []u8, ms: i64) []const u8 {
     const minutes = @divFloor(ms + std.time.ms_per_min - 1, std.time.ms_per_min);
     if (minutes <= 0) return "now";
@@ -1554,8 +1674,6 @@ fn resetsIn(buf: []u8, ms: i64) []const u8 {
     if (m < 24 * 60) return std.mem.print(buf, "in {d}h {d}m", .{ m / 60, m % 60 }) catch "-";
     return std.mem.print(buf, "in {d}d {d}h", .{ m / (24 * 60), (m % (24 * 60)) / 60 }) catch "-";
 }
-
-// ----------------------------------------------------------------- format
 
 fn shareOf(part: f64, whole: f64) ?f64 {
     if (whole <= 0) return null;
@@ -1571,14 +1689,12 @@ fn optionalPercent(buf: []u8, value: ?f64) []const u8 {
     return std.mem.print(buf, "{d:.1}%", .{v}) catch "-";
 }
 
-/// `850ms`, `2.1s`.
 fn duration(buf: []u8, ms: ?f64) []const u8 {
     const v = ms orelse return "-";
     if (v < 1000) return std.mem.print(buf, "{d:.0}ms", .{v}) catch "-";
     return std.mem.print(buf, "{d:.1}s", .{v / 1000}) catch "-";
 }
 
-/// `$1,234.56`, or four decimals below one dollar.
 fn money(buf: *[32]u8, value: f64) []const u8 {
     if (value < 1) return std.mem.print(buf, "${d:.4}", .{value}) catch "";
     const cents: u64 = @intFromFloat(@round(value * 100));
@@ -1587,7 +1703,6 @@ fn money(buf: *[32]u8, value: f64) []const u8 {
     return std.mem.print(buf, "${s}.{d:0>2}", .{ dollars, cents % 100 }) catch "";
 }
 
-/// `3,665`.
 fn grouped(buf: []u8, value: u64) []const u8 {
     var digits: [24]u8 = undefined;
     const raw = std.mem.print(&digits, "{d}", .{value}) catch return "";
@@ -1603,7 +1718,6 @@ fn grouped(buf: []u8, value: u64) []const u8 {
     return buf[0..len];
 }
 
-/// `950`, `12K`, `6.9M`, `1.2B`.
 fn compact(buf: *[16]u8, value: u64) []const u8 {
     const units = [_]struct { div: u64, suffix: []const u8 }{
         .{ .div = 1_000_000_000_000, .suffix = "T" },
@@ -1623,12 +1737,9 @@ fn compact(buf: *[16]u8, value: u64) []const u8 {
     return std.mem.print(buf, "{d}", .{value}) catch "";
 }
 
-// ---------------------------------------------------------------------------
-// Tests: every layout is drawn through the VT emulator at terminal widths
-// from 40 to 240 columns and read back from the grid.
-
 const testing = std.testing;
 const vt_emulator = @import("../../core/terminal/engine.zig");
+const input_presentation = @import("input_presentation.zig");
 
 const test_now: i64 = 20737 * std.time.ms_per_day + 8 * std.time.ms_per_hour + 16 * std.time.ms_per_min;
 const test_widths = [_]u16{ 40, 48, 56, 64, 80, 100, 120, 180, 240 };
@@ -1655,7 +1766,7 @@ const month_models = [_]ModelRow{
     testRow("anthropic/claude-opus-5.5", 6551.12, 43312, 14_500_000_000),
     testRow("openai/gpt-5.6-luna", 14.10, 5396, 41_000_000),
     testRow("openai/gpt-6.1-sol", 11.02, 640, 29_000_000),
-    testRow("google/gemini-3.1-flash-lite-image-preview", 9.80, 212, 3_900_000),
+    testRow("google/test-model-with-a-long-id-for-width", 9.80, 212, 3_900_000),
     testRow("anthropic/claude-haiku-4.5", 6.12, 363, 9_100_000),
 };
 
@@ -1668,7 +1779,6 @@ fn sumOf(rows: []const ModelRow) usage.report.Totals {
 fn testView(period: Period, rows: []const ModelRow, budget: bool) !usage.View {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     errdefer arena.deinit();
-    // Allocate before the arena is copied into the result.
     const models = try arena.allocator().dupe(ModelRow, rows);
     return .{
         .arena = arena,
@@ -1696,8 +1806,6 @@ fn testSnapshot(status: usage.Status, budget: bool, month: []const ModelRow) !us
     };
 }
 
-/// Draws the whole dashboard into a VT grid of `width` columns and returns
-/// every row's trimmed text, one string per row.
 const Screen = struct {
     lines: [max_lines][]u8 = undefined,
     count: usize = 0,
@@ -1737,7 +1845,6 @@ fn draw(p: Projection, width: u16, visible_rows: u16) !Screen {
     while (index < rows) : (index += 1) {
         var r = try composeRow(alloc, p, index, rows, width);
         defer r.deinit(alloc);
-        // A row never passes the terminal width, or the VT would wrap it.
         try testing.expect(display_width.visibleWidthIgnoringAnsi(r.items) <= width);
         var cursor_buf: [32]u8 = undefined;
         try grid.feed(try std.mem.print(&cursor_buf, "\x1b[{d};1H", .{index + 1}));
@@ -1757,7 +1864,6 @@ fn draw(p: Projection, width: u16, visible_rows: u16) !Screen {
     return screen;
 }
 
-/// The column where `needle` ends in `line`, for right-edge alignment.
 fn endColumn(line: []const u8, needle: []const u8) ?usize {
     const at = std.mem.find(u8, line, needle) orelse return null;
     return display_width.visibleWidth(line[0 .. at + needle.len]);
@@ -1770,13 +1876,14 @@ test "the df view lines its numbers up under the headers at every width" {
     for (test_widths) |width| {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
-        // The label on the left, the freshness in the right corner.
-        try testing.expect(std.mem.startsWith(u8, screen.row(0), "usage: acme-de"));
+        if (width >= 43) {
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 5  today  7d  [month]"));
+        } else {
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 5  [month]"));
+        }
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expectEqual(@as(usize, width), display_width.visibleWidth(screen.row(0)));
-        try testing.expectEqual(width >= 61, std.mem.find(u8, screen.row(0), "acme-design-tools-platform (fx login)") != null);
 
-        // Period table: numbers end where their headers end.
         try testing.expectEqualStrings("period        spent  requests  tokens", screen.row(2));
         const spent_end = endColumn(screen.row(2), "spent").?;
         try testing.expectEqual(spent_end, endColumn(screen.row(3), "$6,576.24").?);
@@ -1784,18 +1891,15 @@ test "the df view lines its numbers up under the headers at every width" {
         try testing.expectEqual(endColumn(screen.row(2), "requests").?, endColumn(screen.row(5), "49,923").?);
         try testing.expect(std.mem.startsWith(u8, screen.row(4), "7d "));
 
-        // Budget table, with fewer columns as the terminal narrows.
         const budget = screen.find("budget").?;
         try testing.expectEqual(endColumn(screen.row(budget), "use%").?, endColumn(screen.row(budget + 1), "21%").?);
         try testing.expectEqual(width >= 55, std.mem.find(u8, screen.row(budget + 1), "nov 1") != null);
         try testing.expectEqual(width >= 47, std.mem.find(u8, screen.row(budget), "size") != null);
 
-        // Model table: the current model carries the marker.
-        const header = screen.find("model (month)").?;
-        try testing.expect(std.mem.startsWith(u8, screen.row(header + 1), "❯ anthropi"));
+        const header = screen.find("  model").?;
+        try testing.expect(std.mem.startsWith(u8, screen.row(header + 1), "  anthropi"));
         try testing.expect(std.mem.startsWith(u8, screen.row(header + 2), "  openai/g"));
-        // Names stay whole once the longest fits beside spent and requests.
-        try testing.expectEqual(width >= gutter + 42 + modelColumnsWidth(.small), screen.find("google/gemini-3.1-flash-lite-image-preview") != null);
+        try testing.expectEqual(width >= gutter + 42 + modelColumnsWidth(.small), screen.find("google/test-model-with-a-long-id-for-width") != null);
         const model_spent = endColumn(screen.row(header), "spent").?;
         try testing.expectEqual(model_spent, endColumn(screen.row(header + 1), "$6,551.12").?);
         try testing.expectEqual(model_spent, endColumn(screen.row(header + 2), "$14.10").?);
@@ -1807,35 +1911,30 @@ test "the df view stays content-sized on wide terminals and drops columns on nar
     defer snapshot.deinit();
     const p: Projection = .{ .active = true, .snapshot = &snapshot };
 
-    // The longest name (42 columns) plus the four number columns.
     const content_width = gutter + 42 + modelColumnsWidth(.full);
     var at_100 = try draw(p, 100, 40);
     defer at_100.deinit();
     var at_240 = try draw(p, 240, 40);
     defer at_240.deinit();
-    // Only the heading spans the terminal, to put the status in the corner.
     try testing.expectEqual(content_width, at_100.widestFrom(1));
     try testing.expectEqual(content_width, at_240.widestFrom(1));
     for (1..at_100.count) |i| try testing.expectEqualStrings(at_100.row(i), at_240.row(i));
     try testing.expect(std.mem.endsWith(u8, at_240.row(0), "updated 2m ago"));
     try testing.expectEqual(@as(usize, 240), display_width.visibleWidth(at_240.row(0)));
 
-    // 80 columns: no room for share beside a 42-column name. 72: tokens go
-    // too. The names stay whole in both.
     var at_80 = try draw(p, 80, 40);
     defer at_80.deinit();
-    const h80 = at_80.row(at_80.find("model (month)").?);
+    const h80 = at_80.row(at_80.find("  model").?);
     try testing.expect(std.mem.find(u8, h80, "share") == null and std.mem.find(u8, h80, "tokens") != null);
-    try testing.expect(at_80.find("google/gemini-3.1-flash-lite-image-preview") != null);
+    try testing.expect(at_80.find("google/test-model-with-a-long-id-for-width") != null);
     var at_72 = try draw(p, 72, 40);
     defer at_72.deinit();
-    const h72 = at_72.row(at_72.find("model (month)").?);
+    const h72 = at_72.row(at_72.find("  model").?);
     try testing.expect(std.mem.find(u8, h72, "tokens") == null and std.mem.find(u8, h72, "requests") != null);
-    try testing.expect(at_72.find("google/gemini-3.1-flash-lite-image-preview") != null);
-    // 40 columns: the long name is clipped in the middle, never wrapped.
+    try testing.expect(at_72.find("google/test-model-with-a-long-id-for-width") != null);
     var at_40 = try draw(p, 40, 40);
     defer at_40.deinit();
-    try testing.expect(at_40.find("google/gemini-3.1-flash-lite-image-preview") == null);
+    try testing.expect(at_40.find("google/test-model-with-a-long-id-for-width") == null);
     try testing.expect(at_40.find("google") != null);
     try testing.expect(at_40.widest() <= 40);
 }
@@ -1843,7 +1942,6 @@ test "the df view stays content-sized on wide terminals and drops columns on nar
 test "the detail screen shows one model across today, 7d and month" {
     var snapshot = try testSnapshot(.ready, true, &month_models);
     defer snapshot.deinit();
-    // gpt-6.1-sol is listed today; gemini only in 7d and month.
     const p: Projection = .{ .active = true, .snapshot = &snapshot, .detail = true, .selected_model = 3 };
     for (test_widths) |width| {
         var screen = try draw(p, width, 40);
@@ -1856,7 +1954,6 @@ test "the detail screen shows one model across today, 7d and month" {
         } else {
             try testing.expect(std.mem.startsWith(u8, screen.row(2), "period        spent   share  requests"));
         }
-        // Not used today: dashes, aligned under the headers.
         try testing.expect(std.mem.startsWith(u8, screen.row(3), "today"));
         try testing.expectEqual(endColumn(screen.row(2), "spent").?, endColumn(screen.row(3), "-").?);
         try testing.expectEqual(endColumn(screen.row(2), "spent").?, endColumn(screen.row(5), "$9.80").?);
@@ -1864,7 +1961,6 @@ test "the detail screen shows one model across today, 7d and month" {
         const tokens = screen.find("tokens ").?;
         const wide = width >= 62;
         try testing.expectEqual(wide, std.mem.find(u8, screen.row(tokens), "cache write") != null);
-        // The narrow token table needs 48 columns for its last column.
         try testing.expectEqual(!wide and width >= cellsWidth(&tokens_header_narrow), std.mem.find(u8, screen.row(tokens), "cache wr") != null and std.mem.find(u8, screen.row(tokens), "cache write") == null);
         const perf = screen.find("perf").?;
         try testing.expectEqual(endColumn(screen.row(perf), "cache hit").?, endColumn(screen.row(perf + 3), "95.4%").?);
@@ -1888,11 +1984,9 @@ test "the model list scrolls and sums what is below the window" {
     defer screen.deinit();
     try testing.expect(screen.find("provider/m09") != null);
     try testing.expect(screen.find("provider/m10") == null);
-    // m10 through m24: 15 models, $90 down to $76.
     const more = screen.row(screen.find("15 more").?);
     try testing.expect(std.mem.find(u8, more, "$1,245.00") != null);
 
-    // Fewer rows than wanted: the window shrinks, the "more" line stays.
     var short = try draw(p, 80, @intCast(tableRows(p) + 4));
     defer short.deinit();
     try testing.expect(short.find("provider/m02") != null and short.find("provider/m03") == null);
@@ -1904,14 +1998,14 @@ test "states without numbers say so in one line" {
     defer unavailable.deinit();
     var screen = try draw(.{ .active = true, .snapshot = &unavailable }, 80, 40);
     defer screen.deinit();
-    try testing.expectEqualStrings("usage: not signed in to AI Gateway", screen.row(0));
+    try testing.expectEqualStrings("Usage: not signed in to AI Gateway", screen.row(0));
     try testing.expectEqualStrings("  (use /login, or set AI_GATEWAY_API_KEY)", screen.row(2));
 
     var other = try testSnapshot(.{ .unavailable = .unsupported_provider }, false, &.{});
     defer other.deinit();
     var other_screen = try draw(.{ .active = true, .snapshot = &other }, 80, 40);
     defer other_screen.deinit();
-    try testing.expectEqualStrings("usage: this provider's usage isn't shown yet", other_screen.row(0));
+    try testing.expectEqualStrings("Usage: this provider's usage isn't shown yet", other_screen.row(0));
     try testing.expectEqualStrings("  (use /provider and pick AI Gateway to see AI Gateway usage)", other_screen.row(2));
 
     var fetching = try testSnapshot(.fetching, false, &.{});
@@ -1922,11 +2016,10 @@ test "states without numbers say so in one line" {
     }
     var first = try draw(.{ .active = true, .snapshot = &fetching }, 80, 40);
     defer first.deinit();
-    try testing.expect(std.mem.startsWith(u8, first.row(0), "usage: acme-design-tools-platform (fx login)  "));
+    try testing.expect(std.mem.startsWith(u8, first.row(0), "Usage: acme-design-tools-platform (fx login)  "));
     try testing.expect(std.mem.endsWith(u8, first.row(0), "fetching…"));
     try testing.expectEqual(@as(usize, 80), display_width.visibleWidth(first.row(0)));
 
-    // Signed in, numbers fetched, nothing used today.
     var empty_today = try testSnapshot(.ready, false, &month_models);
     defer empty_today.deinit();
     empty_today.views[0].deinit();
@@ -1937,18 +2030,54 @@ test "states without numbers say so in one line" {
     try testing.expect(std.mem.startsWith(u8, today.row(3), "today       $0.0000"));
 }
 
-test "the current model is bold and colorless in every theme" {
+test "unarrived 7d and month tabs show loading while fetching and unavailable after failure, with no numbers" {
+    var pending = try testSnapshot(.fetching, false, &month_models);
+    defer pending.deinit();
+    for ([_]usize{ 1, 2 }) |idx| {
+        pending.views[idx].deinit();
+        pending.views[idx] = .{
+            .arena = std.heap.ArenaAllocator.init(testing.allocator),
+            .period = usage.Period.all[idx],
+            .models = &.{},
+            .totals = .{},
+            .today_current = false,
+            .finished_current = false,
+            .fetched_at_ms = null,
+            .budget = null,
+        };
+    }
+
+    var month_loading = try draw(.{ .active = true, .snapshot = &pending, .period = .month }, 80, 40);
+    defer month_loading.deinit();
+    try testing.expect(month_loading.find("fetching month usage…") != null);
+    try testing.expect(month_loading.find("no usage this month") == null);
+    try testing.expect(std.mem.startsWith(u8, month_loading.row(3), "today     $6,576.24"));
+    try testing.expectEqualStrings("7d                -         -       -", month_loading.row(4));
+    try testing.expectEqualStrings("month             -         -       -", month_loading.row(5));
+
+    var week_loading = try draw(.{ .active = true, .snapshot = &pending, .period = .days_7 }, 80, 40);
+    defer week_loading.deinit();
+    try testing.expect(week_loading.find("fetching 7d usage…") != null);
+    try testing.expect(week_loading.find("no usage in the last 7 days") == null);
+
+    pending.status = .{ .failed = .server };
+    var month_failed = try draw(.{ .active = true, .snapshot = &pending, .period = .month }, 80, 40);
+    defer month_failed.deinit();
+    try testing.expect(month_failed.find("month usage unavailable") != null);
+    try testing.expect(month_failed.find("no usage this month") == null);
+    try testing.expectEqualStrings("month             -         -       -", month_failed.row(5));
+}
+
+test "the current model uses selected_completion_style with 2-space indent and no cursor glyph" {
     var snapshot = try testSnapshot(.ready, false, &month_models);
     defer snapshot.deinit();
     const p: Projection = .{ .active = true, .snapshot = &snapshot };
     const alloc = testing.allocator;
     var row = try composeRow(alloc, p, @intCast(tableRows(p)), 40, 120);
     defer row.deinit(alloc);
-    try testing.expect(std.mem.startsWith(u8, row.items, ui_render.bold_style ++ "❯ "));
-    // No foreground or background color code anywhere in the row.
-    try testing.expect(std.mem.find(u8, row.items, "[3") == null);
-    try testing.expect(std.mem.find(u8, row.items, "[4") == null);
-    try testing.expect(std.mem.find(u8, row.items, ";3") == null);
+    var prefix_buf: [64]u8 = undefined;
+    try testing.expect(std.mem.startsWith(u8, row.items, try std.mem.print(&prefix_buf, "  {s}", .{ui_render.selected_completion_style})));
+    try testing.expect(std.mem.find(u8, row.items, "❯") == null);
 }
 
 test "network text cannot inject terminal controls" {
@@ -2018,7 +2147,7 @@ test "a Codex plan without activity or limit windows shows only the plan" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 4), screen.count);
-        try testing.expectEqualStrings("usage: codex (ChatGPT)", screen.row(0)[0.."usage: codex (ChatGPT)".len]);
+        try testing.expectEqualStrings("Usage: codex (ChatGPT)", screen.row(0)[0.."Usage: codex (ChatGPT)".len]);
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expectEqualStrings("plan          credits   spend limit", screen.row(2));
         try testing.expectEqualStrings("business    unlimited   not reached", screen.row(3));
@@ -2084,8 +2213,6 @@ const test_profile: usage.codex.Profile = .{
     },
 };
 
-/// Yesterday: nine model and speed pairs, so the month lists six and sums
-/// three; today: two models and a sliver.
 const test_breakdown: usage.codex.Breakdown = .{ .days = &.{
     .{
         .day = 20736,
@@ -2118,13 +2245,11 @@ const test_business: usage.codex.Usage = .{
     .breakdown = test_breakdown,
 };
 
-/// The visible column where `needle` starts.
 fn startColumn(line: []const u8, needle: []const u8) ?usize {
     const at = std.mem.find(u8, line, needle) orelse return null;
     return display_width.visibleWidth(line[0..at]);
 }
 
-/// Like `endColumn`, for the last occurrence.
 fn lastEndColumn(line: []const u8, needle: []const u8) ?usize {
     const at = std.mem.findLast(u8, line, needle) orelse return null;
     return display_width.visibleWidth(line[0 .. at + needle.len]);
@@ -2139,17 +2264,18 @@ test "the Codex view lines up under its headers at every width" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 30), screen.count);
-        // The name shortens before the status drops on narrow terminals.
-        const full_heading = "usage: codex (ChatGPT), samdoe";
-        try testing.expect(std.mem.startsWith(u8, screen.row(0), if (width >= full_heading.len + 2 + "updated 2m ago".len) full_heading else "usage: codex"));
+        if (width >= 43) {
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 9  today  7d  [month]"));
+        } else {
+            try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 9  [month]"));
+        }
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
         try testing.expectEqualStrings("period        tokens", screen.row(2));
         try testing.expectEqualStrings("today          39.9M", screen.row(3));
         try testing.expectEqualStrings("lifetime      315.7B", screen.row(6));
 
-        // Models: every one listed, largest first, ties by name.
         const models = screen.row(8);
-        try testing.expect(std.mem.startsWith(u8, models, "model (month)"));
+        try testing.expect(std.mem.startsWith(u8, models, "model        "));
         const expected = [_]struct { []const u8, []const u8, []const u8 }{
             .{ "gpt-6-astra", "fast", "46.5%" },
             .{ "gpt-6.1-sol", "fast", "23.3%" },
@@ -2169,7 +2295,6 @@ test "the Codex view lines up under its headers at every width" {
         }
         try testing.expect(screen.find("more") == null);
 
-        // Surfaces: one row, under their names.
         const where = screen.row(19);
         try testing.expect(std.mem.startsWith(u8, where, "where (month)"));
         try testing.expectEqual(endColumn(where, "cli").?, endColumn(screen.row(20), "76.7%").?);
@@ -2208,7 +2333,6 @@ test "Tab changes the Codex model and surface numbers without moving any row or 
         var screen = try draw(.{ .active = true, .period = period, .snapshot = &snapshot }, 80, 40);
         defer screen.deinit();
         try testing.expectEqual(month.count, screen.count);
-        // Every table starts on the same row, and the columns stay put.
         for ([_][]const u8{ "where (", "record", "habits", "plan" }) |table| {
             try testing.expectEqual(month.find(table).?, screen.find(table).?);
         }
@@ -2220,15 +2344,13 @@ test "Tab changes the Codex model and surface numbers without moving any row or 
     var today = try draw(.{ .active = true, .period = .today, .snapshot = &snapshot }, 80, 40);
     defer today.deinit();
     const models = today.row(8);
-    try testing.expect(std.mem.startsWith(u8, models, "model (today)"));
+    try testing.expect(std.mem.startsWith(u8, models, "model        "));
     try testing.expect(std.mem.startsWith(u8, today.row(9), "gpt-6.1-sol"));
     try testing.expectEqual(endColumn(models, "share").?, endColumn(today.row(9), "58.8%").?);
     try testing.expectEqual(endColumn(models, "share").?, endColumn(today.row(10), "41.2%").?);
     try testing.expect(std.mem.startsWith(u8, today.row(11), "gpt-6-luna"));
     try testing.expectEqual(endColumn(models, "share").?, endColumn(today.row(11), "<0.1%").?);
-    // The rest of the reserved rows stay blank.
     for (12..18) |i| try testing.expectEqualStrings("", today.row(i));
-    // The surface columns keep the month's order; today's numbers fill them.
     const where = today.row(19);
     try testing.expect(std.mem.startsWith(u8, where, "where (today)"));
     try testing.expect(startColumn(where, "cli").? < startColumn(where, "desktop app").?);
@@ -2249,7 +2371,7 @@ test "a Codex period without usage says so and keeps its rows" {
     var screen = try draw(.{ .active = true, .period = .today, .snapshot = &snapshot }, 80, 40);
     defer screen.deinit();
     try testing.expectEqual(month.count, screen.count);
-    try testing.expect(std.mem.startsWith(u8, screen.row(8), "model (today)"));
+    try testing.expect(std.mem.startsWith(u8, screen.row(8), "model        "));
     try testing.expectEqualStrings("  no Codex usage reported today", screen.row(9));
     for (10..16) |i| try testing.expectEqualStrings("", screen.row(i));
     const where = screen.find("where (").?;
@@ -2274,13 +2396,11 @@ test "a short Codex terminal drops habits, records, surfaces, then scrolls the m
     try testing.expect(no_record.find("record") == null and no_record.find("where (") != null);
     try testing.expectEqualStrings(plan_row, no_record.row(23));
 
-    // Every model still fits once the surfaces go.
     var no_where = try draw(p, 80, 21);
     defer no_where.deinit();
     try testing.expect(no_where.find("where (") == null and no_where.find("more") == null);
     try testing.expectEqualStrings(plan_row, no_where.row(20));
 
-    // Three rows left: two models and a row pointing down to the rest.
     var scrolls = try draw(p, 80, 15);
     defer scrolls.deinit();
     try testing.expectEqual(@as(usize, 2), visibleModelItems(p, 15));
@@ -2289,15 +2409,12 @@ test "a short Codex terminal drops habits, records, surfaces, then scrolls the m
     try testing.expect(std.mem.startsWith(u8, scrolls.row(11), "↓ 7 more"));
     try testing.expectEqualStrings(plan_row, scrolls.row(14));
 
-    // Scrolled to the end, the row points back up; a window past the end is
-    // pulled back.
     var bottom = try draw(.{ .active = true, .model_window_start = 40, .snapshot = &snapshot }, 80, 15);
     defer bottom.deinit();
     try testing.expect(std.mem.startsWith(u8, bottom.row(9), "gpt-6-sol"));
     try testing.expect(std.mem.startsWith(u8, bottom.row(10), "gpt-6-luna"));
     try testing.expect(std.mem.startsWith(u8, bottom.row(11), "↑ 7 more"));
 
-    // Today's three models fit the same three rows: nothing moves.
     var today = try draw(.{ .active = true, .period = .today, .snapshot = &snapshot }, 80, 15);
     defer today.deinit();
     try testing.expect(today.find("more") == null);
@@ -2333,10 +2450,9 @@ test "a Grok plan shows its period's use, products, credits and pay-as-you-go" {
         var screen = try draw(p, width, 40);
         defer screen.deinit();
         try testing.expectEqual(@as(usize, 11), screen.count);
-        try testing.expect(std.mem.startsWith(u8, screen.row(0), "usage: grok (xAI)"));
+        try testing.expect(std.mem.startsWith(u8, screen.row(0), "Usage 2"));
         try testing.expect(std.mem.endsWith(u8, screen.row(0), "updated 2m ago"));
 
-        // The limit: the week, floored as Grok reports it, and its reset.
         const limit = screen.row(2);
         try testing.expect(std.mem.startsWith(u8, limit, "limit"));
         const row = screen.row(3);
@@ -2355,8 +2471,6 @@ test "a Grok plan shows its period's use, products, credits and pay-as-you-go" {
         try testing.expect(std.mem.startsWith(u8, plan, "plan"));
         try testing.expect(std.mem.startsWith(u8, screen.row(10), "SuperGrok Heavy"));
         try testing.expectEqual(endColumn(plan, "credits").?, endColumn(screen.row(10), "$12.50").?);
-        // Pay-as-you-go needs 47 columns here; narrower drops header and
-        // value together.
         if (width >= 47) {
             try testing.expectEqual(startColumn(plan, "pay as you go").?, startColumn(screen.row(10), "$3.00 of $100.00").?);
         } else {
@@ -2386,7 +2500,6 @@ test "a Grok plan without billing data or managed by a team says so instead" {
     try testing.expectEqualStrings("  usage is managed by your team: https://console.x.ai/team/usage", managed_screen.row(2));
     try testing.expect(managed_screen.find("limit") == null and managed_screen.find("product") == null);
 
-    // Settings that turn pay-as-you-go off win over a leftover cap.
     var off_value = test_grok;
     off_value.settings = .{ .plan = "SuperGrok", .on_demand_enabled = false };
     var off = try grokSnapshot(.ready, off_value);
@@ -2447,6 +2560,251 @@ test "Codex states name ChatGPT, not AI Gateway" {
     defer expired.deinit();
     var expired_screen = try draw(.{ .active = true, .snapshot = &expired }, 80, 40);
     defer expired_screen.deinit();
-    try testing.expectEqualStrings("usage: the sign-in needs a refresh", expired_screen.row(0));
+    try testing.expectEqualStrings("Usage: the sign-in needs a refresh", expired_screen.row(0));
     try testing.expectEqualStrings("  (send a message to renew it, then reopen /usage)", expired_screen.row(2));
+}
+
+test "the usage dashboard matches the catalog header, period tabs, selection styles, and 80/50-column layout" {
+    const mockup_models = [_]ModelRow{
+        testRow("anthropic/claude-opus-4-6", 5.62, 21, 168_000),
+        testRow("openai/gpt-5", 3.00, 16, 127_000),
+        testRow("anthropic/claude-sonnet-4-5", 1.94, 22, 212_000),
+        testRow("openai/gpt-5-pro", 1.48, 4, 34_000),
+        testRow("google/gemini-2.5-pro", 0.72, 9, 75_000),
+        testRow("xai/grok-4", 0.54, 6, 49_000),
+        testRow("deepseek/deepseek-r1", 0.31, 8, 69_000),
+        testRow("meta/llama-4-maverick", 0.19, 5, 35_000),
+        testRow("mistral/mistral-large", 0.14, 3, 22_000),
+        testRow("cohere/command-a", 0.09, 2, 14_000),
+        testRow("qwen/qwen3-coder", 0.07, 4, 29_000),
+        testRow("perplexity/sonar-pro", 0.05, 2, 9_000),
+        testRow("moonshot/kimi-k2", 0.03, 1, 7_000),
+        testRow("minimax/minimax-m1", 0.02, 1, 5_000),
+    };
+    var snapshot = try testSnapshot(.ready, false, &mockup_models);
+    defer snapshot.deinit();
+    const p: Projection = .{ .active = true, .selected_model = 1, .snapshot = &snapshot };
+
+    var at_80 = try draw(p, 80, 40);
+    defer at_80.deinit();
+    try testing.expectEqualStrings(
+        "Usage 14  today  7d  [month]  acme-design-tools-platform (fx l… · updated 2m ago",
+        at_80.row(0),
+    );
+    try testing.expectEqualStrings("period        spent  requests  tokens", at_80.row(2));
+    try testing.expectEqualStrings("  model                            spent   share  requests  tokens", at_80.row(7));
+    try testing.expectEqualStrings("  anthropic/claude-opus-4-6        $5.62   39.6%        21    168K", at_80.row(8));
+    try testing.expectEqualStrings("  openai/gpt-5                     $3.00   21.1%        16    127K", at_80.row(9));
+    try testing.expectEqualStrings("  4 more                         $0.1700    1.2%         8     50K", at_80.row(18));
+
+    var at_50 = try draw(p, 50, 40);
+    defer at_50.deinit();
+    try testing.expectEqualStrings(
+        "Usage 14  today  7d  [month]        updated 2m ago",
+        at_50.row(0),
+    );
+    try testing.expectEqualStrings("  model                            spent  requests", at_50.row(7));
+    try testing.expectEqualStrings("  anthropic/claude-opus-4-6        $5.62        21", at_50.row(8));
+    try testing.expectEqualStrings("  openai/gpt-5                     $3.00        16", at_50.row(9));
+    try testing.expectEqualStrings("  4 more                         $0.1700         8", at_50.row(18));
+
+    const alloc = testing.allocator;
+    var span_buf: [128]u8 = undefined;
+    var heading_raw = try composeRow(alloc, p, 0, 40, 80);
+    defer heading_raw.deinit(alloc);
+    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}Usage 14", .{ui_render.selected_completion_style})) != null);
+    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}today", .{ui_render.dim_style})) != null);
+    try testing.expect(std.mem.find(u8, heading_raw.items, try std.mem.print(&span_buf, "{s}[month]", .{ui_render.selected_completion_style})) != null);
+
+    var unselected_raw = try composeRow(alloc, p, 8, 40, 80);
+    defer unselected_raw.deinit(alloc);
+    try testing.expect(std.mem.startsWith(u8, unselected_raw.items, try std.mem.print(&span_buf, "  {s}", .{ui_render.dim_style})));
+
+    var selected_raw = try composeRow(alloc, p, 9, 40, 80);
+    defer selected_raw.deinit(alloc);
+    try testing.expect(std.mem.startsWith(u8, selected_raw.items, try std.mem.print(&span_buf, "  {s}", .{ui_render.selected_completion_style})));
+    try testing.expect(std.mem.find(u8, selected_raw.items, "❯") == null);
+
+    const filtered_proj: Projection = .{ .active = true, .selected_model = 0, .query = "op", .snapshot = &snapshot };
+    var filtered_80 = try draw(filtered_proj, 80, 40);
+    defer filtered_80.deinit();
+    try testing.expectEqualStrings(
+        "Usage 4  today  7d  [month]  acme-design-tools-platform (fx lo… · updated 2m ago",
+        filtered_80.row(0),
+    );
+    try testing.expectEqualStrings("period        spent  requests  tokens", filtered_80.row(2));
+    try testing.expectEqualStrings("  model                            spent   share  requests  tokens", filtered_80.row(7));
+    try testing.expectEqualStrings("  anthropic/claude-opus-4-6        $5.62   39.6%        21    168K", filtered_80.row(8));
+    try testing.expectEqualStrings("  openai/gpt-5                     $3.00   21.1%        16    127K", filtered_80.row(9));
+    try testing.expectEqualStrings("  anthropic/claude-sonnet-4-5      $1.94   13.7%        22    212K", filtered_80.row(10));
+    try testing.expectEqualStrings("  openai/gpt-5-pro                 $1.48   10.4%         4     34K", filtered_80.row(11));
+    try testing.expectEqual(@as(usize, 12), filtered_80.count);
+
+    var filtered_50 = try draw(filtered_proj, 50, 40);
+    defer filtered_50.deinit();
+    try testing.expectEqualStrings(
+        "Usage 4  today  7d  [month]         updated 2m ago",
+        filtered_50.row(0),
+    );
+    try testing.expectEqualStrings("  model                            spent  requests", filtered_50.row(7));
+    try testing.expectEqualStrings("  anthropic/claude-opus-4-6        $5.62        21", filtered_50.row(8));
+    try testing.expectEqualStrings("  openai/gpt-5                     $3.00        16", filtered_50.row(9));
+    try testing.expectEqualStrings("  anthropic/claude-sonnet-4-5      $1.94        22", filtered_50.row(10));
+    try testing.expectEqualStrings("  openai/gpt-5-pro                 $1.48         4", filtered_50.row(11));
+
+    var empty_match = try draw(.{ .active = true, .query = "zzz", .snapshot = &snapshot }, 80, 40);
+    defer empty_match.deinit();
+    try testing.expectEqualStrings(
+        "Usage 0  today  7d  [month]  acme-design-tools-platform (fx lo… · updated 2m ago",
+        empty_match.row(0),
+    );
+    try testing.expectEqualStrings("  No matching models", empty_match.row(8));
+
+    var hint_80 = try input_presentation.composeUsageMenuHintRow(alloc, 80, false, p);
+    defer hint_80.deinit(alloc);
+    try testing.expect(std.mem.startsWith(u8, hint_80.items, ui_render.dim_style));
+    try testing.expect(std.mem.find(u8, hint_80.items, "↑↓ navigate     tab period     enter detail     ctrl+r refresh     esc close") != null);
+
+    var hint_50 = try input_presentation.composeUsageMenuHintRow(alloc, 50, false, p);
+    defer hint_50.deinit(alloc);
+    try testing.expect(std.mem.startsWith(u8, hint_50.items, ui_render.dim_style));
+    try testing.expect(std.mem.find(u8, hint_50.items, "↑↓ move  tab period  enter detail  ctrl+r  esc") != null);
+
+    var codex_snap = try codexSnapshot(.ready, test_business);
+    defer codex_snap.deinit();
+    var codex_filtered = try draw(.{ .active = true, .query = "luna", .snapshot = &codex_snap }, 80, 40);
+    defer codex_filtered.deinit();
+    try testing.expect(std.mem.startsWith(u8, codex_filtered.row(0), "Usage 3  today  7d  [month]"));
+    try testing.expect(std.mem.startsWith(u8, codex_filtered.row(9), "gpt-5.6-luna"));
+    var codex_empty = try draw(.{ .active = true, .query = "zzz", .snapshot = &codex_snap }, 80, 40);
+    defer codex_empty.deinit();
+    try testing.expectEqualStrings("  No matching models", codex_empty.row(9));
+
+    var grok_snap = try grokSnapshot(.ready, test_grok);
+    defer grok_snap.deinit();
+    var grok_filtered = try draw(.{ .active = true, .query = "build", .snapshot = &grok_snap }, 80, 40);
+    defer grok_filtered.deinit();
+    try testing.expect(std.mem.startsWith(u8, grok_filtered.row(0), "Usage 1 "));
+    try testing.expect(grok_filtered.find("grok build") != null and grok_filtered.find("chat") == null);
+    var grok_empty = try draw(.{ .active = true, .query = "zzz", .snapshot = &grok_snap }, 80, 40);
+    defer grok_empty.deinit();
+    try testing.expect(std.mem.startsWith(u8, grok_empty.row(0), "Usage 0 "));
+    try testing.expect(grok_empty.find("  No matching products") != null);
+}
+
+test "header shows account before freshness at 80 cols, ellipsizes or drops it before collapsing tabs, at 80, 50, and 30 columns" {
+    const alloc = testing.allocator;
+
+    var gw_models: [14]ModelRow = undefined;
+    var gw_names: [14][16]u8 = undefined;
+    for (&gw_models, 0..) |*row, i| {
+        row.* = testRow(std.mem.print(&gw_names[i], "provider/m{d:0>2}", .{i}) catch unreachable, @floatFromInt(100 - i), 10, 1000);
+    }
+    var gw = try testSnapshot(.ready, false, &gw_models);
+    defer gw.deinit();
+    gw.label = "API key (AI_GATEWAY_API_KEY)";
+    for (&gw.views) |*v| v.fetched_at_ms = test_now;
+    const gw_proj: Projection = .{ .active = true, .snapshot = &gw };
+
+    var gw_80 = try draw(gw_proj, 80, 40);
+    defer gw_80.deinit();
+    try testing.expectEqualStrings(
+        "Usage 14  today  7d  [month]     API key (AI_GATEWAY_API_KEY) · updated just now",
+        gw_80.row(0),
+    );
+    var gw_80_raw = try composeRow(alloc, gw_proj, 0, 40, 80);
+    defer gw_80_raw.deinit(alloc);
+    var dim_buf: [128]u8 = undefined;
+    try testing.expect(std.mem.find(u8, gw_80_raw.items, try std.mem.print(&dim_buf, "{s}API key (AI_GATEWAY_API_KEY) · ", .{ui_render.dim_style})) != null);
+
+    var gw_65 = try draw(gw_proj, 65, 40);
+    defer gw_65.deinit();
+    try testing.expect(std.mem.startsWith(u8, gw_65.row(0), "Usage 14  today  7d  [month]"));
+    try testing.expect(std.mem.endsWith(u8, gw_65.row(0), " · updated just now"));
+    try testing.expect(std.mem.find(u8, gw_65.row(0), "…") != null);
+
+    var gw_50 = try draw(gw_proj, 50, 40);
+    defer gw_50.deinit();
+    try testing.expectEqualStrings(
+        "Usage 14  today  7d  [month]      updated just now",
+        gw_50.row(0),
+    );
+
+    var gw_30 = try draw(gw_proj, 30, 40);
+    defer gw_30.deinit();
+    try testing.expectEqualStrings("Usage 14  [month]", gw_30.row(0));
+
+    var cx = try codexSnapshot(.ready, test_business);
+    defer cx.deinit();
+    cx.codex_at_ms = test_now;
+    const cx_proj: Projection = .{ .active = true, .snapshot = &cx };
+
+    var cx_80 = try draw(cx_proj, 80, 40);
+    defer cx_80.deinit();
+    try testing.expectEqualStrings(
+        "Usage 9  today  7d  [month]           codex (ChatGPT), samdoe · updated just now",
+        cx_80.row(0),
+    );
+    var cx_80_raw = try composeRow(alloc, cx_proj, 0, 40, 80);
+    defer cx_80_raw.deinit(alloc);
+    try testing.expect(std.mem.find(u8, cx_80_raw.items, try std.mem.print(&dim_buf, "{s}codex (ChatGPT), samdoe · ", .{ui_render.dim_style})) != null);
+
+    var cx_50 = try draw(cx_proj, 50, 40);
+    defer cx_50.deinit();
+    try testing.expectEqualStrings(
+        "Usage 9  today  7d  [month]       updated just now",
+        cx_50.row(0),
+    );
+
+    var cx_30 = try draw(cx_proj, 30, 40);
+    defer cx_30.deinit();
+    try testing.expectEqualStrings("Usage 9  [month]", cx_30.row(0));
+
+    var gk = try grokSnapshot(.ready, test_grok);
+    defer gk.deinit();
+    gk.grok_at_ms = test_now;
+    const gk_proj: Projection = .{ .active = true, .snapshot = &gk };
+
+    var gk_80 = try draw(gk_proj, 80, 40);
+    defer gk_80.deinit();
+    try testing.expectEqualStrings(
+        "Usage 2                                            grok (xAI) · updated just now",
+        gk_80.row(0),
+    );
+
+    var gk_50 = try draw(gk_proj, 50, 40);
+    defer gk_50.deinit();
+    try testing.expectEqualStrings(
+        "Usage 2              grok (xAI) · updated just now",
+        gk_50.row(0),
+    );
+
+    var gk_30 = try draw(gk_proj, 30, 40);
+    defer gk_30.deinit();
+    try testing.expectEqualStrings("Usage 2       updated just now", gk_30.row(0));
+
+    var long_codex_usage = test_business;
+    var long_profile = test_profile;
+    long_profile.name = "Alexandria Quintessa Vandermeer-Okonkwo";
+    long_codex_usage.profile = long_profile;
+    var long_cx = try codexSnapshot(.ready, long_codex_usage);
+    defer long_cx.deinit();
+    long_cx.codex_at_ms = test_now;
+    var long_cx_80 = try draw(.{ .active = true, .snapshot = &long_cx }, 80, 40);
+    defer long_cx_80.deinit();
+    try testing.expectEqualStrings(
+        "Usage 9  today  7d  [month]  codex (ChatGPT), Alexandria Qui… · updated just now",
+        long_cx_80.row(0),
+    );
+
+    const plan_only_usage: usage.codex.Usage = .{ .plan = "pro", .profile = long_profile };
+    var plan_only = try codexSnapshot(.ready, plan_only_usage);
+    defer plan_only.deinit();
+    plan_only.codex_at_ms = test_now;
+    var plan_only_50 = try draw(.{ .active = true, .snapshot = &plan_only }, 50, 40);
+    defer plan_only_50.deinit();
+    try testing.expectEqualStrings(
+        "Usage: codex (ChatGPT), Alexand…  updated just now",
+        plan_only_50.row(0),
+    );
 }

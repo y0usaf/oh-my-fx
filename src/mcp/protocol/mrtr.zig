@@ -1,23 +1,13 @@
-//! Multi round-trip requests (2026): reading an `input_required` result,
-//! checking its input requests against the client's capabilities, and
-//! writing a retry's `inputResponses` and `requestState`. Keys and the state
-//! stay raw JSON tokens, copied exactly as the server wrote them, so the
-//! retry answers exactly the keys it was asked and echoes the state byte for
-//! byte. Pure.
-
 const std = @import("std");
 const wire = @import("wire.zig");
 
-/// Input requests in one round.
 pub const max_requests = 16;
 
 pub const Kind = enum { elicitation, sampling, roots };
 
 pub const Request = struct {
-    /// The key as the server wrote it: a JSON string token.
     key: []const u8,
     kind: Kind,
-    /// The request object, `method` and `params`.
     raw: []const u8,
     params: ?[]const u8,
 };
@@ -25,7 +15,6 @@ pub const Request = struct {
 pub const Round = struct {
     requests: [max_requests]Request = undefined,
     count: u8 = 0,
-    /// The requestState as the server wrote it: a JSON string token.
     state: ?[]const u8 = null,
 
     pub fn slice(r: *const Round) []const Request {
@@ -33,11 +22,6 @@ pub const Round = struct {
     }
 };
 
-/// Reads an `input_required` result (the raw `result` object) into `round`;
-/// its slices point into `result`. Malformed: neither field, a
-/// requestState that isn't a string, inputRequests that isn't an object, a
-/// request whose method isn't elicitation, sampling, or roots, a key written
-/// twice, or more than `max_requests`.
 pub fn parse(result: []const u8, round: *Round) error{Malformed}!void {
     round.* = .{};
     var found: [2]?[]const u8 = undefined;
@@ -51,7 +35,7 @@ pub fn parse(result: []const u8, round: *Round) error{Malformed}!void {
         fields.init(requests) catch return error.Malformed;
         while (fields.next() catch return error.Malformed) |field| {
             if (round.count == max_requests) return error.Malformed;
-            for (round.slice()) |other| if (std.mem.eql(u8, other.key, field.key)) return error.Malformed;
+            for (round.slice()) |other| if (wire.sameString(other.key, field.key)) return error.Malformed;
             var parts: [2]?[]const u8 = undefined;
             wire.objectFields(field.value, &.{ "method", "params" }, &parts) catch return error.Malformed;
             const method = wire.plainString(parts[0] orelse return error.Malformed) orelse return error.Malformed;
@@ -70,10 +54,6 @@ pub fn parse(result: []const u8, round: *Round) error{Malformed}!void {
     if (round.count == 0 and round.state == null) return error.Malformed;
 }
 
-/// Whether `capabilities` (the client's, a JSON object) declares what
-/// `request` needs. URL-mode elicitation needs `elicitation.url`; form mode,
-/// the default, needs `elicitation.form`, or an `elicitation` with neither,
-/// which means form.
 pub fn supported(capabilities: []const u8, request: Request) bool {
     var caps: [3]?[]const u8 = undefined;
     wire.objectFields(capabilities, &.{ "elicitation", "sampling", "roots" }, &caps) catch return false;
@@ -92,22 +72,17 @@ pub fn supported(capabilities: []const u8, request: Request) bool {
     }
 }
 
-/// Whether the client declared what every request in `round` needs.
 pub fn allSupported(capabilities: []const u8, round: *const Round) bool {
     for (round.slice()) |r| if (!supported(capabilities, r)) return false;
     return true;
 }
 
-/// A retry's additions: one answer per input request, raw JSON in the order
-/// of `requests`, and the requestState to echo, if any.
 pub const Retry = struct {
     requests: []const Request = &.{},
     values: []const []const u8 = &.{},
     state: ?[]const u8 = null,
 };
 
-/// Writes `inputResponses`, under each request's own key token, and
-/// `requestState`, each only when there is one.
 pub fn writeRetry(w: *wire.Writer, retry: Retry) wire.EncodeError!void {
     std.debug.assert(retry.requests.len == retry.values.len);
     if (retry.requests.len > 0) {
@@ -177,6 +152,63 @@ test "input requests need the capability they use" {
     try testing.expect(supported("{\"sampling\":{}}", sampling));
 }
 
+test "a URL question needs the url capability whether or not its mode is written with an escape" {
+    const url: Request = .{ .key = "\"k\"", .kind = .elicitation, .raw = "{}", .params = "{\"m\\u006fde\":\"url\",\"url\":\"https://x\"}" };
+    try testing.expect(!supported("{\"elicitation\":{\"form\":{}}}", url));
+    try testing.expect(supported("{\"elicitation\":{\"url\":{}}}", url));
+    try testing.expect(!supported("{\"elicitation\":{}}", url));
+}
+
+test "a requestState and inputRequests written with escapes are read" {
+    var round: Round = undefined;
+    try parse("{\"input\\u0052equests\":{\"k\":{\"method\":\"roots/list\"}},\"request\\u0053tate\":\"s\"}", &round);
+    try testing.expectEqual(@as(u8, 1), round.count);
+    try testing.expectEqualStrings("\"s\"", round.state orelse "(no state)");
+    try testing.expectError(error.Malformed, parse("{\"requestState\":\"a\",\"request\\u0053tate\":\"b\",\"inputRequests\":{}}", &round));
+}
+
+test "two input request keys that are one name once decoded make the round malformed" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const method = "{\"method\":\"roots/list\"}";
+    const same = [_][2][]const u8{
+        .{ "\"k\"", "\"\\u006b\"" },
+        .{ "\"\\u006b\"", "\"k\"" },
+        .{ "\"\\u006B\"", "\"\\u006b\"" },
+        .{ "\"caf\\u00e9\"", "\"caf\u{e9}\"" },
+        .{ "\"\\ud83d\\ude00\"", "\"\u{1f600}\"" },
+        .{ "\"a\\/b\"", "\"a/b\"" },
+    };
+    for (same) |pair| {
+        var round: Round = undefined;
+        const text = try a.print("{{\"inputRequests\":{{{s}:{s},{s}:{s}}}}}", .{ pair[0], method, pair[1], method });
+        try testing.expectError(error.Malformed, parse(text, &round));
+    }
+}
+
+test "input request keys that differ once decoded stay apart, each kept as written" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const method = "{\"method\":\"roots/list\"}";
+    const apart = [_][2][]const u8{
+        .{ "\"k\"", "\"k2\"" },
+        .{ "\"k\"", "\"k\\u0000\"" },
+        .{ "\"\\u00e9\"", "\"e\"" },
+        .{ "\"\\u0131\"", "\"i\"" },
+        .{ "\"\\u006b\"", "\"\\u006c\"" },
+    };
+    for (apart) |pair| {
+        var round: Round = undefined;
+        const text = try a.print("{{\"inputRequests\":{{{s}:{s},{s}:{s}}}}}", .{ pair[0], method, pair[1], method });
+        try parse(text, &round);
+        try testing.expectEqual(@as(u8, 2), round.count);
+        try testing.expectEqualStrings(pair[0], round.requests[0].key);
+        try testing.expectEqualStrings(pair[1], round.requests[1].key);
+    }
+}
+
 test "a retry answers each key as written and echoes the state, or leaves both out" {
     var round: Round = .{};
     try parse("{\"inputRequests\":{\"a\\u0062\":{\"method\":\"roots/list\"}},\"requestState\":\"s\\u00e9\"}", &round);
@@ -194,4 +226,49 @@ test "a retry answers each key as written and echoes the state, or leaves both o
     try writeRetry(&bare, .{});
     try bare.end();
     try testing.expectEqualStrings("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{}}", out.written());
+}
+
+test "a retry gives back hostile keys and a requestState exactly as the server wrote them" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const long_key = try a.alloc(u8, 257);
+    @memset(long_key, 'k');
+    long_key[0] = '"';
+    long_key[256] = '"';
+    const keys = [_][]const u8{ "\"\\u0061b\"", "\"caf\\u00e9 \\ud83d\\ude00 é 😀\"", "\"q\\\"u\\\\o\\/te\"", long_key };
+    const state = "\"{\\\"b\\\": 1,  \\\"a\\\":[2 , 3]}\\t \\u0061 é \\ud83d\\ude00 \\n  \"";
+
+    var result: std.Io.Writer.Allocating = .init(a);
+    try result.writer.writeAll("{\"resultType\":\"input_required\", \"inputRequests\" : {");
+    for (keys, 0..) |key, index| {
+        if (index > 0) try result.writer.writeAll(" ,\n");
+        try result.writer.print("{s}:{{\"method\":\"roots/list\"}}", .{key});
+    }
+    try result.writer.print("}}, \"requestState\" : {s} }}", .{state});
+
+    var round: Round = .{};
+    try parse(result.written(), &round);
+    try testing.expectEqual(@as(u8, keys.len), round.count);
+    const values = [_][]const u8{ "{\"roots\":[]}", "{\"roots\":[]}", "{\"roots\":[]}", "{\"roots\":[]}" };
+    var out: std.Io.Writer.Allocating = .init(a);
+    var w: wire.Writer = try .request(&out.writer, 9, "tools/call", .{});
+    try writeRetry(&w, .{ .requests = round.slice(), .values = &values, .state = round.state });
+    try w.end();
+    var expected: std.Io.Writer.Allocating = .init(a);
+    try expected.writer.writeAll("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"inputResponses\":{");
+    for (keys, values, 0..) |key, value, index| {
+        if (index > 0) try expected.writer.writeByte(',');
+        try expected.writer.print("{s}:{s}", .{ key, value });
+    }
+    try expected.writer.print("}},\"requestState\":{s}}}}}", .{state});
+    try testing.expectEqualStrings(expected.written(), out.written());
+}
+
+test "a round keeps its requests in the order the server wrote them" {
+    var round: Round = .{};
+    try parse("{\"inputRequests\":{\"z\":{\"method\":\"roots/list\"},\"a\":{\"method\":\"roots/list\"},\"m\":{\"method\":\"roots/list\"}}}", &round);
+    try testing.expectEqualStrings("\"z\"", round.requests[0].key);
+    try testing.expectEqualStrings("\"a\"", round.requests[1].key);
+    try testing.expectEqualStrings("\"m\"", round.requests[2].key);
 }

@@ -1,0 +1,513 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const credentials = @import("../auth/credentials.zig");
+const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
+const gateway_provider = @import("../gateway/gateway_provider.zig");
+const token_pass = @import("../gateway/token_pass.zig");
+const token_pass_check = @import("../gateway/token_pass_check.zig");
+const token_pass_memory = @import("../gateway/token_pass_memory.zig");
+const token_pass_team = @import("../gateway/token_pass_team.zig");
+const config_runtime = @import("../config/config_runtime.zig");
+const provider_runtime = @import("provider_runtime.zig");
+const session_commands = @import("../session/session_commands.zig");
+const app_agents_runtime = @import("app_agents_runtime.zig");
+const app_worker_runtime = @import("app_worker_runtime.zig");
+
+const Allocator = std.mem.Allocator;
+const State = token_pass_check.State;
+const Readiness = token_pass_check.Readiness;
+const first_prompt_wait_ms = token_pass_check.first_prompt_wait_ms;
+const name = token_pass_check.name;
+const answerOf = token_pass_check.answerOf;
+const saveAnswer = token_pass_check.saveAnswer;
+const answerLabel = token_pass_check.answerLabel;
+
+pub fn Runtime(comptime App: type) type {
+    return struct {
+        const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+
+        pub fn start(app: *App) void {
+            if (comptime builtin.single_threaded or !@hasField(App, "token_pass_check")) return;
+            if (provider_runtime.providerOf(app, &app.main_agent) != .gateway) return;
+            const credential = app.auth.queuedPromptCredential() orelse return;
+            if (credentials.sourceRefreshable(credential.source) and app.auth.credentialNeedsRefresh()) {
+                debug_trace.logf("token_pass", "check deferred reason=credential_refresh_required", .{});
+                return;
+            }
+            const named = name(app.alloc, credential.source, credential.api_key, credential.account orelse app.auth.accountId(), credential.gateway_team) orelse return;
+            const state = &app.token_pass_check;
+            if (state.asked) |asked| if (std.mem.eql(u8, &asked, &named.asked)) {
+                const has_pass = state.answer == .has_pass;
+                if ((app.model_cache.tokenPassStatus() == .active) != has_pass) app.model_cache.adoptSavedTokenPass(state.answer);
+                return;
+            };
+
+            if (state.lookup.task != null) debug_trace.logf("token_pass", "check dropped reason=credential_changed", .{});
+            state.lookup.deinit();
+            state.asked = named.asked;
+            state.saved_as = named.saved_as;
+            state.started_ms = null;
+            state.heard = false;
+            const saved: ?token_pass.Answer = if (io_mod.homeDir()) |home|
+                if (named.saved_as) |id| token_pass_memory.load(app.alloc, home, &id) else null
+            else
+                null;
+            state.had_saved = saved != null;
+            state.answer = saved;
+            app.model_cache.adoptSavedTokenPass(saved);
+            applyStartModel(app) catch |err| {
+                debug_trace.logf("token_pass", "start model not applied source=saved err={s}", .{@errorName(err)});
+            };
+
+            const input: gateway_provider.CreditsLookupInput = .{
+                .credential = credential.api_key,
+                .credential_source = credential.source,
+                .tenant = credential.gateway_team,
+            };
+            _ = state.lookup.start(app.creditsProvider(), input, null, 0) catch |err| {
+                debug_trace.logf("token_pass", "check start failed err={s}", .{@errorName(err)});
+                state.start_settled = true;
+                return;
+            };
+            state.started_ms = io_mod.awakeMilliTimestamp();
+            debug_trace.logf("token_pass", "check started saved={s}", .{answerLabel(saved)});
+        }
+
+        pub fn collect(app: *App) !bool {
+            if (comptime !@hasField(App, "token_pass_check")) return false;
+            const state = &app.token_pass_check;
+            var result = state.lookup.take() orelse return false;
+            defer result.deinit();
+            state.started_ms = null;
+            const answer = answerOf(result.snapshot);
+            if (answer) |fresh| record(app, fresh, "credits_check");
+            debug_trace.logf("token_pass", "check answered answer={s}", .{answerLabel(answer)});
+            try applyStartModel(app);
+            try noteStartModel(app);
+            if (answer != null) state.start_settled = true;
+            return true;
+        }
+
+        pub fn adoptPrepared(
+            app: *App,
+            credits_answer: ?token_pass.Answer,
+            catalog_has_marks: bool,
+        ) !void {
+            if (comptime !@hasField(App, "model_cache") or !@hasDecl(@FieldType(App, "model_cache"), "observeTokenPassAnswer")) return;
+            if (provider_runtime.provider(app) != .gateway) return;
+
+            if (credits_answer) |fresh| {
+                if (comptime @hasField(App, "token_pass_check")) {
+                    const state = &app.token_pass_check;
+                    if (app.auth.queuedPromptCredential()) |credential| {
+                        if (name(app.alloc, credential.source, credential.api_key, credential.account orelse app.auth.accountId(), credential.gateway_team)) |named| {
+                            const same_team = if (state.asked) |asked| std.mem.eql(u8, &asked, &named.asked) else false;
+                            state.lookup.deinit();
+                            state.asked = named.asked;
+                            state.saved_as = named.saved_as;
+                            state.started_ms = null;
+                            if (!same_team) {
+                                state.had_saved = false;
+                                state.answer = null;
+                                state.heard = false;
+                            }
+                        }
+                    }
+                    record(app, fresh, "credits_check");
+                    try applyStartModel(app);
+                    try noteStartModel(app);
+                    state.start_settled = true;
+                    return;
+                }
+                app.model_cache.observeTokenPassAnswer(fresh, "credits_check");
+                return;
+            }
+
+            if (catalog_has_marks) {
+                if (comptime @hasField(App, "token_pass_check")) {
+                    start(app);
+                    record(app, .has_pass, token_pass_team.catalog_source);
+                    try applyStartModel(app);
+                    try noteStartModel(app);
+                    return;
+                }
+                app.model_cache.observeTokenPassAnswer(.has_pass, token_pass_team.catalog_source);
+                return;
+            }
+
+            if (comptime @hasField(App, "token_pass_check")) start(app);
+        }
+
+        pub fn record(app: *App, answer: token_pass.Answer, source: []const u8) void {
+            app.model_cache.observeTokenPassAnswer(answer, source);
+            if (comptime !@hasField(App, "token_pass_check")) return;
+            const state = &app.token_pass_check;
+            state.heard = true;
+            if (state.answer == answer) return;
+            state.answer = answer;
+            if (state.saved_as) |id| if (io_mod.homeDir()) |home| saveAnswer(app.alloc, home, &id, answer);
+        }
+
+        pub fn observeCatalog(app: *App) void {
+            if (comptime !@hasField(App, "model_cache") or !@hasField(App, "token_pass_check")) return;
+            if (provider_runtime.providerOf(app, &app.main_agent) != .gateway) return;
+            if (app.model_cache.tokenPassStatus() == .active or !token_pass_team.catalogAnswers()) return;
+            record(app, .has_pass, token_pass_team.catalog_source);
+            applyStartModel(app) catch |err| {
+                debug_trace.logf("token_pass", "start model not applied source=catalog err={s}", .{@errorName(err)});
+            };
+            noteStartModel(app) catch |err| {
+                debug_trace.logf("token_pass", "start model notice not written source=catalog err={s}", .{@errorName(err)});
+            };
+        }
+
+        pub fn observeServedBy(app: *App, served_by: []const u8) void {
+            if (token_pass.isTokenPassProvider(served_by)) record(app, .has_pass, "served_by");
+        }
+
+        pub fn observeErrorText(app: *App, text: []const u8) void {
+            if (token_pass.deniedCause(text) == .no_active_pass) record(app, .no_pass, "denied");
+        }
+
+        pub fn collectPendingPrompt(app: *App, agent: *AppAgent) Readiness {
+            if (comptime !@hasField(App, "token_pass_check")) return .current;
+            const state = &app.token_pass_check;
+            if (state.start_settled) return .current;
+            if (agent != &app.main_agent or agent.session.agent.history.items.len != 0 or
+                state.start_model_source != .compiled_default)
+            {
+                state.start_settled = true;
+                return .current;
+            }
+            if (state.holdsFirstPrompt(io_mod.awakeMilliTimestamp())) return .pending;
+            if (state.started_ms != null and state.answer == null) {
+                debug_trace.logf("token_pass", "first prompt sent before the check answered wait_ms={d}", .{first_prompt_wait_ms});
+            }
+            state.start_settled = true;
+            return .current;
+        }
+
+        fn applyStartModel(app: *App) !void {
+            const state = &app.token_pass_check;
+            if (state.start_settled) return;
+            if (state.start_model_source != .compiled_default) return;
+            if (!app_agents_runtime.Runtime(App).firstOpen(app)) {
+                debug_trace.logf("token_pass", "start model dropped reason=first_instance_closed", .{});
+                return;
+            }
+            const seed = &app.instances.seed;
+            const agent = &app.main_agent;
+            if (provider_runtime.providerOf(app, agent) != .gateway) return;
+            if (agent.session.agent.history.items.len != 0) return;
+            const has_pass = app.model_cache.tokenPassStatus() == .active;
+            const current = provider_runtime.modelOf(app, agent);
+            const target = token_pass.startModelFor(current, seed.configured_model, has_pass) orelse return;
+            if (std.mem.eql(u8, current, target)) return;
+            debug_trace.logf("token_pass", "start model={s}", .{target});
+            try session_commands.Commands(App).adoptStartModel(app, agent, target, if (has_pass) false else seed.fast_mode);
+            state.fx_moved_to_default = has_pass;
+            if (!has_pass and state.default_noted) {
+                const body = try app.alloc.print("Token Pass is not active, so fx uses {s}. Change it with /model.", .{target});
+                defer app.alloc.free(body);
+                try pushFirstInstanceNotice(app, body);
+                state.default_noted = false;
+            }
+            try noteStartModel(app);
+        }
+
+        fn pushFirstInstanceNotice(app: *App, body: []const u8) !void {
+            try app_worker_runtime.Runtime(App).pushSemanticNotice(app, &app.main_agent, .{
+                .topic = "",
+                .tone = .neutral,
+                .body = body,
+            });
+        }
+
+        fn noteStartModel(app: *App) !void {
+            const state = &app.token_pass_check;
+            if (!app_agents_runtime.Runtime(App).firstOpen(app)) {
+                if (state.shouldNoteDefault(state.lookup.task != null, app.model_cache.tokenPassStatus() == .active, true)) {
+                    debug_trace.logf("token_pass", "start model note dropped reason=first_instance_closed", .{});
+                }
+                return;
+            }
+            const model_is_default = std.mem.eql(u8, provider_runtime.modelOf(app, &app.main_agent), token_pass.default_model);
+            if (!state.shouldNoteDefault(state.lookup.task != null, app.model_cache.tokenPassStatus() == .active, model_is_default)) return;
+            try pushFirstInstanceNotice(app, token_pass.default_model_notice);
+            state.default_noted = true;
+            debug_trace.logf("token_pass", "start model noted model={s}", .{token_pass.default_model});
+        }
+    };
+}
+
+test "token pass check: a Token Pass notice that could not be written counts as not shown" {
+    const FakeApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        token_pass_check: State = .{ .heard = true, .fx_moved_to_default = true },
+        main_agent: struct {} = .{},
+        selected_model: std.ArrayList(u8) = .empty,
+        model_cache: struct {
+            pub fn tokenPassStatus(_: *const @This()) token_pass.Status {
+                return .active;
+            }
+        } = .{},
+        fail_notice: bool = true,
+        notices: usize = 0,
+
+        pub fn pushWorkerEvent(self: *@This(), event: anytype) !void {
+            if (self.fail_notice) return error.InjectedNoticeFailure;
+            defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+            const notice = event.semantic_notice;
+            try std.testing.expectEqualStrings(token_pass.default_model_notice, notice.body);
+            self.notices += 1;
+        }
+    };
+    var app: FakeApp = .{};
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(std.testing.allocator);
+    try app.selected_model.appendSlice(std.testing.allocator, token_pass.default_model);
+
+    try std.testing.expectError(error.InjectedNoticeFailure, Runtime(FakeApp).noteStartModel(&app));
+    try std.testing.expect(!app.token_pass_check.default_noted);
+
+    app.fail_notice = false;
+    try Runtime(FakeApp).noteStartModel(&app);
+    try Runtime(FakeApp).noteStartModel(&app);
+    try std.testing.expectEqual(@as(usize, 1), app.notices);
+    try std.testing.expect(app.token_pass_check.default_noted);
+}
+
+const TokenPassTrace = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+
+    fn start(alloc: std.mem.Allocator) !TokenPassTrace {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(dir_path);
+        const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, "trace.log" });
+        errdefer alloc.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(alloc, path, "token_pass");
+        return .{ .tmp = tmp, .path = path };
+    }
+
+    fn finish(self: *const TokenPassTrace, alloc: std.mem.Allocator) ![]u8 {
+        debug_trace.shutdown();
+        var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{}) catch |err| switch (err) {
+            error.FileNotFound => return alloc.dupe(u8, ""),
+            else => return err,
+        };
+        defer file.close(io_mod.getIo());
+        return io_mod.readFileToEnd(alloc, &file, 4096);
+    }
+
+    fn deinit(self: *TokenPassTrace, alloc: std.mem.Allocator) void {
+        debug_trace.resetForTest();
+        alloc.free(self.path);
+        self.tmp.cleanup();
+    }
+};
+
+const ClosedFirstStartFakeApp = struct {
+    alloc: std.mem.Allocator = std.testing.allocator,
+    workspace_root: []const u8 = "/Users/example/project",
+    fast_mode: bool = false,
+    shell: struct {
+        render_requests: struct {
+            pub fn request(_: *@This(), _: anytype) void {}
+        } = .{},
+    } = .{},
+    token_pass_check: State = .{ .heard = true },
+    main_agent: @import("../agents/agents.zig").Agent = .{},
+    screen_owner: ?*@import("../agents/agents.zig").Agent = null,
+    instances: struct {
+        first_open: bool = true,
+        seed: struct {
+            configured_model: []const u8 = "test/configured-model",
+            fast_mode: bool = false,
+        } = .{},
+    } = .{},
+    selected_provider: @import("../config/model_provider.zig").ProviderId = .gateway,
+    selected_model: std.ArrayList(u8) = .empty,
+    model_cache: struct {
+        status: token_pass.Status = .active,
+        observed: usize = 0,
+
+        pub fn tokenPassStatus(self: *const @This()) token_pass.Status {
+            return self.status;
+        }
+
+        pub fn observeTokenPassAnswer(self: *@This(), _: token_pass.Answer, _: []const u8) void {
+            self.observed += 1;
+        }
+    } = .{},
+    notices: usize = 0,
+
+    pub fn writeDomainNotice(self: *@This(), _: anytype, _: bool) !void {
+        self.notices += 1;
+    }
+};
+
+test "token pass check: a closed first instance takes no start model" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{ .instances = .{ .first_open = false } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, app.instances.seed.configured_model);
+
+    var capture = try TokenPassTrace.start(alloc);
+    defer capture.deinit(alloc);
+    try Runtime(ClosedFirstStartFakeApp).applyStartModel(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqualStrings(app.instances.seed.configured_model, app.selected_model.items);
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    try std.testing.expect(!app.token_pass_check.fx_moved_to_default);
+    try std.testing.expect(std.mem.find(u8, trace, "start model dropped reason=first_instance_closed") != null);
+}
+
+test "token pass check: a settled start traces no drop when the first instance has closed" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{
+        .instances = .{ .first_open = false },
+        .token_pass_check = .{ .heard = true, .start_settled = true },
+    };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+
+    var capture = try TokenPassTrace.start(alloc);
+    defer capture.deinit(alloc);
+    try Runtime(ClosedFirstStartFakeApp).applyStartModel(&app);
+    try Runtime(ClosedFirstStartFakeApp).noteStartModel(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expect(std.mem.find(u8, trace, "dropped") == null);
+}
+
+test "token pass check: a closed first instance writes no start-model notice" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{
+        .instances = .{ .first_open = false },
+        .token_pass_check = .{ .heard = true, .fx_moved_to_default = true },
+    };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, token_pass.default_model);
+
+    var capture = try TokenPassTrace.start(alloc);
+    defer capture.deinit(alloc);
+    try Runtime(ClosedFirstStartFakeApp).noteStartModel(&app);
+    const trace = try capture.finish(alloc);
+    defer alloc.free(trace);
+
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    try std.testing.expect(!app.token_pass_check.default_noted);
+    try std.testing.expect(std.mem.find(u8, trace, "start model note dropped reason=first_instance_closed") != null);
+}
+
+test "token pass check: the start model goes to the first instance while another instance is on show" {
+    const alloc = std.testing.allocator;
+    var app: ClosedFirstStartFakeApp = .{ .token_pass_check = .{ .heard = true } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, app.instances.seed.configured_model);
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    shown.session_persistence.session_preferences = .{
+        .provider = .gateway,
+        .model = try alloc.dupe(u8, "shown/model"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    try Runtime(ClosedFirstStartFakeApp).applyStartModel(&app);
+
+    try std.testing.expectEqualStrings(token_pass.default_model, app.selected_model.items);
+    try std.testing.expectEqualStrings("shown/model", shown.session_persistence.session_preferences.?.model);
+    try std.testing.expectEqual(@as(usize, 0), app.notices);
+    var events = app.main_agent.worker.takeEvents();
+    defer events.deinit(std.heap.c_allocator);
+    defer for (events.items) |event| worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+    try std.testing.expectEqual(@as(usize, 1), events.items.len);
+    try std.testing.expectEqualStrings(token_pass.default_model_notice, events.items[0].semantic_notice.body);
+}
+
+test "token pass check: a catalog with Token Pass marks answers for a gateway first instance while a Codex instance is on show" {
+    const alloc = std.testing.allocator;
+    const model_catalog = @import("../gateway/model_catalog.zig");
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    var entries = [_]model_catalog.ModelCatalogEntry{
+        .{ .id = @constCast("zai/glm-5.3"), .model_type = @constCast("language"), .token_pass = true },
+    };
+    token_pass_team.publishCatalog(&entries);
+    var app: ClosedFirstStartFakeApp = .{ .model_cache = .{ .status = .unknown } };
+    defer app.token_pass_check.deinit();
+    defer app.selected_model.deinit(alloc);
+    try app.selected_model.appendSlice(alloc, app.instances.seed.configured_model);
+    var shown: @import("../agents/agents.zig").Agent = .{};
+    shown.session_persistence.session_preferences = .{
+        .provider = .codex,
+        .model = try alloc.dupe(u8, "gpt-5.4-mini"),
+        .effort = .auto,
+        .fast_mode = false,
+    };
+    defer alloc.free(shown.session_persistence.session_preferences.?.model);
+    app.screen_owner = &shown;
+
+    Runtime(ClosedFirstStartFakeApp).observeCatalog(&app);
+
+    try std.testing.expectEqual(@as(usize, 1), app.model_cache.observed);
+    try std.testing.expect(app.token_pass_check.heard);
+}
+
+test "token pass check: collectPendingPrompt settles at once when a model was already chosen" {
+    const FakeApp = struct {
+        token_pass_check: State = .{},
+        main_agent: struct {
+            session: struct {
+                agent: struct {
+                    history: struct {
+                        items: []const u8 = &.{},
+                    } = .{},
+                } = .{},
+            } = .{},
+        } = .{},
+        instances: struct {
+            seed: struct {
+                model_source: config_runtime.ModelSource = .compiled_default,
+            } = .{},
+        } = .{},
+    };
+    const now = io_mod.awakeMilliTimestamp();
+
+    for ([_]config_runtime.ModelSource{ .user_global, .user_workspace, .process_override }) |source| {
+        var app: FakeApp = .{
+            .token_pass_check = .{ .started_ms = now, .start_model_source = source },
+            .instances = .{ .seed = .{ .model_source = source } },
+        };
+        try std.testing.expectEqual(Readiness.current, Runtime(FakeApp).collectPendingPrompt(&app, &app.main_agent));
+        try std.testing.expect(app.token_pass_check.start_settled);
+    }
+
+    var profile_app: FakeApp = .{
+        .token_pass_check = .{ .started_ms = now, .start_model_source = .process_override },
+        .instances = .{ .seed = .{ .model_source = .compiled_default } },
+    };
+    try std.testing.expectEqual(Readiness.current, Runtime(FakeApp).collectPendingPrompt(&profile_app, &profile_app.main_agent));
+    try std.testing.expect(profile_app.token_pass_check.start_settled);
+
+    var default_app: FakeApp = .{
+        .token_pass_check = .{ .started_ms = now, .start_model_source = .compiled_default },
+        .instances = .{ .seed = .{ .model_source = .compiled_default } },
+    };
+    try std.testing.expectEqual(Readiness.pending, Runtime(FakeApp).collectPendingPrompt(&default_app, &default_app.main_agent));
+    try std.testing.expect(!default_app.token_pass_check.start_settled);
+}

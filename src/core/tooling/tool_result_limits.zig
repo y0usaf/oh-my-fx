@@ -1,7 +1,9 @@
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const tool_result_cut_marker = @import("../shared/tool_result_cut_marker.zig");
 const types = @import("../shared/types.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const Allocator = std.mem.Allocator;
 
 pub const default_max_tool_result_bytes: usize = 64 * 1024;
@@ -16,7 +18,6 @@ pub const PreparedModelOutput = struct {
     truncated: bool,
 };
 
-/// Returns an owned sanitized copy before any model cap.
 pub fn prepareSanitizedOutput(
     alloc: Allocator,
     raw: []const u8,
@@ -52,11 +53,15 @@ pub fn prepareModelOutputWithTruncation(
     const scratch = scratch_impl.allocator();
 
     const sanitized = try text_utils.sanitizeModelText(scratch, raw);
+    if (sanitized.len <= max_bytes) return .{
+        .model_output = try alloc.dupe(u8, sanitized),
+        .truncated = false,
+    };
     const capped = try truncateText(scratch, .{
         .text = sanitized,
         .max_bytes = max_bytes,
         .marker = try scratch.print(
-            "\n... [tool result truncated for {s}: original {d} bytes; cap is {d} bytes]\n",
+            tool_result_cut_marker.cut_marker_format,
             .{ tool_name, sanitized.len, max_bytes },
         ),
         .trace_scope = "tool",
@@ -64,7 +69,7 @@ pub fn prepareModelOutputWithTruncation(
     });
     return .{
         .model_output = try alloc.dupe(u8, capped),
-        .truncated = sanitized.len > max_bytes,
+        .truncated = true,
     };
 }
 
@@ -74,6 +79,16 @@ pub fn modelProjectionPreservesText(
 ) error{OutOfMemory}!bool {
     const sanitized = try text_utils.sanitizeModelText(request_scratch, raw);
     return std.mem.eql(u8, raw, sanitized);
+}
+
+test "a result that fits leaves only its copy in the caller's arena" {
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const raw = "a read_file result that fits under the cap";
+    const prepared = try prepareModelOutputWithTruncation(turn.allocator(), "read_file", raw, default_max_tool_result_bytes);
+    try std.testing.expectEqualStrings(raw, prepared.model_output);
+    try std.testing.expect(!prepared.truncated);
+    try std.testing.expectEqual(raw.len, turn.requested_bytes);
 }
 
 test "model projection stability rejects non-utf8 identities" {
@@ -123,23 +138,29 @@ pub const TruncateOptions = struct {
     trace_label: []const u8 = "result",
 };
 
+pub const TruncatedParts = struct {
+    kept: []const u8,
+    cut: bool,
+};
+
+pub fn truncatedParts(text: []const u8, max_bytes: usize, marker: []const u8) TruncatedParts {
+    if (text.len <= max_bytes) return .{ .kept = text, .cut = false };
+    const prefix_cap = if (max_bytes > marker.len) max_bytes - marker.len else 0;
+    return .{ .kept = text[0..text_utils.utf8BackwardBoundary(text, prefix_cap)], .cut = true };
+}
+
 pub fn truncateText(arena: std.mem.Allocator, opts: TruncateOptions) ![]const u8 {
-    if (opts.text.len <= opts.max_bytes) return opts.text;
+    const parts = truncatedParts(opts.text, opts.max_bytes, opts.marker);
+    if (!parts.cut) return parts.kept;
 
-    const prefix_cap = if (opts.max_bytes > opts.marker.len)
-        opts.max_bytes - opts.marker.len
-    else
-        0;
-    const prefix_len = text_utils.utf8BackwardBoundary(opts.text, prefix_cap);
-
-    debug_trace.logf(
+    debug_trace.logfDynamic(
         opts.trace_scope,
         "model-facing tool result truncated label={s} original_bytes={d} cap_bytes={d}",
         .{ opts.trace_label, opts.text.len, opts.max_bytes },
     );
 
-    if (prefix_len == 0) return try arena.dupe(u8, opts.marker);
-    return try std.mem.concat(arena, u8, &.{ opts.text[0..prefix_len], opts.marker });
+    if (parts.kept.len == 0) return try arena.dupe(u8, opts.marker);
+    return try std.mem.concat(arena, u8, &.{ parts.kept, opts.marker });
 }
 
 test "prepareModelOutput preserves secret-shaped assignments verbatim" {
@@ -185,6 +206,8 @@ test "prepareModelOutput caps chatty output with explicit marker" {
 
     try std.testing.expect(output.len <= 128);
     try std.testing.expect(std.mem.find(u8, output, "... [tool result truncated for grep_files: original 256 bytes; cap is 128 bytes]") != null);
+    const marker = tool_result_cut_marker.cut_marker_start ++ "grep_files: original 256 bytes; cap is 128" ++ tool_result_cut_marker.cut_marker_end;
+    try std.testing.expect(std.mem.endsWith(u8, output, marker));
 }
 
 test "prepareModelOutput keeps complete codepoints at the cap" {

@@ -88,6 +88,31 @@ function startJevStub(decision: "clear" | "caution" = "clear") {
   return stub;
 }
 
+function startCutJevStub() {
+  let requests = 0;
+  const body = JSON.stringify(jevResponse("clear"));
+  const server = Bun.listen({
+    hostname: "127.0.0.1",
+    port: 0,
+    socket: {
+      data(socket) {
+        requests++;
+        socket.write(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body.slice(0, 20)}`);
+        setTimeout(() => socket.terminate(), 50);
+      },
+    },
+  });
+  const stub = {
+    requests: () => requests,
+    url: `http://127.0.0.1:${server.port}/v1/systemone`,
+    stop() {
+      server.stop(true);
+    },
+  };
+  jevServers.push(stub);
+  return stub;
+}
+
 function overrideEnv(
   root: IsolatedRoot,
   gateway: ReturnType<typeof startFakeGateway>,
@@ -183,6 +208,83 @@ describe("review model override", () => {
   );
 
   test(
+    "a Jev answer cut off mid-body holds the action without crashing fx",
+    async () => {
+      const root = createIsolatedRoot();
+      const jev = startCutJevStub();
+      const gateway = startFakeGateway([
+        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeGatewayFinalText("Understood, leaving it unexecuted."),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
+        {
+          cwd: root.workspace,
+          env: overrideEnv(root, gateway, {
+            FX_REVIEW_MODEL: JEV_MODEL_ID,
+            TYPESAFE_API_KEY: "e2e-typesafe-key",
+            TYPESAFE_BASE_URL: jev.url,
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
+          }),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.stderr).not.toContain("panic");
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(jev.requests()).toBeGreaterThan(1);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "a proxy that rejects its credentials (407) ends the Jev review at once, without a retry",
+    async () => {
+      const root = createIsolatedRoot();
+      const connects: string[] = [];
+      const proxy = Bun.listen({
+        hostname: "127.0.0.1",
+        port: 0,
+        socket: {
+          data(socket, data) {
+            connects.push(Buffer.from(data).toString("latin1").split("\r\n")[0]);
+            socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          },
+        },
+      });
+      jevServers.push({ stop: () => proxy.stop(true) });
+      const gateway = startFakeGateway([
+        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeGatewayFinalText("Understood, leaving it unexecuted."),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(
+        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
+        {
+          cwd: root.workspace,
+          env: overrideEnv(root, gateway, {
+            FX_REVIEW_MODEL: JEV_MODEL_ID,
+            TYPESAFE_API_KEY: "e2e-typesafe-key",
+            TYPESAFE_BASE_URL: "https://jev.invalid/v1/systemone",
+            HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`,
+            https_proxy: undefined,
+            ALL_PROXY: undefined,
+            all_proxy: undefined,
+            NO_PROXY: undefined,
+            no_proxy: undefined,
+          }),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
+      expect(result.stdout).not.toContain(EXECUTED_MARKER);
+      expect(connects).toEqual(["CONNECT jev.invalid:443 HTTP/1.1"]);
+    },
+    TIMEOUT,
+  );
+
+  test(
     "review_model in settings.json selects the Jev reviewer without the env var",
     async () => {
       const root = createIsolatedRoot({ review_model: JEV_MODEL_ID });
@@ -215,7 +317,7 @@ describe("review model override", () => {
   test(
     "review_model set to another gateway chat model keeps the gateway path with that model id",
     async () => {
-      const root = createIsolatedRoot({ review_model: "openai/gpt-5-alt" });
+      const root = createIsolatedRoot({ review_model: "openai/test-review-model" });
       const jev = startJevStub("clear");
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
@@ -239,7 +341,7 @@ describe("review model override", () => {
       expect(gateway.classifierRequests).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
-      ).toBe("openai/gpt-5-alt");
+      ).toBe("openai/test-review-model");
       expect(jev.requests).toHaveLength(0);
     },
     TIMEOUT,
@@ -340,13 +442,14 @@ describe("review model override", () => {
             FX_REVIEW_MODEL: JEV_MODEL_ID,
             TYPESAFE_API_KEY: undefined,
             TYPESAFE_BASE_URL: undefined,
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
           }),
           timeoutMs: TIMEOUT,
         },
       );
       expect(result.code).toBe(0);
       expect(result.stdout).not.toContain(EXECUTED_MARKER);
-      expect(gateway.evaluationRequests.length).toBeGreaterThan(0);
+      expect(gateway.evaluationRequests.length).toBeGreaterThan(1);
       expect(gateway.classifierRequests).toHaveLength(0);
     },
     TIMEOUT,

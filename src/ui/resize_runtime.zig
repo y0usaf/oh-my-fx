@@ -50,7 +50,6 @@ pub const ResizeApprovalInterlock = struct {
     const clear_resize_pending_mask: u8 = ~resize_pending_bit;
     const clear_affirmative_claimed_mask: u8 = ~affirmative_claimed_bit;
 
-    // The signal handler only sets resize_pending_bit; event-loop code owns all clears.
     state: std.atomic.Value(u8) = .init(0),
 
     pub fn noteResizeSignal(self: *ResizeApprovalInterlock) void {
@@ -186,6 +185,15 @@ fn reanchorTopForFrame(shell: *TranscriptRuntime, metrics: *Metrics) !void {
     );
 }
 
+fn terminalInputWaiting(terminal: anytype) bool {
+    const Terminal = switch (@typeInfo(@TypeOf(terminal))) {
+        .pointer => |pointer| pointer.child,
+        else => @TypeOf(terminal),
+    };
+    if (comptime !@hasDecl(Terminal, "inputWaiting")) return false;
+    return terminal.inputWaiting();
+}
+
 pub fn collectResizeFacts(
     terminal: anytype,
     shell: *TranscriptRuntime,
@@ -200,7 +208,8 @@ pub fn collectResizeFacts(
 
     if (supports_resize_signal) {
         if (cursor_probe_allowed) resumeResizeCursorProbeAfterPaste(probe, now);
-        switch (probe.poll(now)) {
+        const probe_result: cursor_probe.PollResult = if (probe.due(now) and terminalInputWaiting(terminal)) .none else probe.poll(now);
+        switch (probe_result) {
             .none => {},
             .probe_timed_out => {
                 debug_trace.logf("resize", "cursor_measure_failed err=Timeout", .{});
@@ -236,9 +245,6 @@ pub fn collectResizeFacts(
                 );
                 return;
             }
-            // Position replies are indistinguishable from pasted bytes, so
-            // leave live geometry pending until bracketed paste releases input
-            // ownership and the shared parser can begin.
             if (!cursor_probe_allowed or !probe.canBegin()) return;
             try observeDirtyResize(
                 terminal,
@@ -681,9 +687,6 @@ fn recordOwnedBandInvalidation(
     });
 }
 
-/// Resize-path worker that is pure in terms of I/O (no fd access, no
-/// ioctl). Tests drive this directly with a constructed `Layout` so
-/// the resize decision tree can be exercised deterministically.
 pub fn applyResizeWithLayout(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
@@ -726,16 +729,12 @@ fn applyResizeWithLayoutResolved(
     const needs_owned_band_invalidation = size_changed or recovering_invalid_dimensions;
 
     if (!settled) {
-        // .resize_light is the only unsettled mode, so the size changed here.
         std.debug.assert(size_changed);
         shell.layout = new_layout;
         shell.terminal_dimensions_invalid = false;
         try recordOwnedBandInvalidation(shell, .resize);
         metrics.debounced_resizes += 1;
         shell.render_requests.completeResizeGeometry(true);
-        // Shadow-grid reconciliation is part of the next frame commit.
-        // Resizing the shadow here would make it describe terminal
-        // reflow that has not yet been committed.
         try requestRedraw(shell, metrics, mode);
         return;
     }
@@ -790,6 +789,47 @@ fn launchTestLayout() Layout {
         .divider_bottom_row = 24,
         .hint_row = 22,
     };
+}
+
+const InputWaitingTerminal = struct {
+    waiting: bool,
+
+    pub fn inputWaiting(self: InputWaitingTerminal) bool {
+        return self.waiting;
+    }
+
+    fn queryLayout(_: InputWaitingTerminal, _: u16) !Layout {
+        return error.TestUnexpectedLayoutQuery;
+    }
+
+    fn requestResizeCursorPosition(_: InputWaitingTerminal, _: cursor_probe.Protocol) !void {
+        return error.TestUnexpectedCursorProbe;
+    }
+};
+
+test "a resize cursor probe whose reply waits unread does not time out" {
+    if (!supports_resize_signal) return error.SkipZigTest;
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    shell.layout = launchTestLayout();
+    shell.pending_resize_observation = .{
+        .layout = launchTestLayout(),
+        .apply_after_ms = 0,
+        .expected_row = 13,
+        .result = .awaiting,
+        .phase = .live,
+    };
+    var metrics = Metrics{};
+    var probe = cursor_probe.Parser{};
+    try probe.begin(.ansi_tagged, 1);
+    var resize_interlock = ResizeApprovalInterlock{};
+
+    try collectResizeFacts(InputWaitingTerminal{ .waiting = true }, &shell, &metrics, &probe, &resize_interlock, 2, 0, true);
+    try std.testing.expect(probe.mode == .waiting);
+    try std.testing.expect(resizeObservationAwaiting(shell.pending_resize_observation));
+
+    try collectResizeFacts(InputWaitingTerminal{ .waiting = false }, &shell, &metrics, &probe, &resize_interlock, 2, 0, true);
+    try std.testing.expect(probe.mode != .waiting);
 }
 
 const InvalidLayoutTerminal = struct {

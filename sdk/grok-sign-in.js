@@ -1,10 +1,3 @@
-// `libfx/grok`: sign in with a Grok plan for a Grok agent. Two flows, both
-// plain data between steps so a website can start in one request and finish in
-// another:
-//
-// - Device code: the user enters a short code on xAI's page.
-// - Paste the address: the user signs in on xAI, lands on a page at
-//   127.0.0.1 that does not load, and pastes its address back.
 import { grokAccountId, grokClientId, grokIssuer, normalizeGrokCredentials, refreshGrokCredentials } from "./grok.js";
 import { hostFetch, pkceChallenge, randomSecret, readSignInAddress, signInError, wait } from "./oauth.js";
 
@@ -18,7 +11,6 @@ const form = (fields) => ({
   body: new URLSearchParams(fields).toString(),
 });
 
-/** Credentials for a token response, with the account it belongs to. */
 async function credentialsFor(tokens, { fetch, signal }) {
   const accountId = await grokAccountId(tokens.access_token, { fetch, signal });
   return normalizeGrokCredentials({
@@ -29,11 +21,9 @@ async function credentialsFor(tokens, { fetch, signal }) {
   });
 }
 
-/** Starts a sign-in. Keep the result on the server: `verifier` is secret. */
 export async function startSignIn() {
   const verifier = randomSecret();
   const state = randomSecret();
-  // xAI accepts any loopback port. Nothing listens there: the user copies the address.
   const port = 1024 + (crypto.getRandomValues(new Uint16Array(1))[0] % (65536 - 1024));
   const redirectUri = `http://127.0.0.1:${port}/callback`;
   const url = new URL(`${grokIssuer}/oauth2/authorize`);
@@ -50,7 +40,6 @@ export async function startSignIn() {
   return { url: url.href, state, verifier, redirectUri };
 }
 
-/** Finishes a sign-in from the address the user pasted. */
 export async function finishSignIn(signIn, address, { fetch, signal } = {}) {
   if (!signIn || typeof signIn.state !== "string" || typeof signIn.verifier !== "string" || typeof signIn.redirectUri !== "string") {
     throw new TypeError("finishSignIn() needs the object startSignIn() returned");
@@ -74,7 +63,6 @@ export async function finishSignIn(signIn, address, { fetch, signal } = {}) {
   return credentialsFor(await response.json(), { fetch, signal });
 }
 
-/** Starts a device code sign-in. Show `userCode` and `verificationUrl`. */
 export async function startDeviceSignIn({ fetch, signal } = {}) {
   const response = await hostFetch(fetch)(`${grokIssuer}/oauth2/device/code`, { ...form({ client_id: grokClientId, scope }), signal });
   if (!response.ok) {
@@ -96,7 +84,6 @@ export async function startDeviceSignIn({ fetch, signal } = {}) {
   };
 }
 
-/** One poll: `{ credentials }`, or `{ pending: true, slowDown }` until the user enters the code. */
 async function poll(device, { fetch, signal }) {
   if (!device || typeof device.deviceCode !== "string" || typeof device.userCode !== "string") {
     throw new TypeError("pollDeviceSignIn() needs the object startDeviceSignIn() returned");
@@ -122,13 +109,11 @@ async function poll(device, { fetch, signal }) {
   }
 }
 
-/** Checks a device sign-in once: credentials when the user has entered the code, otherwise null. */
 export async function pollDeviceSignIn(device, { fetch, signal } = {}) {
   const result = await poll(device, { fetch, signal });
   return result.credentials ?? null;
 }
 
-/** Waits until the user enters the code, polling at xAI's interval and slowing down when asked. */
 export async function completeDeviceSignIn(device, { fetch, signal } = {}) {
   let intervalMs = device?.intervalMs;
   for (;;) {
@@ -139,7 +124,6 @@ export async function completeDeviceSignIn(device, { fetch, signal } = {}) {
   }
 }
 
-/** Refreshes credentials. Grok agents refresh on their own; this is for hosts. */
 export function refreshCredentials(credentials, { fetch, signal } = {}) {
   return refreshGrokCredentials(normalizeGrokCredentials(credentials), { fetch, signal });
 }

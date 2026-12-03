@@ -1,0 +1,453 @@
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import pathlib
+import re
+import tempfile
+import unittest
+from unittest import mock
+
+from scripts import fuzz_nightly
+from scripts.fuzz_nightly import (
+    DEFAULT_CHECK_ITERATIONS,
+    FuzzNightlyError,
+    INPUT_HEADER,
+    Outcome,
+    Target,
+    check_debug_fuzz,
+    classify,
+    confirm_reproducer,
+    fuzz_target,
+    has_nonzero_coverage,
+    issue_body,
+    load_targets,
+    main,
+    matrix_names,
+    recover_inputs,
+    report,
+)
+
+TARGET = Target(
+    name="sse_framing",
+    module="fx",
+    test="provider framing fuzzes chunk-invariant event data",
+    iterations=1000,
+)
+
+CLEAN_ROUND = """\
+======= FUZZING REPORT =======
+Step: run test fuzz
+Fuzz test: "gateway.sse.test.provider framing fuzzes chunk-invariant event data" (153f9ee4d2a0f02a)
+Runs: 0 -> 4113
+==============================
+"""
+
+FAILED_ROUND = (
+    "error: test 'gateway.sse.test.provider framing fuzzes chunk-invariant event data' "
+    "exited with code 1; input saved to '.zig-cache/f/crash'\n" + CLEAN_ROUND
+)
+
+
+def write_input_file(path: pathlib.Path, payload: bytes, padding: int = 64) -> None:
+    header = INPUT_HEADER.pack(0x153F9EE4D2A0F02A, 0, 0, len(payload))
+    path.write_bytes(header + payload + b"\x00" * padding)
+
+
+class FakeRunner:
+
+    def __init__(self, rounds: list[Outcome], bad_input: bytes | None = None) -> None:
+        self.rounds = rounds
+        self.bad_input = bad_input
+        self.calls: list[list[str]] = []
+        self.timeouts: list[float] = []
+
+    def __call__(self, command, cwd: pathlib.Path, timeout: float) -> Outcome:
+        self.calls.append(list(command))
+        self.timeouts.append(timeout)
+        if any(arg.startswith("--fuzz=") for arg in command):
+            return self.rounds.pop(0)
+        folder = cwd / "tests" / "fuzz" / "corpus" / TARGET.name
+        saved = [path.read_bytes() for path in folder.iterdir()] if folder.is_dir() else []
+        if self.bad_input is not None and self.bad_input in saved:
+            return Outcome("error: replay failed\n", 1)
+        return Outcome("", 0)
+
+
+class RegistryTests(unittest.TestCase):
+    def test_registry_names_are_unique_and_matrix_lists_them(self) -> None:
+        targets = load_targets()
+
+        names = matrix_names(targets)
+
+        self.assertEqual(len(names), len(set(names)))
+        self.assertIn("sse_framing", names)
+        self.assertEqual(["sse_framing"], matrix_names(targets, "sse_framing"))
+
+    def test_unknown_target_is_an_error(self) -> None:
+        with self.assertRaises(fuzz_nightly.FuzzNightlyError):
+            matrix_names(load_targets(), "no_such_target")
+
+    def test_every_target_names_one_fuzz_test_its_binary_reaches(self) -> None:
+        src = fuzz_nightly.REPO_ROOT / "src"
+        fuzz_root = (src / "fuzz_targets.zig").read_text()
+        session_manager = src / "core" / "session_manager"
+        sources = {path: path.read_text() for path in src.rglob("*.zig")}
+        for target in load_targets():
+            with self.subTest(target=target.name):
+                declaration = f'test "{target.test}" {{'
+                files = [path for path, text in sources.items() if declaration in text]
+                self.assertEqual(1, len(files), f"{target.name}: one file must declare {declaration!r}")
+                body = sources[files[0]].split(declaration, 1)[1].split('\ntest "', 1)[0]
+                self.assertIn("testing.fuzz(", body)
+                in_session_manager = files[0].is_relative_to(session_manager)
+                self.assertEqual(target.module == "session_manager", in_session_manager)
+                if target.module == "fx":
+                    self.assertIn(f'@import("{files[0].relative_to(src).as_posix()}")', fuzz_root)
+
+    def test_fuzz_root_imports_each_file_once(self) -> None:
+        fuzz_root = (fuzz_nightly.REPO_ROOT / "src" / "fuzz_targets.zig").read_text()
+        code = "\n".join(line for line in fuzz_root.splitlines() if not line.lstrip().startswith("//"))
+        imports = re.findall(r'@import\("([^"]+)"\)', code)
+        self.assertEqual([], sorted({path for path in imports if imports.count(path) > 1}))
+
+    def test_every_target_filter_selects_only_its_fuzz_test(self) -> None:
+        named_test = re.compile(r'^[ \t]*test\s+"((?:[^"\\\n]|\\.)*)"', re.MULTILINE)
+        names = [name for path in (fuzz_nightly.REPO_ROOT / "src").rglob("*.zig") for name in named_test.findall(path.read_text())]
+        for target in load_targets():
+            with self.subTest(target=target.name):
+                self.assertEqual([target.test], [name for name in names if target.test in name])
+
+
+class ClassifyTests(unittest.TestCase):
+    def test_clean_round_is_ok(self) -> None:
+        self.assertEqual("ok", classify(Outcome(CLEAN_ROUND, 0), TARGET.test))
+
+    def test_failure_is_found_even_with_exit_status_zero(self) -> None:
+        self.assertEqual("failure", classify(Outcome(FAILED_ROUND, 0), TARGET.test))
+
+    def test_timeout_is_a_hang(self) -> None:
+        self.assertEqual("hang", classify(Outcome(CLEAN_ROUND, None), TARGET.test))
+
+    def test_nonzero_exit_without_a_test_failure_is_a_build_error(self) -> None:
+        self.assertEqual("build-error", classify(Outcome("error: compile failed\n", 1), TARGET.test))
+
+    def test_round_without_the_registered_test_is_reported(self) -> None:
+        self.assertEqual("missing-test", classify(Outcome("Build Summary: 1/1\n", 0), TARGET.test))
+
+
+class RecoverInputsTests(unittest.TestCase):
+    def test_reads_inputs_from_fuzzer_files_when_the_saved_crash_is_empty(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = pathlib.Path(tmp) / "f"
+            inputs.mkdir()
+            (inputs / "crash").write_bytes(b"")
+            write_input_file(inputs / "in0", b"\x4d\x00\x00\x00bad")
+            write_input_file(inputs / "in1", b"\x4d\x00\x00\x00bad")
+            write_input_file(inputs / "in2", b"other")
+            (inputs / "d1e77c9a9250cf56").mkdir()
+
+            self.assertEqual([b"\x4d\x00\x00\x00bad", b"other"], recover_inputs(pathlib.Path(tmp)))
+
+    def test_a_non_empty_saved_crash_comes_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            inputs = pathlib.Path(tmp) / "f"
+            inputs.mkdir()
+            (inputs / "crash").write_bytes(b"saved")
+            write_input_file(inputs / "in0", b"other")
+
+            self.assertEqual([b"saved", b"other"], recover_inputs(pathlib.Path(tmp)))
+
+
+class ConfirmReproducerTests(unittest.TestCase):
+    def test_returns_the_candidate_that_fails_on_replay_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runner = FakeRunner([], bad_input=b"bad")
+
+            found = confirm_reproducer(TARGET, root, [b"good", b"bad"], 60, runner)
+
+            self.assertEqual(b"bad", found)
+            self.assertEqual([], list(root.iterdir()))
+
+    def test_keeps_corpus_folders_that_already_existed(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            existing = root / "tests" / "fuzz" / "corpus"
+            existing.mkdir(parents=True)
+
+            confirm_reproducer(TARGET, root, [b"bad"], 60, FakeRunner([], bad_input=b"bad"))
+
+            self.assertEqual([], list(existing.iterdir()))
+
+    def test_no_candidate_is_blamed_when_the_replay_already_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            def always_fails(command, cwd, timeout):
+                return Outcome("", 1)
+
+            self.assertIsNone(confirm_reproducer(TARGET, pathlib.Path(tmp), [b"bad"], 60, always_fails))
+
+
+class FuzzTargetTests(unittest.TestCase):
+    def test_runs_rounds_until_the_budget_is_spent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ticks = iter([0, 10, 20, 30])
+            runner = FakeRunner([Outcome(CLEAN_ROUND, 0)] * 4)
+
+            result = fuzz_target(
+                TARGET, root, root / "out", budget=25, runner=runner, clock=lambda: next(ticks)
+            )
+
+            self.assertEqual("ok", result["status"])
+            self.assertEqual(3, result["rounds"])
+            self.assertEqual("ok", json.loads((root / "out" / "result.json").read_text())["status"])
+
+    def test_builds_first_so_no_round_waits_for_the_compiler(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runner = FakeRunner([Outcome(CLEAN_ROUND, 0)] * 2)
+
+            fuzz_target(
+                TARGET, root, root / "out", budget=0, build_timeout=900, round_timeout=600,
+                runner=runner, clock=lambda: 0,
+            )
+
+            self.assertIn("--fuzz=1", runner.calls[0])
+            self.assertIn(f"--fuzz={TARGET.iterations}", runner.calls[1])
+            self.assertEqual([900, 600], runner.timeouts)
+
+    def test_a_build_that_runs_out_of_time_is_a_build_error_not_a_hang(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            runner = FakeRunner([Outcome("", None)])
+
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+            self.assertEqual("build-error", result["status"])
+            self.assertEqual(0, result["rounds"])
+            self.assertEqual(1, len(runner.calls))
+
+    def test_failure_writes_the_confirmed_reproducer(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            inputs = root / ".zig-cache" / "f"
+            inputs.mkdir(parents=True)
+            bad = b"\x4d\x00\x00\x00bad"
+            replay = FakeRunner([], bad_input=bad)
+
+            def runner(command, cwd, timeout):
+                if "--fuzz=1" in command:
+                    return Outcome(CLEAN_ROUND, 0)
+                if any(arg.startswith("--fuzz=") for arg in command):
+                    write_input_file(inputs / "in0", bad)
+                    return Outcome(FAILED_ROUND, 0)
+                return replay(command, cwd, timeout)
+
+            result = fuzz_target(TARGET, root, root / "out", runner=runner, clock=lambda: 0)
+
+            self.assertEqual("failure", result["status"])
+            self.assertEqual(1, result["rounds"])
+            self.assertEqual(bad, (root / "out" / result["reproducer"]).read_bytes())
+
+    def test_stale_inputs_from_earlier_runs_are_removed_first(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            inputs = root / ".zig-cache" / "f"
+            inputs.mkdir(parents=True)
+            write_input_file(inputs / "in0", b"stale")
+            (inputs / "crash").write_bytes(b"stale")
+            corpus = inputs / "153f9ee4d2a0f02a"
+            corpus.mkdir()
+
+            fuzz_target(
+                TARGET, root, root / "out", budget=0, runner=FakeRunner([Outcome(CLEAN_ROUND, 0)] * 2), clock=lambda: 0
+            )
+
+            self.assertEqual([corpus], list(inputs.iterdir()))
+
+
+class ReportTests(unittest.TestCase):
+    RESULT = {
+        "target": "sse_framing",
+        "test": TARGET.test,
+        "status": "failure",
+        "rounds": 2,
+        "round_timeout_seconds": 600,
+        "reproducer": "sse_framing-0123456789ab",
+    }
+
+    def test_body_explains_how_to_reproduce(self) -> None:
+        body = issue_body(self.RESULT, "https://example.invalid/run/1", "abc123")
+
+        self.assertIn("fails `provider framing", body)
+        self.assertIn("tests/fuzz/corpus/sse_framing/", body)
+        self.assertIn("zig build fuzz -Dfuzz-target=sse_framing", body)
+
+    def test_comments_on_the_open_issue_with_the_same_title(self) -> None:
+        calls: list[list[str]] = []
+
+        def gh(args, stdin):
+            calls.append(list(args))
+            if args[:2] == ["issue", "list"]:
+                return json.dumps([
+                    {"number": 7, "title": "Nightly fuzz failure: sse_framing_v2"},
+                    {"number": 9, "title": "Nightly fuzz failure: sse_framing"},
+                ])
+            return ""
+
+        action = report(self.RESULT, repo="vercel-labs/fx", run_url="u", commit="c", gh=gh)
+
+        self.assertEqual("commented on #9", action)
+        self.assertEqual(["issue", "comment", "9"], calls[-1][:3])
+
+    def test_opens_an_issue_when_none_is_open(self) -> None:
+        calls: list[list[str]] = []
+
+        def gh(args, stdin):
+            calls.append(list(args))
+            return "[]" if args[:2] == ["issue", "list"] else ""
+
+        action = report(self.RESULT, repo="vercel-labs/fx", run_url="u", commit="c", gh=gh)
+
+        self.assertEqual("opened an issue", action)
+        self.assertIn("Nightly fuzz failure: sse_framing", calls[-1])
+
+
+class DebugFuzzCheckTests(unittest.TestCase):
+    GOOD_DEBUG_ROUND = (
+        CLEAN_ROUND
+        + "Coverage: 0/25057 -> 904/25057 (3.61%)\n"
+    )
+    ZERO_COVERAGE_ROUND = (
+        CLEAN_ROUND
+        + "Coverage: 0/25057 -> 0/25057 (0.00%)\n"
+    )
+    MISSING_TEST_ROUND = "Build Summary: 1/1\n"
+
+    def test_accepts_good_output_with_nonzero_coverage(self) -> None:
+        calls: list[list[str]] = []
+
+        def runner(command, cwd, timeout):
+            calls.append(list(command))
+            return Outcome(self.GOOD_DEBUG_ROUND, 0)
+
+        status, outcome = check_debug_fuzz(TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=runner)
+
+        self.assertEqual("ok", status)
+        self.assertEqual(0, outcome.returncode)
+        self.assertEqual(
+            [["zig", "build", "fuzz", f"-Dfuzz-target={TARGET.name}", "--fuzz=1000"]],
+            calls,
+        )
+
+    def test_rejects_failing_input_even_when_zig_exits_zero(self) -> None:
+        outcome = Outcome(FAILED_ROUND + "Coverage: 0/25057 -> 904/25057 (3.61%)\n", 0)
+        self.assertEqual(0, outcome.returncode)
+
+        status, _ = check_debug_fuzz(
+            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
+        )
+
+        self.assertEqual("failure", status)
+
+    def test_rejects_missing_fuzz_test_line_even_when_zig_exits_zero(self) -> None:
+        outcome = Outcome(self.MISSING_TEST_ROUND, 0)
+        self.assertEqual(0, outcome.returncode)
+
+        status, _ = check_debug_fuzz(
+            TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
+        )
+
+        self.assertEqual("missing-test", status)
+
+    def test_rejects_zero_or_missing_coverage_even_when_zig_exits_zero(self) -> None:
+        for output in (self.ZERO_COVERAGE_ROUND, CLEAN_ROUND):
+            outcome = Outcome(output, 0)
+            self.assertEqual(0, outcome.returncode)
+
+            status, _ = check_debug_fuzz(
+                TARGET, fuzz_nightly.REPO_ROOT, iterations=1000, runner=lambda *_: outcome
+            )
+
+            self.assertEqual("zero-coverage", status)
+
+    def test_rejects_non_positive_iterations(self) -> None:
+        for bad in (0, -1, -5):
+            with self.assertRaisesRegex(FuzzNightlyError, "iterations must be positive"):
+                check_debug_fuzz(TARGET, fuzz_nightly.REPO_ROOT, iterations=bad)
+
+    def test_has_nonzero_coverage_handles_single_zero_drop_and_suffixed_lines(self) -> None:
+        self.assertTrue(has_nonzero_coverage("Coverage: 904/25057 (3.61%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 0/0 (0.00%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 1/0 (0.00%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 904/25057 -> 0/25057 (0.00%)\n"))
+        self.assertFalse(has_nonzero_coverage("Coverage: 944/25158foo\n"))
+
+    def test_main_check_returns_cli_exit_codes_and_forwards_output(self) -> None:
+        url_target = fuzz_nightly.find_target(load_targets(), "url_policy")
+        seen_commands: list[list[str]] = []
+
+        def ok_runner(command, cwd, timeout):
+            seen_commands.append(list(command))
+            return Outcome(
+                f'Fuzz test: "{url_target.test}"\nCoverage: 0/25158 -> 944/25158 (3.75%)',
+                0,
+            )
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(fuzz_nightly, "run_process", side_effect=ok_runner),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc_ok = main(["check", "--target", "url_policy"])
+
+        self.assertEqual(0, rc_ok)
+        self.assertEqual(
+            [[
+                "zig",
+                "build",
+                "fuzz",
+                "-Dfuzz-target=url_policy",
+                f"--fuzz={DEFAULT_CHECK_ITERATIONS}",
+            ]],
+            seen_commands,
+        )
+        self.assertTrue(stdout.getvalue().endswith("Coverage: 0/25158 -> 944/25158 (3.75%)\n"))
+        self.assertEqual("", stderr.getvalue())
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with (
+            mock.patch.object(
+                fuzz_nightly,
+                "run_process",
+                return_value=Outcome("Build Summary: 1/1\n", 0),
+            ),
+            contextlib.redirect_stdout(stdout),
+            contextlib.redirect_stderr(stderr),
+        ):
+            rc_fail = main(["check", "--target", "url_policy", "--iterations", "10"])
+
+        self.assertEqual(1, rc_fail)
+        self.assertEqual("Build Summary: 1/1\n", stdout.getvalue())
+        self.assertIn("error: Debug fuzz check failed (missing-test) for url_policy", stderr.getvalue())
+
+        for bad_argv in (
+            ["check", "--target", "url_policy", "--iterations", "0"],
+            ["check", "--target", "no_such_target"],
+        ):
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                rc_usage = main(bad_argv)
+            self.assertEqual(2, rc_usage)
+            self.assertEqual("", stdout.getvalue())
+            self.assertIn("error:", stderr.getvalue())
+
+
+if __name__ == "__main__":
+    unittest.main()

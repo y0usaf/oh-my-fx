@@ -1,7 +1,4 @@
 #!/usr/bin/env node
-// libfx persistence: a session written as journal records and rebuilt from
-// them and its latest checkpoint, across backends, through a crash, and
-// through host-side failures.
 import { strict as assert } from "node:assert";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -19,20 +16,21 @@ const usage = { inputTokens: { total: 1 }, outputTokens: { total: 1 } };
 const textOf = (message) => typeof message.content === "string"
   ? message.content
   : message.content.filter((part) => part.type === "text").map((part) => part.text).join("");
-const lastUserText = (prompt) => textOf(prompt.filter((message) => message.role === "user").at(-1));
+const toolImageFollowUp = "Attached image(s) from the tool result.";
+const isPrompt = (message) => message.role === "user" && textOf(message) !== toolImageFollowUp;
+const lastUserText = (prompt) => textOf(prompt.filter(isPrompt).at(-1));
 const toolResults = (prompt) => prompt
   .flatMap((message) => Array.isArray(message.content) ? message.content : [])
   .filter((part) => part.type === "tool-result");
 
-// A record's bytes are libfx's own; these tests read them to check the events.
 const encodeRecord = (events) => new TextEncoder().encode(JSON.stringify({ format: "libfx-journal-v1", events }));
 const decodeRecord = (data) => JSON.parse(new TextDecoder().decode(data)).events;
 const storedEvents = (store) => store.records.flatMap((record) => decodeRecord(record.data));
+const crashDuringRequest = (events) => {
+  const last = events.at(-1).turn;
+  return events.slice(0, events.findIndex((event) => event.turn === last && event.type === "turn_progress") + 1);
+};
 
-// The tests shape sessions as event lists, such as a crash that lost the last
-// events. `persisted` keeps such a list behind the persistence interface: each
-// record's events join the list, and a cursor is the last seq it holds, so an
-// append that does not continue the list is fenced.
 function eventJournal(initial = []) {
   const events = initial.map((event) => structuredClone(event));
   return {
@@ -60,14 +58,15 @@ function persisted(journal) {
   };
 }
 
-// "use the tool" asks for one host tool call, then answers with its result.
-// "gather everything" calls bulky bulkySteps times, one call per response.
-// Any other prompt is answered with its own text.
 const bulkySteps = 24;
+function scriptText(prompt) {
+  const text = lastUserText(prompt).replace(/(\n\[Image #\d+\])+$/u, "");
+  const asked = prompt.filter(isPrompt).at(-2);
+  if (text === "Resuming from unexpected session interruption." && asked && textOf(asked) === "keep using the tool") return "keep using the tool";
+  return text;
+}
 function framesFor(prompt) {
-  const text = lastUserText(prompt);
-  // "keep using the tool" asks for a lookup until three results are in, so an
-  // agent that ignored a fence would keep calling it.
+  const text = scriptText(prompt);
   if (text === "keep using the tool") {
     const done = toolResults(prompt).length;
     if (done < 3) {
@@ -107,7 +106,33 @@ function framesFor(prompt) {
       { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage },
     ];
   }
-  if (text === "use the tool" && toolResults(prompt).length === 0) {
+  const pages = /^album (\d+)$/u.exec(text);
+  if (pages) {
+    if (toolResults(prompt.slice(prompt.findLastIndex(isPrompt) + 1)).length === 0) {
+      return [
+        ...Array.from({ length: Number(pages[1]) }, (_, page) => ({ type: "tool-call", toolCallId: `call-page-${page}`, toolName: "album", input: { page } })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage },
+      ];
+    }
+    return [
+      { type: "text-delta", id: "answer", delta: "saw the album" },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage },
+    ];
+  }
+  const shot = /^screenshot (\d+)$/u.exec(text);
+  if (shot) {
+    if (toolResults(prompt.slice(prompt.findLastIndex(isPrompt) + 1)).length === 0) {
+      return [
+        { type: "tool-call", toolCallId: `call-shot-${shot[1]}`, toolName: "screenshot", input: { shot: Number(shot[1]) } },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage },
+      ];
+    }
+    return [
+      { type: "text-delta", id: "answer", delta: `saw ${shot[1]}` },
+      { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage },
+    ];
+  }
+  if ((text === "use the tool" || text === "use the tool, then hold") && toolResults(prompt).length === 0) {
     return [
       { type: "tool-call", toolCallId: "call-1", toolName: "lookup", input: { key: "alpha" } },
       { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage },
@@ -122,6 +147,7 @@ function framesFor(prompt) {
 
 const requests = [];
 const sessionHeaders = [];
+const hold = { armed: false, responses: [] };
 const server = createServer((request, response) => {
   let body = "";
   request.setEncoding("utf8");
@@ -133,18 +159,21 @@ const server = createServer((request, response) => {
       return;
     }
     const { prompt, toolChoice } = JSON.parse(body);
-    // Which agent sent it: a fenced agent's last request can arrive late.
     Object.defineProperty(prompt, "sessionId", { value: request.headers["x-session-id"] });
-    // Whether the model could call tools: "none" while a turn reconciles.
     Object.defineProperty(prompt, "toolChoice", { value: toolChoice?.type ?? null });
     requests.push(prompt);
     sessionHeaders.push([request.headers["x-session-id"], request.headers["x-session-affinity"]]);
-    if (lastUserText(prompt) === "fail please") {
+    if (scriptText(prompt) === "fail please") {
       response.writeHead(400, { "content-type": "application/json" });
       response.end(JSON.stringify({ error: { message: "refused for the test", type: "invalid_request_error" } }));
       return;
     }
     response.writeHead(200, { "content-type": "text/event-stream" });
+    if (hold.armed && scriptText(prompt) === "use the tool, then hold" && toolResults(prompt).length > 0) {
+      hold.armed = false;
+      hold.responses.push(response);
+      return;
+    }
     response.end(framesFor(prompt).map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n");
   });
 });
@@ -165,12 +194,37 @@ const lookup = {
   inputSchema: { type: "object", properties: { key: { type: "string" } }, required: ["key"] },
   execute: async ({ key }) => `value of ${key} is beta`,
 };
-// Each result is large, so the open turn's progress grows with every step.
 const bulky = {
   name: "bulky",
   description: "Returns a large part",
   inputSchema: { type: "object", properties: { part: { type: "number" } } },
   execute: async ({ part }) => `${part}:${"x".repeat(60_000)}`,
+};
+const screenshot = {
+  name: "screenshot",
+  description: "Takes a screenshot",
+  inputSchema: { type: "object", properties: { shot: { type: "number" } }, required: ["shot"] },
+  execute: async ({ shot }) => ({
+    type: "libfx.tool-result",
+    text: `shot ${shot}`,
+    images: [{ type: "image", data: base64Of(screenshotOf(shot)), mimeType: "image/png" }],
+  }),
+};
+const albumImage = (index) => {
+  const bytes = new Uint8Array(71);
+  bytes.set(Buffer.from(pngData, "base64"));
+  new DataView(bytes.buffer).setUint32(67, index);
+  return bytes;
+};
+const album = {
+  name: "album",
+  description: "Shows an album page",
+  inputSchema: { type: "object", properties: { page: { type: "number" } }, required: ["page"] },
+  execute: async ({ page }) => ({
+    type: "libfx.tool-result",
+    text: `page ${page}`,
+    images: Array.from({ length: 8 }, (_, index) => ({ type: "image", data: base64Of(albumImage(page * 8 + index)), mimeType: "image/png" })),
+  }),
 };
 const options = (backend, journal, extra = {}) => ({
   backend,
@@ -192,11 +246,6 @@ async function run(agent, input) {
   return { text, result: await turn.result };
 }
 
-// Every event continues the one before it: seq has no gaps, and the turn
-// number moves on after each commit.
-// One turn: progress before each model request and after each response,
-// intents before tool calls run, then one commit. The first progress lands
-// before any response exists.
 function assertTurn(events) {
   assert.ok(events.length >= 2, "a turn records progress and a commit");
   assert.ok(events.slice(0, -1).every((event) => event.type === "turn_progress" || event.type === "tool_intent" || event.type === "tool_result"));
@@ -209,9 +258,8 @@ function assertTurn(events) {
 function assertContiguous(events) {
   let turn = 1;
   events.forEach((event, index) => {
-    // Version 2 only where an event needs it, so an older libfx still loads
-    // a journal without such events.
-    assert.equal(event.v, event.type === "tool_result" || event.base !== undefined ? 2 : 1, JSON.stringify(event).slice(0, 200));
+    const version = event.type === "turn_resumed" ? 5 : event.type === "tool_result" || event.base !== undefined ? 2 : 1;
+    assert.equal(event.v, version, JSON.stringify(event).slice(0, 200));
     assert.equal(event.seq, index + 1, `event ${index} has seq ${event.seq}`);
     assert.equal(event.turn, turn, `event ${event.seq} has turn ${event.turn}`);
     if (event.type === "turn_committed") turn += 1;
@@ -239,7 +287,6 @@ test("a journaled session restores on another backend", async () => {
   assert.equal(said("user", "remember plums"), 1, "restored turn appears once");
   assert.equal(said("assistant", "answer to remember plums"), 1, "restored answer appears once");
   assertContiguous(journal.events);
-  // The restored session appended only its own turn.
   const ownTurn = journal.events.slice(firstTurnEvents);
   assert.equal(ownTurn.length, firstTurnEvents);
   assertTurn(ownTurn);
@@ -252,8 +299,6 @@ test("a tool turn records progress before each model request", async () => {
   await agent.close();
   assertContiguous(journal.events);
   assertTurn(journal.events);
-  // The call's result is recorded as it finishes, and the progress before
-  // the second request holds the finished tool step.
   const holding = (type) => journal.events.findIndex((event) => event.type === type && /value of alpha is beta/.test(JSON.stringify(event.data)));
   assert.ok(holding("tool_result") >= 0 && holding("turn_progress") > holding("tool_result"), JSON.stringify(journal.events.map((event) => event.type)));
 
@@ -264,12 +309,7 @@ test("a tool turn records progress before each model request", async () => {
   assert.equal(toolResults(requests[0]).length, 1, "restored history keeps the tool result");
 });
 
-// Whether each call had its intent stored when it started. A call with
-// effects never starts unrecorded, and an idempotent writer waits so a rerun
-// keeps its execution id; an idempotent call that does not write runs ahead,
-// since a crash before its intent lands only makes the model ask again.
 async function intentStoredAtStart(tool) {
-  // A remote store: each call lands 30 ms after it, behind earlier calls.
   const stored = [];
   let previous = Promise.resolve();
   const journal = {
@@ -308,8 +348,6 @@ test("an idempotent call that does not write starts before its intent is stored"
   assert.equal(await intentStoredAtStart({ ...lookup, idempotent: true }), false, "execute started while the intent was still on its way");
 });
 
-// A remote store whose appends each land 30 ms after they are made: it keeps
-// what each one carried, and whether libfx said it waits for it.
 function slowStore() {
   const appends = [];
   let head = null;
@@ -335,20 +373,13 @@ test("events that arrive while an append is in flight go out as one record, and 
     assert.equal((await run(agent, "use the tool")).text, "tool said beta");
     await agent.close();
     assertContiguous(store.events());
-    // The turn's first progress holds the prompt, which the store must have
-    // before the model sees it.
     assert.equal(store.appends[0].barrier, true);
     assert.equal(store.appends[0].events[0].type, "turn_progress");
     const shape = JSON.stringify(store.appends.map((append) => ({ barrier: append.barrier, events: typesOf(append) })));
     const intent = store.appends.find((append) => typesOf(append).includes("tool_intent"));
     const flags = JSON.stringify({ idempotent: tool.idempotent, writes: tool.writes });
-    // A call that waits for its intent makes its record a barrier. One that
-    // runs ahead does not: its record is one only when it also carries the
-    // turn's end, which the turn waits for.
     if (waits) assert.equal(intent.barrier, true, `the intent of ${flags} is a barrier: ${shape}`);
     else assert.ok(!intent.barrier || typesOf(intent).includes("turn_committed"), `the intent of ${flags} is no barrier: ${shape}`);
-    // Events that came while an append was in flight went out together, so
-    // the turn took fewer appends than it has events.
     assert.ok(store.appends.length < store.events().length && store.appends.some((append) => append.events.length > 1), shape);
   }
 });
@@ -368,7 +399,6 @@ test("a progress after the turn's first carries only what is new, and folds back
   });
   const stepped = progress.find((event) => event.steps === 1);
   assert.equal(stepped.data.execution.tool_steps.length, 1, "the progress after the tool carries only its step");
-  // A crash right after it: the turn folds back whole, prompt and step.
   const survived = journal.events.slice(0, journal.events.indexOf(stepped) + 1);
   const resumed = await createFxEngine(options(targetBackend, eventJournal(survived)));
   requests.length = 0;
@@ -389,7 +419,6 @@ test("a call that finished before a crash is answered with its result, not as po
   const result = journal.events.find((event) => event.type === "tool_result");
   assert.ok(result, "the finished call was recorded as it finished");
   assert.equal(result.data.status, "success");
-  // The process died after the call finished, before the next progress.
   const survived = journal.events.slice(0, journal.events.indexOf(result) + 1);
   const asked = [];
   const resumed = await createFxEngine(options(targetBackend, eventJournal(survived)));
@@ -425,6 +454,8 @@ test("a call that a crash cut off is answered as possibly run, and its turn show
   assert.deepEqual({ ...ends[0], content: undefined }, { type: "tool_end", id: intent.data[0].id, name: "lookup", content: undefined, isError: true });
   assert.ok(ends[0].content.includes("may have partly run"));
   assert.ok(JSON.stringify(requests[0]).includes(JSON.stringify(ends[0].content).slice(1, -1)), "the turn shows what the model heard");
+  const continuePrompt = "Continue from the confirmed tool result above without repeating the tool.";
+  assert.equal(requests[0].filter((message) => message.role === "user" && textOf(message) === continuePrompt).length, 0, "the model is told no confirmed tool");
   assert.equal(events[0], ends[0], "before anything the resumed turn does");
 });
 
@@ -434,8 +465,6 @@ test("a crash before a response's calls are stored asks the model again", async 
   const agent = await createFxEngine(options(sourceBackend, journal, { tools }));
   assert.equal((await run(agent, "use the tool")).text, "tool said beta");
   await agent.close();
-  // The process died after the progress that saw the response's calls, and
-  // before their intent: the lookup may have run ahead, but nothing records it.
   const intent = journal.events.findIndex((event) => event.type === "tool_intent");
   const crashed = eventJournal(journal.events.slice(0, intent));
   assert.equal(crashed.events.at(-1).type, "turn_progress");
@@ -448,10 +477,27 @@ test("a crash before a response's calls are stored asks the model again", async 
   const result = await turn.result;
   await resumed.close();
   assert.equal(result.stopReason, "end_turn");
-  // Asked again with its tools, so it can call the lookup again, instead of
-  // reconciling calls it cannot see with tools turned off.
   assert.notEqual(requests[0].toolChoice, "none", "the resumed request may call tools");
   assert.equal(toolResults(requests[0]).length, 0, "no call is answered: none was recorded");
+});
+
+test("a crash between a finished tool step and the next request resumes with no confirmed-tool prompt", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  assert.equal((await run(agent, "use the tool")).text, "tool said beta");
+  await agent.close();
+  const step = journal.events.findIndex((event) => event.type === "tool_result");
+  const next = journal.events.findIndex((event, index) => index > step && event.type === "turn_progress");
+  const crashed = eventJournal(journal.events.slice(0, next + 1));
+  crashed.events.at(-1).data.tool_state = "confirmed";
+  const resumed = await createFxEngine(options(targetBackend, crashed));
+  requests.length = 0;
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  const continuePrompt = "Continue from the confirmed tool result above without repeating the tool.";
+  assert.equal(requests[0].filter((message) => message.role === "user" && textOf(message) === continuePrompt).length, 0, "the model is not told to continue from a confirmed tool");
 });
 
 test("resume continues a crashed turn and tells the model", async () => {
@@ -460,9 +506,9 @@ test("resume continues a crashed turn and tells the model", async () => {
   await run(agent, "first");
   await run(agent, "remember plums");
   await agent.close();
-  // The process died after the response, before the turn's commit.
-  const crashed = eventJournal(journal.events.slice(0, -1));
+  const crashed = eventJournal(crashDuringRequest(journal.events));
   assert.equal(crashed.events.at(-1).type, "turn_progress");
+  assert.equal(crashed.events.at(-1).data.assistant_source, "");
 
   const events = [];
   const resumed = await createFxEngine(options(targetBackend, crashed, { onEvent: (event) => events.push(event) }));
@@ -479,12 +525,159 @@ test("resume continues a crashed turn and tells the model", async () => {
   assert.ok(body.includes("Resuming from unexpected session interruption."), "the model is told");
   const said = (text) => requests[0].filter((message) => message.role === "user" && textOf(message) === text).length;
   assert.equal(said("remember plums"), 1, "the interrupted prompt is the turn's own, once");
-  // The resumed turn is the open turn, committed once.
   const commits = crashed.events.filter((event) => event.type === "turn_committed");
   assert.equal(commits.length, 2);
   assert.equal(commits.at(-1).data.kind, "assistant");
   assert.equal(commits.at(-1).data.user.text, "remember plums");
   assertContiguous(crashed.events);
+});
+
+test("a turn resumed after each of several crashes tells the model once", async () => {
+  const notice = "Resuming from unexpected session interruption.";
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "use the tool");
+  await agent.close();
+  const step = journal.events.findIndex((event) => event.type === "tool_result");
+  let events = journal.events.slice(0, journal.events.findIndex((event, index) => index > step && event.type === "turn_progress") + 1);
+  const isNotice = (message) => message.role === "user" && textOf(message) === notice;
+  for (const resume of [1, 2]) {
+    const store = eventJournal(events);
+    const resumed = await createFxEngine(options(targetBackend, store));
+    requests.length = 0;
+    const turn = resumed.resume();
+    for await (const _ of turn) {}
+    assert.equal((await turn.result).stopReason, "end_turn");
+    await resumed.close();
+    const prompt = requests[0];
+    assert.equal(prompt.filter(isNotice).length, 1, `resume ${resume} tells the model once`);
+    assert.ok(prompt.findIndex(isNotice) > prompt.findIndex((message) => message.role === "tool"), "after the step it followed");
+    assert.equal(store.events[events.length].type, "turn_resumed");
+    assert.equal(store.events[events.length + 1].type, "turn_progress");
+    events = store.events.slice(0, events.length + 2);
+    if (resume === 2) assertContiguous(store.events);
+  }
+});
+
+test("a crash after the final reply, before its turn ends, delivers the saved reply without asking the model again", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const crashed = eventJournal(journal.events.slice(0, -1));
+  const saved = crashed.events.at(-1);
+  assert.equal(saved.type, "turn_progress");
+  assert.equal(saved.data.assistant_source, "answer to remember plums");
+  assert.equal(saved.data.action, "delivering_response");
+
+  const resumed = await createFxEngine(options(targetBackend, crashed));
+  requests.length = 0;
+  const turn = resumed.resume();
+  let text = "";
+  for await (const update of turn) if (update.type === "text_delta") text += update.delta;
+  assert.equal((await turn.result).stopReason, "end_turn");
+  assert.equal(resumed.resume(), null, "the turn resumes once");
+  assert.equal(requests.length, 0, "the saved reply is delivered without a model request");
+  assert.equal(text, "answer to remember plums", "the resumed turn sends the saved reply as its text");
+  await run(resumed, "and then");
+  await resumed.close();
+  const replies = requests[0].filter((message) => message.role === "assistant" && textOf(message) === "answer to remember plums");
+  assert.equal(replies.length, 1);
+  const commits = crashed.events.filter((event) => event.type === "turn_committed");
+  assert.equal(commits.length, 3);
+  assert.equal(commits[1].data.kind, "assistant");
+  assert.equal(commits[1].data.user.text, "remember plums");
+  assertContiguous(crashed.events);
+
+  const again = await createFxEngine(options(targetBackend, eventJournal(journal.events.slice(0, -1))));
+  requests.length = 0;
+  const shown = again.resume({ [Symbol.for("libfx.resumeOutputShown")]: true });
+  let shownText = "";
+  for await (const update of shown) if (update.type === "text_delta") shownText += update.delta;
+  assert.equal((await shown.result).stopReason, "end_turn");
+  await again.close();
+  assert.equal(requests.length, 0);
+  assert.equal(shownText, "", "a host that holds the reply is not sent it again");
+});
+
+test("a resume that restarts a reply the last process had started sends that start first", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "remember plums");
+  await agent.close();
+  const crashed = eventJournal(journal.events.slice(0, -2));
+  const held = crashed.events.at(-1);
+  assert.equal(held.type, "turn_progress");
+  assert.equal(held.data.assistant_source, "answer to remember plums");
+  assert.notEqual(held.data.action, "delivering_response");
+
+  const resumed = await createFxEngine(options(targetBackend, crashed));
+  requests.length = 0;
+  const turn = resumed.resume();
+  let text = "";
+  for await (const update of turn) if (update.type === "text_delta") text += update.delta;
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.equal(requests.length, 1, "the restarted reply asks the model again");
+  assert.ok(text.startsWith("answer to remember plums"), JSON.stringify(text));
+  assert.ok(text.includes("↻ Restarted the answer"), JSON.stringify(text));
+});
+
+test("a turn's result waits until its end is stored", async () => {
+  const journal = eventJournal();
+  const store = persisted(journal);
+  let holding = false;
+  let endBarrier = null;
+  let release;
+  const held = new Promise((resolveHeld) => { release = resolveHeld; });
+  const holdingEnd = {
+    ...store,
+    async append(input) {
+      if (decodeRecord(input.data).some((event) => event.type === "turn_committed")) {
+        holding = true;
+        endBarrier = input.barrier;
+        await held;
+      }
+      return store.append(input);
+    },
+  };
+  const agent = await createFxEngine(options(sourceBackend, undefined, { persistence: holdingEnd }));
+  const turn = agent.prompt("hold the end");
+  let drained = false;
+  const updates = (async () => { for await (const _ of turn) {} drained = true; })();
+  let resolved = false;
+  void turn.result.then(() => { resolved = true; });
+  for (let waited = 0; !holding && waited < 5_000; waited += 10) await sleepMs(10);
+  assert.ok(holding, "the turn's end reached the store");
+  assert.equal(endBarrier, true, "the record holding the turn's end is a barrier");
+  await sleepMs(100);
+  assert.equal(resolved, false, "the result waits while the turn's end is being stored");
+  assert.equal(drained, false, "the turn's updates end with its result");
+  release();
+  await updates;
+  assert.equal((await turn.result).stopReason, "end_turn");
+  assert.equal(journal.events.at(-1).type, "turn_committed");
+  await agent.close();
+});
+
+test("a turn whose end fails to store rejects its result", async () => {
+  const journal = eventJournal();
+  const store = persisted(journal);
+  const failingEnd = {
+    ...store,
+    async append(input) {
+      if (decodeRecord(input.data).some((event) => event.type === "turn_committed")) throw new Error("disk full");
+      return store.append(input);
+    },
+  };
+  const agent = await createFxEngine(options(sourceBackend, undefined, { persistence: failingEnd }));
+  const turn = agent.prompt("lose the end");
+  const failed = (error) => error.code === "FX_JOURNAL_APPEND_FAILED" && error.cause.message === "disk full";
+  await assert.rejects((async () => { for await (const _ of turn) {} })(), failed);
+  await assert.rejects(turn.result, failed);
+  await agent.close().catch(() => {});
 });
 
 test("a resumed turn answers a call a crash left running instead of running it again", async () => {
@@ -495,7 +688,6 @@ test("a resumed turn answers a call a crash left running instead of running it a
   await run(agent, "use the tool");
   await agent.close();
   assert.equal(sends, 1);
-  // The process died while the call ran: after its intent, before any result.
   const intent = journal.events.findIndex((event) => event.type === "tool_intent");
   assert.ok(intent > 0);
   const crashed = eventJournal(journal.events.slice(0, intent + 1));
@@ -510,8 +702,6 @@ test("a resumed turn answers a call a crash left running instead of running it a
   const results = toolResults(requests[0]);
   assert.equal(results.length, 1, "the running call is answered");
   assert.match(JSON.stringify(results[0]), /may have partly run/);
-  // The host sees the call end with the answer the model got, before the
-  // turn goes on.
   const [answered] = events;
   assert.equal(answered?.type, "tool_end");
   assert.equal(answered.id, "call-1");
@@ -542,7 +732,6 @@ test("a host that knows a running call never ran has the resumed turn run it aga
   assert.equal((await turn.result).stopReason, "end_turn");
   await resumed.close();
   assert.deepEqual(asked, [{ executionId: "call-1", name: "lookup", input: { key: "alpha" } }]);
-  // The host sees the call run again as it saw it run the first time.
   const rerun = events.filter((event) => event.id === "call-1").map((event) => event.type);
   assert.deepEqual(rerun, ["tool_start", "tool_end"], "the rerun shows as a tool call");
   assert.deepEqual(seen, ["call-1", "call-1"], "the call ran again under the id the model gave it");
@@ -599,7 +788,6 @@ test("each turn appends its own events, not the whole history", async () => {
   }
   await agent.close();
   assertContiguous(journal.events);
-  // The last turn costs about what the first did; a checkpoint grows.
   assert.ok(sizes.at(-1) < sizes[0] * 1.5, `turn bytes grew: ${sizes.join(", ")}`);
 });
 
@@ -630,7 +818,6 @@ test("a slow store receives one opaque record at a time, each naming the cursor 
   const agent = await createFxEngine(options(sourceBackend, undefined, { persistence: slow }));
   await run(agent, "use the tool");
   await run(agent, "second");
-  // The result does not wait for lazy appends; close does.
   await agent.close();
   assert.equal(maxInFlight, 1, "each append waits for the cursor before it");
   calls.forEach((call, index) => assert.equal(call.expected, index === 0 ? null : calls[index - 1].cursor));
@@ -663,7 +850,7 @@ test("a journal that does not fold is refused", async () => {
   const invalid = (pattern) => (error) => pattern.test(error.message) && error.code === "FX_JOURNAL_INVALID";
   const duplicated = eventJournal([...journal.events, journal.events.at(-1)]);
   await assert.rejects(createFxEngine(options(targetBackend, duplicated)), invalid(/libfx journal events are out of order/));
-  const newer = eventJournal([{ ...journal.events[0], v: 3 }]);
+  const newer = eventJournal([{ ...journal.events[0], v: 6 }]);
   await assert.rejects(createFxEngine(options(targetBackend, newer)), /libfx journal was written by a newer fx/);
   const garbled = eventJournal([{ v: 1, seq: 1, turn: 1, type: "turn_committed", data: { kind: "nope" } }]);
   await assert.rejects(createFxEngine(options(targetBackend, garbled)), invalid(/Invalid libfx journal/));
@@ -682,7 +869,6 @@ test("a failed append fails the turn and stops the agent", async () => {
   const agent = await createFxEngine(options(sourceBackend, journal));
   const turn = agent.prompt("doomed");
   const failed = (error) => error.code === "FX_JOURNAL_APPEND_FAILED" && error.cause.message === "disk full";
-  // The turn's updates end with the same error its result reports.
   await assert.rejects((async () => { for await (const _ of turn) {} })(), failed);
   await assert.rejects(turn.result, failed);
   assert.throws(() => agent.prompt("again"), (error) => error.code === "FX_JOURNAL_APPEND_FAILED");
@@ -712,9 +898,6 @@ test("persistence options are checked before the core starts", async () => {
   await agent.close();
 });
 
-// A laptop runs a turn; while its tool runs, a function opens the same
-// journal and resumes the turn. The laptop's next append is fenced, and it
-// stops at once: no further request, tool call, or write.
 test("a session taken over mid-turn fences the first agent, which stops at once", async () => {
   const journal = eventJournal();
   let toolStarted;
@@ -739,10 +922,6 @@ test("a session taken over mid-turn fences the first agent, which stops at once"
   const eventsAfterTakeover = journal.events.length;
   const laptopRequests = () => sessionHeaders.filter(([id]) => id === laptopSession).length;
 
-  // The laptop learns of the takeover from its next append. Progress appends
-  // do not hold up model requests, so the request the tool's result
-  // starts while that append is in flight may still arrive, even after the
-  // turn has failed; nothing starts once the laptop knows.
   const requestsBeforeRelease = laptopRequests();
   releaseTool();
   const fenced = (error) => error.code === "FX_JOURNAL_APPEND_FAILED" && error.cause instanceof FxFencedError && error.cause.code === "FX_FENCED";
@@ -762,7 +941,6 @@ test("a session taken over mid-turn fences the first agent, which stops at once"
   await reopened.close();
 });
 
-// The fencing invariants for a call a takeover catches running.
 test("a takeover does not run a running call again and records one outcome for it", async () => {
   const journal = eventJournal();
   let toolStarted;
@@ -792,19 +970,13 @@ test("a takeover does not run a running call again and records one outcome for i
   await assert.rejects(turn.result, (error) => error.cause instanceof FxFencedError);
   await laptop.close();
 
-  // AtMostOneRun: the call ran once, on the laptop, and the takeover did not run it again.
   assert.deepEqual(runs, ["laptop"]);
-  // OneIntent and OutcomeFollowsIntent: one stored intent, before the commit that answers it.
   const intents = journal.events.filter((event) => event.type === "tool_intent" && event.data.some((call) => call.id === "call-1"));
   assert.equal(intents.length, 1);
   assert.ok(intents[0].seq < journal.events.findLast((event) => event.type === "turn_committed").seq);
-  // OneOutcome and ResultByRunner: the session holds one result for the call, and it is
-  // the takeover's account of a call it did not run, not the fenced laptop's output.
   const reopened = await createFxEngine(options(sourceBackend, eventJournal(journal.events), { tools: [sender("reopened", false)] }));
   await run(reopened, "what did I say");
   await reopened.close();
-  // The fenced laptop's last request, carrying its own result, may arrive
-  // late; only the reopened agent's request shows the session.
   const ownRequest = requests.find((prompt) => prompt.sessionId === reopened.sessionId);
   const results = toolResults(ownRequest).filter((part) => part.toolCallId === "call-1");
   assert.equal(results.length, 1);
@@ -812,8 +984,6 @@ test("a takeover does not run a running call again and records one outcome for i
   assert.doesNotMatch(JSON.stringify(results[0]), /laptop looked up alpha/);
 });
 
-// A turn whose tool waits until released, so steers arrive mid-turn and the
-// boundary after the tool takes them.
 async function steeredTurn(journal) {
   let toolStarted;
   const started = new Promise((resolveStarted) => { toolStarted = resolveStarted; });
@@ -872,7 +1042,6 @@ test("a steer withdrawn before its boundary never reaches the model", async () =
   assert.equal(placedBy(journal.events, dropped.id).length, 0);
   assert.equal(placedBy(journal.events, kept.id).length, 1);
   if (sourceBackend === "native") {
-    // The native core accepted it before the withdraw, so both are stored.
     assert.ok(journal.events.some((event) => event.type === "input_withdrawn" && event.data.id === dropped.id));
   }
   const reopened = await createFxEngine(options(targetBackend, eventJournal(journal.events)));
@@ -881,11 +1050,10 @@ test("a steer withdrawn before its boundary never reaches the model", async () =
 });
 
 test("a steer accepted before a crash reaches the model when the turn resumes", async () => {
-  if (sourceBackend !== "native") return; // the web core accepts a steer only when it places it
+  if (sourceBackend !== "native") return;
   const journal = eventJournal();
   const { agent, turn, drained, releaseTool } = await steeredTurn(journal);
   const steered = await turn.steer("mention plums");
-  // The crash: everything after the acceptance is lost.
   const cut = journal.events.findIndex((event) => event.type === "input_accepted" && event.data.id === steered.id);
   const survived = journal.events.slice(0, cut + 1);
   releaseTool();
@@ -937,7 +1105,7 @@ test("a follow-up queued during a turn runs after it as its own turn", async () 
 });
 
 test("a follow-up the journal holds runs when the session resumes", async () => {
-  if (sourceBackend !== "native") return; // the web core stores a follow-up when its turn starts
+  if (sourceBackend !== "native") return;
   const journal = eventJournal();
   const { agent, turn, drained, releaseTool } = await steeredTurn(journal);
   const next = agent.followUp("then summarize");
@@ -945,7 +1113,6 @@ test("a follow-up the journal holds runs when the session resumes", async () => 
   releaseTool();
   await drained;
   await turn.result;
-  // The crash: the process stops after the first turn, before the follow-up runs.
   const firstCommit = journal.events.findIndex((event) => event.type === "turn_committed");
   const survived = journal.events.slice(0, firstCommit + 1);
   await agent.close();
@@ -968,7 +1135,7 @@ test("a follow-up the journal holds runs when the session resumes", async () => 
 });
 
 test("a held follow-up waits for resume() without holding up the agent's own", async () => {
-  if (sourceBackend !== "native") return; // the web core stores a follow-up when its turn starts
+  if (sourceBackend !== "native") return;
   const journal = eventJournal();
   const { agent, turn, drained, releaseTool } = await steeredTurn(journal);
   const next = agent.followUp("then summarize");
@@ -1008,7 +1175,6 @@ test("a follow-up on an idle agent runs at once", async () => {
   assert.equal((await now.result).stopReason, "end_turn");
   assert.deepEqual(await queued.accepted, { id: queued.id });
   await agent.close();
-  // Its own turn stored it as accepted, then placed it in its first progress.
   assert.equal(followUpAccepted(journal.events, queued.id).length, 1);
   assert.equal(placedBy(journal.events, queued.id).length, 1);
   assert.equal(journal.events.filter((event) => event.type === "turn_committed").length, 1);
@@ -1039,7 +1205,7 @@ test("a turn left open resumes under the tools the new agent has", async () => {
 });
 
 test("a journal from a newer libfx is refused", async () => {
-  const future = eventJournal([{ v: 3, seq: 1, turn: 1, type: "turn_progress", data: {} }]);
+  const future = eventJournal([{ v: 6, seq: 1, turn: 1, type: "turn_progress", data: {} }]);
   const newer = (error) => error instanceof FxJournalVersionError && error.code === "FX_JOURNAL_VERSION";
   await assert.rejects(createFxEngine(options(sourceBackend, future)), newer);
   const record = (format) => ({
@@ -1061,20 +1227,15 @@ test("a checkpoint from a newer libfx is refused with the journal's typed error"
   const saved = await source.checkpoint();
   await source.close();
   const future = saved.slice();
-  // The checkpoint's version, after its four-byte magic, as a newer fx writes.
   new DataView(future.buffer, future.byteOffset).setUint16(4, 0x7fff, true);
   await assert.rejects(
     createFxEngine(options(targetBackend, undefined, { checkpoint: future })),
     (error) => error instanceof FxJournalVersionError && error.code === "FX_JOURNAL_VERSION",
   );
-  // The checkpoint as written still restores.
   const restored = await createFxEngine(options(targetBackend, undefined, { checkpoint: saved }));
   await restored.close();
 });
 
-// Written by the first libfx with journals (format v1): a journal whose last
-// turn stopped while its tool ran, holding a steer and a follow-up. Later
-// releases must keep resuming it; a new format adds a fixture beside this one.
 const fixture = JSON.parse(await readFile(resolve(scriptDir, "fixtures/libfx-journal-v1.json"), "utf8"));
 
 test("a v1 journal from the first journaled libfx still resumes", async () => {
@@ -1096,9 +1257,6 @@ test("a v1 journal from the first journaled libfx still resumes", async () => {
   await plain.close();
 });
 
-// No published libfx wrote journals before this one; the sessions the
-// previous release saved are checkpoints. This one was taken by published
-// libfx 0.0.11 after a plain turn and a tool turn.
 const previousCheckpoint = JSON.parse(await readFile(resolve(scriptDir, "fixtures/libfx-0.0.11-checkpoint.json"), "utf8"));
 
 test("a checkpoint saved by the previous published libfx restores in this one", async () => {
@@ -1164,12 +1322,8 @@ test("a long tool turn stores each step once in its progress, and a crash late i
   const { text } = await run(source, "gather everything");
   assert.equal(text, "gathered");
   await source.close();
-  // The process died just before the commit, with every step stored.
   const crashed = journal.events.slice(0, journal.events.findLastIndex((event) => event.type === "turn_progress") + 1);
   const bytesOf = (events) => new TextEncoder().encode(JSON.stringify(events)).byteLength;
-  // Each step's large result is stored twice: as the call finished, and in
-  // the progress after it. A progress that held the whole turn would store
-  // it once per later step too, past 15 MB here.
   const stepBytes = bulkySteps * 60_000;
   assert.ok(bytesOf(crashed) < 2.5 * stepBytes, `the turn's events hold ${bytesOf(crashed)} bytes for ${stepBytes} bytes of results`);
   const progress = crashed.filter((event) => event.type === "turn_progress");
@@ -1205,8 +1359,6 @@ test("a follow-up cancelled as its turn starts never runs again", async () => {
     const journal = eventJournal();
     const agent = await createFxEngine(options(backend, journal));
     await run(agent, "one");
-    // On an idle agent the follow-up starts at once; the cancel lands before
-    // its first model request.
     const queued = agent.followUp("cancel me");
     const cancelled = await queued;
     cancelled.cancel();
@@ -1224,7 +1376,6 @@ test("a cancel during a slow journal's barrier ends the turn as the agent does",
   for (const backend of [sourceBackend, targetBackend]) {
     const stored = eventJournal();
     let previous = Promise.resolve();
-    // Each append lands 300 ms after the one before it.
     const journal = {
       load: () => stored.load(),
       append(batch) {
@@ -1246,8 +1397,6 @@ test("a cancel during a slow journal's barrier ends the turn as the agent does",
     const committed = stored.events.some((event) => event.type === "turn_committed" && event.data.user?.text === "slow start");
     const types = `${backend}: ${stored.events.map((event) => event.type).join(",")}`;
     assert.equal(committed, live, `the journal keeps the cancelled turn exactly when the agent does; ${types}`);
-    // The native core waits for that barrier, so the cancel lands there; the
-    // turn ends as interrupted, as a cancel anywhere else in a step does.
     if (backend === "native") assert.ok(committed, types);
 
     const reopened = await createFxEngine(options(backend, eventJournal(stored.events)));
@@ -1265,7 +1414,6 @@ test("a resumed turn cancelled during a slow journal's barrier is committed once
     const agent = await createFxEngine(options(backend, journal));
     await run(agent, "use the tool");
     await agent.close();
-    // The crash: after the progress that holds the tool's result.
     const crashed = journal.events.slice(0, journal.events.findLastIndex((event) => event.type === "turn_progress") + 1);
     const stored = eventJournal(crashed);
     let previous = Promise.resolve();
@@ -1293,6 +1441,34 @@ test("a resumed turn cancelled during a slow journal's barrier is committed once
   }
 });
 
+test("a turn cancelled after a tool step keeps its id, so retrying its prompt does not run it again", async () => {
+  for (const backend of [sourceBackend, targetBackend]) {
+    const journal = eventJournal();
+    const agent = await createFxEngine(options(backend, journal));
+    hold.armed = true;
+    const turn = agent.prompt("use the tool, then hold", { turnId: "turn-cancelled-after-tool" });
+    const drained = (async () => { for await (const _ of turn) {} })();
+    for (let waited = 0; hold.responses.length === 0 && waited < 5_000; waited += 10) await sleepMs(10);
+    assert.equal(hold.responses.length, 1, `${backend}: the request after the tool step never arrived`);
+    turn.cancel();
+    await drained;
+    assert.equal((await turn.result).stopReason, "cancelled");
+    for (const response of hold.responses.splice(0)) response.destroy();
+    await agent.close();
+    const types = `${backend}: ${journal.events.map((event) => event.type).join(",")}`;
+    assert.equal(journal.events.filter((event) => event.type === "turn_committed").length, 1, types);
+
+    const reopened = await createFxEngine(options(backend, eventJournal(journal.events)));
+    assert.equal(reopened.resume(), null, `a cancelled turn is not resumed; ${types}`);
+    requests.length = 0;
+    const retried = reopened.prompt("use the tool, then hold", { turnId: "turn-cancelled-after-tool" });
+    for await (const _ of retried) {}
+    await retried.result;
+    await reopened.close();
+    assert.equal(requests.length, 0, `the retried prompt ran again; ${types}`);
+  }
+});
+
 const pngData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jP0cAAAAASUVORK5CYII=";
 
 test("an image prompt after a crashed image turn gets the next image id", async () => {
@@ -1302,7 +1478,6 @@ test("an image prompt after a crashed image turn gets the next image id", async 
   const agent = await createFxEngine(options(sourceBackend, journal, vision));
   await run(agent, [{ type: "text", text: "look at this" }, image]);
   await agent.close();
-  // The crash: the turn's first progress is stored, its commit is not.
   const firstProgress = journal.events.findIndex((event) => event.type === "turn_progress");
   const reopened = await createFxEngine(options(targetBackend, eventJournal(journal.events.slice(0, firstProgress + 1)), vision));
   requests.length = 0;
@@ -1310,6 +1485,446 @@ test("an image prompt after a crashed image turn gets the next image id", async 
   await reopened.close();
   assert.equal(result.stopReason, "end_turn");
   assert.match(lastUserText(requests.at(-1)), /\[Image #2\]$/);
+});
+
+const visionCatalog = { modelCatalog: [{ id: "journal/model", type: "language", tags: ["tool-use", "vision", "file-input"] }] };
+const pngOf = (size, salt) => {
+  const bytes = new Uint8Array(size);
+  bytes.set(Buffer.from(pngData, "base64"));
+  for (let index = 67; index < size; index += 1) bytes[index] = (index * 31 + salt) & 255;
+  return bytes;
+};
+const base64Of = (bytes) => Buffer.from(bytes).toString("base64");
+const imageBlock = (bytes) => ({ type: "image", data: bytes, mimeType: "image/png" });
+const nameOf = async (bytes) => Buffer.from(await crypto.subtle.digest("SHA-256", bytes)).toString("hex");
+const holdsImage = (data, bytes) => Buffer.from(data).includes(Buffer.from(bytes.subarray(200, 264))) ||
+  Buffer.from(data).includes(Buffer.from(base64Of(bytes).slice(400, 480)));
+const savedData = (store) => [...store.records.map((record) => record.data), ...(store.checkpoint ? [store.checkpoint.data] : [])];
+const requestImages = (prompt) => prompt
+  .flatMap((message) => Array.isArray(message.content) ? message.content : [])
+  .filter((part) => part.type === "file")
+  .map((part) => part.data?.data ?? part.data);
+const persistenceImages = Symbol.for("libfx.persistenceImages");
+const withImageStore = (persistence, images = new Map()) => Object.assign(persistence, {
+  images,
+  [persistenceImages]: {
+    put: async (name, bytes) => { if (!images.has(name)) images.set(name, bytes.slice()); },
+    get: async (name) => images.get(name)?.slice(),
+  },
+});
+const createImagePersistence = () => withImageStore(createMemoryPersistence());
+
+test("a store keeps each prompt image once, and records and checkpoints only name it", async () => {
+  const store = createImagePersistence();
+  const first = pngOf(300_000, 1);
+  const second = pngOf(200_000, 2);
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...visionCatalog, persistence: store, checkpointAfterBytes: 0 }));
+  await run(source, [{ type: "text", text: "one" }, imageBlock(first)]);
+  await run(source, [{ type: "text", text: "two" }, imageBlock(second), imageBlock(first)]);
+  await run(source, "no image here");
+  await source.close();
+  assert.equal(store.images.size, 2);
+  assert.deepEqual([...store.images.keys()].sort(), [await nameOf(first), await nameOf(second)].sort());
+  assert.ok(store.checkpoint, "a checkpoint was saved");
+  for (const data of savedData(store)) {
+    assert.ok(!holdsImage(data, first) && !holdsImage(data, second), "saved data holds no image bytes");
+  }
+  const versions = storedEvents(store).map((event) => [JSON.stringify(event).includes("inline_ref"), event.v, event.base !== undefined || event.type === "tool_result"]);
+  assert.ok(versions.some(([named]) => named), "some events name images");
+  for (const [named, version, delta] of versions) {
+    assert.ok(!(named && delta), "a delta names no image");
+    assert.equal(version, named ? 3 : delta ? 2 : 1);
+  }
+  assert.ok(versions.some(([named]) => !named), "the text-only turn's events name none");
+
+  const target = await createFxEngine(options(targetBackend, undefined, { ...visionCatalog, persistence: store }));
+  requests.length = 0;
+  const { result } = await run(target, "four");
+  await target.close();
+  assert.equal(result.stopReason, "end_turn");
+  assert.deepEqual(requestImages(requests.at(-1)), [base64Of(first), base64Of(second), base64Of(first)]);
+});
+
+test("a session whose store lost an image is refused, naming it", async () => {
+  const store = createImagePersistence();
+  const kept = pngOf(50_000, 4);
+  const lost = pngOf(60_000, 5);
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...visionCatalog, persistence: store, checkpointAfterBytes: 0 }));
+  await run(source, [{ type: "text", text: "one" }, imageBlock(kept), imageBlock(lost)]);
+  await source.close();
+  const name = await nameOf(lost);
+  store.images.delete(name);
+  await assert.rejects(
+    createFxEngine(options(targetBackend, undefined, { ...visionCatalog, persistence: store })),
+    (error) => error.code === "FX_JOURNAL_IMAGE_MISSING" && error.image === name && error.message.includes(name),
+  );
+});
+
+test("a persistence without an image store keeps writing images inline", async () => {
+  const image = pngOf(20_000, 6);
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal, visionCatalog));
+  await run(agent, [{ type: "text", text: "inline" }, imageBlock(image)]);
+  await agent.close();
+  for (const event of journal.events) assert.equal(event.v, event.base !== undefined || event.type === "tool_result" ? 2 : 1);
+  assert.ok(JSON.stringify(journal.events).includes(base64Of(image)));
+  assert.ok(!JSON.stringify(journal.events).includes("inline_ref"));
+});
+
+test("an image turn that crashed after a delta reopens with its image", async () => {
+  const image = pngOf(50_000, 8);
+  const images = new Map();
+  const journal = eventJournal();
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...visionCatalog, persistence: withImageStore(persisted(journal), images) }));
+  assert.equal((await run(source, [{ type: "text", text: "use the tool" }, imageBlock(image)])).text, "tool said beta");
+  await source.close();
+  const progress = journal.events.filter((event) => event.type === "turn_progress");
+  assert.equal(progress[0].v, 3, "the first progress names the image");
+  const stepped = progress.find((event) => event.steps === 1);
+  assert.ok(stepped?.base !== undefined && stepped.v === 2, "the progress after the tool extends it");
+  assert.ok(!JSON.stringify(stepped).includes("inline_ref"), "and names no image");
+  const survived = journal.events.slice(0, journal.events.indexOf(stepped) + 1);
+  const resumed = await createFxEngine(options(targetBackend, undefined, { ...visionCatalog, persistence: withImageStore(persisted(eventJournal(survived)), images) }));
+  requests.length = 0;
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.deepEqual(requestImages(requests[0]), [base64Of(image)], "the image came back from the first progress");
+  assert.equal(toolResults(requests[0]).length, 1, "the step came back from the delta");
+});
+
+const imageWindow = Symbol.for("libfx.imageWindow");
+const droppedNote = /\[Image #1 is no longer in this session, which keeps only its newest images\.\]/;
+
+for (const [label, limits] of [["images", { images: 2 }], ["bytes", { bytes: 2 * 40_000 }]]) {
+  test(`a session keeps its newest images within its window of ${label}, and an older one leaves as a note`, async () => {
+    const store = createImagePersistence();
+    const pictures = [pngOf(40_000, 11), pngOf(40_000, 12), pngOf(40_000, 13)];
+    const window = { [imageWindow]: limits };
+    const source = await createFxEngine(options(sourceBackend, undefined, { ...visionCatalog, persistence: store, checkpointAfterBytes: 0, ...window }));
+    for (const [index, picture] of pictures.entries()) {
+      await run(source, [{ type: "text", text: `look ${index}` }, imageBlock(picture)]);
+    }
+    assert.deepEqual(requestImages(requests.at(-1)), pictures.map(base64Of));
+    await run(source, "and then?");
+    assert.deepEqual(requestImages(requests.at(-1)), [base64Of(pictures[1]), base64Of(pictures[2])]);
+    assert.match(JSON.stringify(requests.at(-1)), droppedNote);
+    await source.close();
+    assert.ok(savedData(store).some((data) => Buffer.from(data).includes("\"dropped\":true")), "the checkpoint keeps the first image's name alone");
+
+    store.images.delete(await nameOf(pictures[0]));
+    const read = [];
+    const { get } = store[persistenceImages];
+    store[persistenceImages].get = async (name) => {
+      read.push(name);
+      return get(name);
+    };
+    const target = await createFxEngine(options(targetBackend, undefined, { ...visionCatalog, persistence: store, ...window }));
+    await run(target, "and now?");
+    await target.close();
+    assert.deepEqual(read.sort(), [await nameOf(pictures[1]), await nameOf(pictures[2])].sort());
+    assert.deepEqual(requestImages(requests.at(-1)), [base64Of(pictures[1]), base64Of(pictures[2])]);
+    assert.match(JSON.stringify(requests.at(-1)), droppedNote);
+  });
+}
+
+test("a turn that fails before it enters the history drops no image", async () => {
+  const store = createImagePersistence();
+  const pictures = [pngOf(40_000, 21), pngOf(40_000, 22), pngOf(40_000, 23)];
+  const agent = await createFxEngine(options(sourceBackend, undefined, { ...visionCatalog, persistence: store, [imageWindow]: { images: 2 } }));
+  await run(agent, [{ type: "text", text: "look 0" }, imageBlock(pictures[0])]);
+  await run(agent, [{ type: "text", text: "look 1" }, imageBlock(pictures[1])]);
+  const failed = await run(agent, [{ type: "text", text: "fail please" }, imageBlock(pictures[2])]);
+  assert.notEqual(failed.result.stopReason, "end_turn");
+  await run(agent, "and then?");
+  assert.deepEqual(requestImages(requests.at(-1)), [base64Of(pictures[0]), base64Of(pictures[1])]);
+  assert.doesNotMatch(JSON.stringify(requests.at(-1)), /no longer in this session/);
+  await agent.close();
+});
+
+test("a turn that crashed with a full image window reopens with all of its images", async () => {
+  const tiny = (n) => {
+    const bytes = pngOf(80, 0);
+    new DataView(bytes.buffer).setUint32(70, n);
+    return bytes;
+  };
+  let made = 0;
+  const prompt = (text) => [{ type: "text", text }, ...Array.from({ length: 8 }, () => imageBlock(tiny(made++)))];
+  const images = new Map();
+  const journal = eventJournal();
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...visionCatalog, persistence: withImageStore(persisted(journal), images) }));
+  for (let turn = 0; turn < 4096 / 8; turn += 1) await run(source, prompt(`look ${turn}`));
+  const open = prompt("use the tool");
+  assert.equal((await run(source, open)).text, "tool said beta");
+  await source.close();
+  assert.equal(images.size, 4096 + 8);
+  const stepped = journal.events.findLast((event) => event.type === "turn_progress" && event.steps === 1 && event.data.action !== "delivering_response");
+  const survived = journal.events.slice(0, journal.events.indexOf(stepped) + 1);
+  const read = new Set();
+  const reading = withImageStore(persisted(eventJournal(survived)), images);
+  const { get } = reading[persistenceImages];
+  reading[persistenceImages].get = async (name) => { read.add(name); return get(name); };
+  const resumed = await createFxEngine(options(targetBackend, undefined, { ...visionCatalog, persistence: reading }));
+  requests.length = 0;
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.equal(read.size, 4096 + 8, "the open read the window and the open turn's images");
+  const sent = requestImages(requests[0]);
+  for (const block of open.slice(1)) assert.ok(sent.includes(base64Of(block.data)), "the open turn kept its images");
+});
+
+test("a failed image write fails the prompt before it is sent", async () => {
+  const store = createImagePersistence();
+  store[persistenceImages].put = async () => { throw new Error("disk full"); };
+  const agent = await createFxEngine(options(sourceBackend, undefined, { ...visionCatalog, persistence: store }));
+  requests.length = 0;
+  const turn = agent.prompt([{ type: "text", text: "look" }, imageBlock(pngOf(1_000, 7))]);
+  await assert.rejects(turn.result, (error) => error.message === "disk full");
+  assert.equal(requests.length, 0, "the prompt never reached the model");
+  assert.equal(storedEvents(store).length, 0, "nothing was recorded");
+  const { result } = await run(agent, "text only");
+  assert.equal(result.stopReason, "end_turn");
+  await agent.close();
+});
+
+test("a session saved inline opens behind an image store, and only new images are stored", async () => {
+  const old = pngOf(40_000, 8);
+  const fresh = pngOf(30_000, 9);
+  const journal = eventJournal();
+  const before = await createFxEngine(options(sourceBackend, journal, visionCatalog));
+  await run(before, [{ type: "text", text: "old" }, imageBlock(old)]);
+  await before.close();
+
+  const images = new Map();
+  const upgraded = withImageStore(persisted(journal), images);
+  const after = await createFxEngine(options(targetBackend, undefined, { ...visionCatalog, persistence: upgraded }));
+  requests.length = 0;
+  await run(after, [{ type: "text", text: "new" }, imageBlock(fresh)]);
+  await after.close();
+  assert.deepEqual(requestImages(requests.at(-1)), [base64Of(old), base64Of(fresh)]);
+  assert.deepEqual([...images.keys()], [await nameOf(fresh)]);
+
+  const again = await createFxEngine(options(sourceBackend, undefined, { ...visionCatalog, persistence: upgraded }));
+  requests.length = 0;
+  await run(again, "again");
+  await again.close();
+  assert.deepEqual(requestImages(requests.at(-1)), [base64Of(old), base64Of(fresh)]);
+});
+
+test("images too large for a checkpoint are named instead", async () => {
+  const images = [pngOf(2_200_000, 10), pngOf(2_200_000, 11)];
+  const prompt = [{ type: "text", text: "large" }, ...images.map(imageBlock)];
+
+  const inline = createMemoryPersistence();
+  const without = await createFxEngine(options(sourceBackend, undefined, { ...visionCatalog, persistence: inline, checkpointAfterBytes: 0 }));
+  await run(without, prompt);
+  await without.close();
+  assert.equal(inline.checkpoint, null);
+
+  const store = createImagePersistence();
+  const saved = [];
+  const named = await createFxEngine(options(sourceBackend, undefined, {
+    ...visionCatalog, persistence: store, checkpointAfterBytes: 0,
+    onEvent: (event) => { if (event.type === "checkpoint.save") saved.push(event.type); },
+  }));
+  await run(named, prompt);
+  await named.close();
+  assert.deepEqual(saved, ["checkpoint.save"]);
+  assert.ok(store.checkpoint.data.byteLength < 64 * 1024, `checkpoint is ${store.checkpoint.data.byteLength} bytes`);
+
+  const reopened = await createFxEngine(options(targetBackend, undefined, { ...visionCatalog, persistence: store }));
+  requests.length = 0;
+  const { result } = await run(reopened, "and now");
+  await reopened.close();
+  assert.equal(result.stopReason, "end_turn");
+  assert.deepEqual(requestImages(requests.at(-1)), images.map(base64Of));
+});
+
+test("a session holds more images than a checkpoint could, turn after turn", async () => {
+  const store = createImagePersistence();
+  const images = Array.from({ length: 5 }, (_, index) => pngOf(1024 * 1024, 20 + index));
+  let saves = 0;
+  const countSaves = { onEvent: (event) => { if (event.type === "checkpoint.save") saves += 1; } };
+  for (const [index, image] of images.entries()) {
+    const agent = await createFxEngine(options(index % 2 ? targetBackend : sourceBackend, undefined, { ...visionCatalog, ...countSaves, persistence: store, checkpointAfterBytes: 0 }));
+    const { result } = await run(agent, [{ type: "text", text: `turn ${index}` }, imageBlock(image)]);
+    await agent.close();
+    assert.equal(result.stopReason, "end_turn");
+  }
+  assert.equal(saves, images.length, "every turn saved a checkpoint");
+  const last = await createFxEngine(options(targetBackend, undefined, { ...visionCatalog, persistence: store }));
+  requests.length = 0;
+  await run(last, "all of them");
+  await last.close();
+  assert.deepEqual(requestImages(requests.at(-1)), images.map(base64Of));
+});
+
+const screenshotOf = (shot) => pngOf(300_000, 100 + shot);
+const withScreenshots = { ...visionCatalog, tools: [lookup, screenshot] };
+const toolDroppedNote = /\[1 image from this result is no longer in this session, which keeps only its newest images\.\]/;
+
+test("a store keeps each tool image once, and records and checkpoints only name it", async () => {
+  const store = createImagePersistence();
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...withScreenshots, persistence: store, checkpointAfterBytes: 0 }));
+  for (const shot of [1, 2, 3]) assert.equal((await run(source, `screenshot ${shot}`)).text, `saw ${shot}`);
+  await source.close();
+  const shots = [1, 2, 3].map(screenshotOf);
+  assert.deepEqual([...store.images.keys()].sort(), (await Promise.all(shots.map(nameOf))).sort());
+  assert.ok(store.checkpoint, "a checkpoint was saved");
+  for (const data of savedData(store)) assert.ok(shots.every((bytes) => !holdsImage(data, bytes)), "saved data holds no tool image bytes");
+  const events = storedEvents(store);
+  assert.ok(events.some((event) => event.base !== undefined && JSON.stringify(event).includes("inline_ref")), "a delta names its tool image");
+  for (const event of events) {
+    const named = JSON.stringify(event).includes("inline_ref");
+    assert.equal(event.v, named ? 3 : event.base !== undefined || event.type === "tool_result" ? 2 : 1);
+  }
+
+  const target = await createFxEngine(options(targetBackend, undefined, { ...withScreenshots, persistence: store }));
+  requests.length = 0;
+  const { result } = await run(target, "after the shots");
+  await target.close();
+  assert.equal(result.stopReason, "end_turn");
+  assert.deepEqual(requestImages(requests.at(-1)), shots.map(base64Of));
+});
+
+test("a tool image leaves the window oldest first, as a note, and stays out after a reopen", async () => {
+  const store = createImagePersistence();
+  const window = { [imageWindow]: { images: 2 } };
+  const shots = [1, 2, 3].map(screenshotOf);
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...withScreenshots, ...window, persistence: store, checkpointAfterBytes: 0 }));
+  for (const shot of [1, 2, 3]) await run(source, `screenshot ${shot}`);
+  requests.length = 0;
+  await run(source, "what is left");
+  await source.close();
+  assert.deepEqual(requestImages(requests.at(-1)), [shots[1], shots[2]].map(base64Of));
+  assert.match(JSON.stringify(requests.at(-1)), toolDroppedNote);
+  assert.ok(savedData(store).some((data) => Buffer.from(data).includes("\"dropped\":true")), "the first shot keeps its name alone");
+
+  const target = await createFxEngine(options(targetBackend, undefined, { ...withScreenshots, ...window, persistence: store }));
+  requests.length = 0;
+  await run(target, "and after reopening");
+  await target.close();
+  assert.deepEqual(requestImages(requests.at(-1)), [shots[1], shots[2]].map(base64Of));
+  assert.match(JSON.stringify(requests.at(-1)), toolDroppedNote);
+});
+
+test("a tool image the store refuses stays in the session inline", async () => {
+  const store = createImagePersistence();
+  store[persistenceImages].put = async () => { throw new Error("store is full"); };
+  const agent = await createFxEngine(options(sourceBackend, undefined, { ...withScreenshots, persistence: store }));
+  requests.length = 0;
+  const { text, result } = await run(agent, "screenshot 4");
+  await agent.close();
+  assert.equal(result.stopReason, "end_turn");
+  assert.equal(text, "saw 4");
+  assert.deepEqual(requestImages(requests.at(-1)), [base64Of(screenshotOf(4))]);
+  assert.ok(savedData(store).some((data) => holdsImage(data, screenshotOf(4))), "the records hold the image inline");
+  assert.equal(store.images.size, 0);
+
+  const reopened = await createFxEngine(options(targetBackend, undefined, { ...withScreenshots, persistence: store }));
+  requests.length = 0;
+  await run(reopened, "after the refusal");
+  await reopened.close();
+  assert.deepEqual(requestImages(requests.at(-1)), [base64Of(screenshotOf(4))]);
+});
+
+test("a turn that crashed after its screenshot's progress reopens with the screenshot", async () => {
+  const journal = eventJournal();
+  const images = new Map();
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...withScreenshots, persistence: withImageStore(persisted(journal), images) }));
+  assert.equal((await run(source, "screenshot 5")).text, "saw 5");
+  await source.close();
+  const stepped = journal.events.find((event) => event.type === "turn_progress" && event.steps === 1);
+  assert.ok(stepped?.base !== undefined && stepped.v === 3 && JSON.stringify(stepped).includes("inline_ref"), "the delta names the screenshot");
+  assert.ok(!JSON.stringify(stepped).includes(base64Of(screenshotOf(5)).slice(0, 400)), "and does not hold it");
+  const survived = journal.events.slice(0, journal.events.indexOf(stepped) + 1);
+  const resumed = await createFxEngine(options(targetBackend, undefined, { ...withScreenshots, persistence: withImageStore(persisted(eventJournal(survived)), images) }));
+  requests.length = 0;
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.deepEqual(requestImages(requests[0]), [base64Of(screenshotOf(5))], "the screenshot came back from the store");
+});
+
+test("a turn that crashed right after its screenshot's result reopens with the screenshot, without running the tool again", async () => {
+  const journal = eventJournal();
+  const images = new Map();
+  let shots = 0;
+  const counting = { ...screenshot, execute: async (input) => { shots += 1; return screenshot.execute(input); } };
+  const withCounting = { ...visionCatalog, tools: [lookup, counting] };
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...withCounting, persistence: withImageStore(persisted(journal), images) }));
+  assert.equal((await run(source, "screenshot 9")).text, "saw 9");
+  await source.close();
+  const result = journal.events.find((event) => event.type === "tool_result");
+  assert.ok(result?.v === 3 && result.data.images?.[0]?.inline_ref === await nameOf(screenshotOf(9)), "the result names the screenshot");
+  assert.ok(!JSON.stringify(result).includes(base64Of(screenshotOf(9)).slice(0, 400)), "and does not hold it");
+  const survived = journal.events.slice(0, journal.events.indexOf(result) + 1);
+  assert.ok(!survived.some((event) => event.type === "turn_progress" && event.steps === 1), "no progress holds the step yet");
+  const resumed = await createFxEngine(options(targetBackend, undefined, { ...withCounting, persistence: withImageStore(persisted(eventJournal(survived)), images) }));
+  requests.length = 0;
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.equal(shots, 1, "the tool ran once");
+  assert.deepEqual(requestImages(requests[0]), [base64Of(screenshotOf(9))], "the screenshot came back from the store");
+});
+
+test("a tool image the store refused leaves the window like any other, as a note", async () => {
+  const store = createImagePersistence();
+  const refusedName = await nameOf(screenshotOf(6));
+  const { put } = store[persistenceImages];
+  store[persistenceImages].put = async (name, bytes) => {
+    if (name === refusedName) throw new Error("store is full");
+    return put(name, bytes);
+  };
+  const window = { [imageWindow]: { images: 2 } };
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...withScreenshots, ...window, persistence: store, checkpointAfterBytes: 0 }));
+  for (const shot of [6, 7, 8]) assert.equal((await run(source, `screenshot ${shot}`)).text, `saw ${shot}`);
+  requests.length = 0;
+  await run(source, "what is left");
+  await source.close();
+  assert.deepEqual(requestImages(requests.at(-1)), [7, 8].map((shot) => base64Of(screenshotOf(shot))));
+  assert.match(JSON.stringify(requests.at(-1)), toolDroppedNote);
+  assert.ok(!holdsImage(store.checkpoint.data, screenshotOf(6)), "the checkpoint no longer holds it");
+
+  const target = await createFxEngine(options(targetBackend, undefined, { ...withScreenshots, ...window, persistence: store }));
+  requests.length = 0;
+  await run(target, "and after reopening");
+  await target.close();
+  assert.deepEqual(requestImages(requests.at(-1)), [7, 8].map((shot) => base64Of(screenshotOf(shot))));
+  assert.match(JSON.stringify(requests.at(-1)), toolDroppedNote);
+});
+
+test("a turn whose tools returned more images than a window and a prompt hold reopens with all of them", async () => {
+  const pages = 514;
+  const journal = eventJournal();
+  const images = new Map();
+  let staged = 0;
+  const withImages = (persistence) => {
+    const counted = withImageStore(persistence, images);
+    const { get } = counted[persistenceImages];
+    counted[persistenceImages].get = async (name) => { staged += 1; return get(name); };
+    return counted;
+  };
+  const withAlbum = { ...visionCatalog, tools: [album] };
+  const source = await createFxEngine(options(sourceBackend, undefined, { ...withAlbum, persistence: withImages(persisted(journal)) }));
+  assert.equal((await run(source, `album ${pages}`)).text, "saw the album");
+  await source.close();
+  assert.equal(images.size, pages * 8);
+  const stepped = journal.events.find((event) => event.type === "turn_progress" && event.steps === 1);
+  assert.ok(stepped, "a progress holds the album's step");
+  const survived = journal.events.slice(0, journal.events.indexOf(stepped) + 1);
+  const resumed = await createFxEngine(options(targetBackend, undefined, { ...withAlbum, persistence: withImages(persisted(eventJournal(survived))) }));
+  assert.equal(staged, pages * 8, "the open staged every image of the open turn");
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
 });
 
 test("a journal past the turn limit is refused by name", async () => {
@@ -1357,7 +1972,6 @@ test("a checkpoint is saved after a turn, and a restore reads it and only the re
   assert.ok(store.checkpoint, "the store holds a checkpoint");
   assert.equal(store.checkpoint.through, store.records.at(-1).cursor, "it covers every record the session wrote");
 
-  // The checkpoint alone knows the last turn ended, so its retry does not run.
   const target = await createFxEngine(options(targetBackend, undefined, { persistence: store }));
   requests.length = 0;
   const retried = target.prompt("use the tool", { turnId: "turn-last" });
@@ -1375,8 +1989,6 @@ test("a checkpoint is saved after a turn, and a restore reads it and only the re
 });
 
 test("a checkpoint after a turn counts the records still being stored", async () => {
-  // With inputs stored first, no record of the turn holds it up, so its
-  // records may still be on their way when it ends.
   const store = createMemoryPersistence();
   const slow = {
     load: () => store.load(),
@@ -1418,8 +2030,7 @@ test("a retried prompt with the same turn id continues its open turn instead of 
   await turn.result;
   await agent.close();
   assert.ok(journal.events.some((event) => event.type === "turn_progress" && event.turnId === "turn-7"), "the turn's first progress records its id");
-  // The crash: the turn's commit was lost.
-  const crashed = eventJournal(journal.events.slice(0, -1));
+  const crashed = eventJournal(crashDuringRequest(journal.events));
   const retried = await createFxEngine(options(targetBackend, crashed));
   requests.length = 0;
   const again = retried.prompt("remember plums", { turnId: "turn-7" });
@@ -1450,7 +2061,6 @@ test("a retried prompt with the id of a turn that ended does not run it again", 
   for await (const _ of retried) {}
   assert.equal((await retried.result).stopReason, "end_turn");
   assert.equal(requests.length, 0, "no model request ran for the ended turn");
-  // Another id is another turn.
   const next = restored.prompt("and now", { turnId: "turn-9" });
   for await (const _ of next) {}
   assert.equal((await next.result).stopReason, "end_turn");
@@ -1477,6 +2087,318 @@ test("a tool receives the model's call id as its execution id, and its session's
   await agent.close();
   assert.deepEqual(seen, [{ keys: ["executionId", "sessionId", "signal"], executionId: "call-1", sessionId, signal: true }]);
 });
+
+test("a yielded turn resumed in place after its checkpoint reopens from any cut", async () => {
+  const store = createMemoryPersistence();
+  const states = [];
+  const append = store.append.bind(store);
+  store.append = async (input) => {
+    const out = await append(input);
+    states.push({
+      records: store.records.map((record) => ({ ...record, data: record.data.slice() })),
+      checkpoint: store.checkpoint && { through: store.checkpoint.through, data: store.checkpoint.data.slice() },
+    });
+    return out;
+  };
+  const agent = await createFxEngine(options(sourceBackend, undefined, { persistence: store, checkpointAfterBytes: 0 }));
+  const first = agent.prompt("use the tool", { yieldAt: Date.now() });
+  for await (const _ of first) {}
+  assert.equal((await first.result).stopReason, "yielded");
+  for (let wait = 0; wait < 100 && !store.checkpoint; wait += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(store.checkpoint, "a checkpoint holding the open turn was saved at the yield");
+  const before = states.length;
+  const turn = agent.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await agent.close();
+  const cuts = states.slice(before).filter((state) => state.checkpoint);
+  assert.ok(cuts.length > 0, "the resumed turn appended after the checkpoint");
+  for (const [index, state] of cuts.entries()) {
+    const copy = createMemoryPersistence();
+    copy.records.push(...state.records);
+    await copy.saveCheckpoint(state.checkpoint);
+    const reopened = await createFxEngine(options(targetBackend, undefined, { persistence: copy })).catch((error) => {
+      throw new Error(`the cut after resumed append ${index + 1} (checkpoint through ${state.checkpoint.through}, ${state.records.length} records) did not reopen: ${error.code}`);
+    });
+    await reopened.close();
+  }
+});
+
+test("a turn the host asks to yield stops before its next model request, and resume() continues it", async () => {
+  let turn;
+  const asking = { ...lookup, execute: async (input) => { await turn.yield(); return lookup.execute(input); } };
+  const agent = await createFxEngine(options(sourceBackend, undefined, { persistence: createMemoryPersistence(), tools: [asking] }));
+  const before = requests.length;
+  turn = agent.prompt("use the tool");
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "yielded");
+  assert.equal(requests.length - before, 1, "the request after the tool never went out");
+  const resumed = agent.resume();
+  let text = "";
+  for await (const update of resumed) if (update.type === "text_delta") text += update.delta;
+  assert.equal((await resumed.result).stopReason, "end_turn");
+  assert.equal(text, "tool said beta");
+  assert.equal(requests.length - before, 2, "the resumed turn sent its next request once");
+  assert.equal(toolResults(requests.at(-1)).length, 1, "the model sees the tool's result once");
+  assert.equal(lastUserText(requests.at(-1)), "use the tool", "the model is not told the turn stopped");
+  await agent.close();
+});
+
+test("a yield asked before a turn's first model request lets that request out", async () => {
+  const agent = await createFxEngine(options(sourceBackend, undefined, { persistence: createMemoryPersistence() }));
+  const before = requests.length;
+  const answer = agent.prompt("hello there");
+  await answer.yield();
+  for await (const _ of answer) {}
+  assert.equal((await answer.result).stopReason, "end_turn");
+  const tool = agent.prompt("use the tool");
+  await tool.yield();
+  for await (const _ of tool) {}
+  assert.equal((await tool.result).stopReason, "yielded");
+  assert.equal(requests.length - before, 2, "each turn sent its first request, and nothing after the tool");
+  await agent.close();
+});
+
+test("a yield needs persistence to keep the turn in", async () => {
+  const agent = await createFxEngine(options(sourceBackend, undefined));
+  const turn = agent.prompt("hello there");
+  assert.throws(() => turn.yield(), { name: "TypeError", message: "a yield needs persistence to keep the turn in" });
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await agent.close();
+});
+const diedAfterResume = (events) => events.slice(0, events.findLastIndex((event) => event.type === "turn_resumed") + 1);
+const resumeCounts = (events) => events.filter((event) => event.type === "turn_resumed").map((event) => event.data.crashes);
+
+test("a resumed turn stores turn_resumed with its count before any request goes out", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const crashed = eventJournal(crashDuringRequest(journal.events));
+  const base = persisted(crashed);
+  const before = requests.length;
+  let requestsWhenStored = null;
+  const watched = {
+    load: base.load,
+    async append(batch) {
+      if (requestsWhenStored === null && decodeRecord(batch.data).some((event) => event.type === "turn_resumed")) requestsWhenStored = requests.length - before;
+      return base.append(batch);
+    },
+  };
+  const resumed = await createFxEngine(options(targetBackend, undefined, { persistence: watched }));
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.equal(requestsWhenStored, 0, "the count is stored before the resumed turn sends its request");
+  assert.deepEqual(resumeCounts(crashed.events), [1]);
+  assertContiguous(crashed.events);
+});
+
+test("an old journal with no turn_resumed resumes with count 1", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const crashed = eventJournal(crashDuringRequest(journal.events));
+  assert.deepEqual(resumeCounts(crashed.events), [], "the journal predates turn_resumed");
+  const resumed = await createFxEngine(options(targetBackend, crashed));
+  const turn = resumed.resume();
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.deepEqual(resumeCounts(crashed.events), [1]);
+});
+
+test("crash, resume, crash, resume counts 1 then 2", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  let events = crashDuringRequest(journal.events);
+  const stores = [];
+  for (let resume = 0; resume < 2; resume += 1) {
+    const store = eventJournal(events);
+    const resumed = await createFxEngine(options(targetBackend, store));
+    const turn = resumed.resume();
+    for await (const _ of turn) {}
+    assert.equal((await turn.result).stopReason, "end_turn");
+    await resumed.close();
+    stores.push(store);
+    events = diedAfterResume(store.events);
+  }
+  assert.deepEqual(resumeCounts(stores[0].events), [1]);
+  assert.deepEqual(resumeCounts(stores[1].events), [1, 2]);
+  assertContiguous(stores[1].events);
+});
+
+test("a turn that crashes three times ends with crash_loop, reruns nothing, and sends no request", async () => {
+  let lookups = 0;
+  const counted = { ...lookup, execute: async (input) => { lookups += 1; return lookup.execute(input); } };
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal, { tools: [counted] }));
+  await run(agent, "use the tool");
+  await agent.close();
+  lookups = 0;
+  const intent = journal.events.findIndex((event) => event.type === "tool_intent");
+  let events = journal.events.slice(0, intent + 1);
+  for (let resume = 0; resume < 2; resume += 1) {
+    const store = eventJournal(events);
+    const resumed = await createFxEngine(options(targetBackend, store, { tools: [counted] }));
+    const turn = resumed.resume();
+    for await (const _ of turn) {}
+    assert.equal((await turn.result).stopReason, "end_turn");
+    await resumed.close();
+    events = diedAfterResume(store.events);
+  }
+  const store = eventJournal(events);
+  const resumed = await createFxEngine(options(targetBackend, store, { tools: [counted] }));
+  requests.length = 0;
+  const turn = resumed.resume({ onAmbiguous: () => "rerun" });
+  const failed = (error) => error.code === "crash_loop" && /crashed fx three times/.test(error.message);
+  await assert.rejects((async () => { for await (const _ of turn) {} })(), failed);
+  await assert.rejects(turn.result, failed);
+  await resumed.close();
+  assert.equal(lookups, 0, "the guard reruns no call");
+  assert.equal(requests.length, 0, "the guard sends no model request");
+  assert.deepEqual(resumeCounts(store.events), [1, 2, 3]);
+  const last = store.events.at(-1);
+  assert.equal(last.type, "turn_committed", "the guard ends the open turn");
+  assert.equal(last.data.kind, "interrupted");
+  const later = await createFxEngine(options(targetBackend, store, { tools: [counted] }));
+  assert.equal(later.resume(), null, "a later open has no pending resume");
+  await later.close();
+});
+
+test("a yielded turn resumed and then crashed counts that crash once, not the yield", async () => {
+  let turn;
+  const asking = { ...lookup, execute: async (input) => { await turn.yield(); return lookup.execute(input); } };
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal, { tools: [asking] }));
+  turn = agent.prompt("use the tool");
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "yielded");
+  await agent.close();
+  const yielded = eventJournal(journal.events);
+  const resumed = await createFxEngine(options(targetBackend, yielded));
+  const continued = resumed.resume();
+  for await (const _ of continued) {}
+  assert.equal((await continued.result).stopReason, "end_turn");
+  await resumed.close();
+  assert.deepEqual(resumeCounts(yielded.events), [0], "the resume of a yield counts no death");
+  const crashed = eventJournal(diedAfterResume(yielded.events));
+  const again = await createFxEngine(options(targetBackend, crashed));
+  const retried = again.resume();
+  for await (const _ of retried) {}
+  assert.equal((await retried.result).stopReason, "end_turn");
+  await again.close();
+  assert.deepEqual(resumeCounts(crashed.events), [0, 1], "the crash after it counts once");
+});
+
+const afterCutoff = Symbol.for("libfx.resumeAfterCutoff");
+
+test("a resume after the host stopped the turn itself does not count that stop as a crash", async () => {
+  const journal = eventJournal();
+  const agent = await createFxEngine(options(sourceBackend, journal));
+  await run(agent, "first");
+  await run(agent, "remember plums");
+  await agent.close();
+  const cut = eventJournal(crashDuringRequest(journal.events));
+  const stopped = await createFxEngine(options(targetBackend, cut));
+  const turn = stopped.resume({ [afterCutoff]: true });
+  for await (const _ of turn) {}
+  assert.equal((await turn.result).stopReason, "end_turn");
+  await stopped.close();
+  assert.deepEqual(resumeCounts(cut.events), [0], "the host's stop counts no death");
+  const died = eventJournal(diedAfterResume(cut.events));
+  const again = await createFxEngine(options(targetBackend, died));
+  const retried = again.resume();
+  for await (const _ of retried) {}
+  assert.equal((await retried.result).stopReason, "end_turn");
+  await again.close();
+  assert.deepEqual(resumeCounts(died.events), [0, 1], "a resume without the stop counts its death");
+  assertContiguous(died.events);
+});
+
+function statesOf(store) {
+  const states = [];
+  const append = store.append.bind(store);
+  store.append = async (input) => {
+    const out = await append(input);
+    states.push({
+      events: decodeRecord(input.data),
+      records: store.records.map((record) => ({ ...record, data: record.data.slice() })),
+      checkpoint: store.checkpoint && { through: store.checkpoint.through, data: store.checkpoint.data.slice() },
+    });
+    return out;
+  };
+  return states;
+}
+
+async function reopened(state) {
+  const copy = createMemoryPersistence();
+  copy.records.push(...state.records);
+  if (state.checkpoint) await copy.saveCheckpoint(state.checkpoint);
+  return copy;
+}
+
+test("a turn that crashed twice, yielded at its deadline and was snapshotted, ends with crash_loop at its next crash", async () => {
+  const failed = (error) => error.code === "crash_loop" && /crashed fx three times/.test(error.message);
+  const first = createMemoryPersistence();
+  const firstStates = statesOf(first);
+  const origin = await createFxEngine(options(sourceBackend, undefined, { persistence: first, tools: [lookup] }));
+  await run(origin, "keep using the tool");
+  await origin.close();
+  const running = firstStates.find((state) => state.events.some((event) => event.type === "tool_intent"));
+  assert.ok(running, "the call's intent was stored");
+
+  const second = await reopened(running);
+  const secondStates = statesOf(second);
+  const firstResume = await createFxEngine(options(targetBackend, undefined, { persistence: second, tools: [lookup] }));
+  const turn1 = firstResume.resume();
+  for await (const _ of turn1) {}
+  assert.equal((await turn1.result).stopReason, "end_turn");
+  await firstResume.close();
+  const counted1 = secondStates.find((state) => state.events.some((event) => event.type === "turn_resumed"));
+  assert.ok(counted1, "the first resume stored its count");
+
+  const third = await reopened(counted1);
+  const secondResume = await createFxEngine(options(targetBackend, undefined, { persistence: third, tools: [lookup], checkpointAfterBytes: 0 }));
+  const turn2 = secondResume.resume({ yieldAt: Date.now() });
+  for await (const _ of turn2) {}
+  assert.equal((await turn2.result).stopReason, "yielded");
+  await secondResume.close();
+  for (let wait = 0; wait < 100 && !third.checkpoint; wait += 1) await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.ok(third.checkpoint, "the yield saved a snapshot holding the open turn");
+  const snapshot = {
+    records: third.records.map((record) => ({ ...record, data: record.data.slice() })),
+    checkpoint: { through: third.checkpoint.through, data: third.checkpoint.data.slice() },
+  };
+
+  const fourth = await reopened(snapshot);
+  const fourthStates = statesOf(fourth);
+  const afterYield = await createFxEngine(options(targetBackend, undefined, { persistence: fourth, tools: [lookup] }));
+  const turn3 = afterYield.resume();
+  for await (const _ of turn3) {}
+  assert.equal((await turn3.result).stopReason, "end_turn");
+  await afterYield.close();
+  const counted2 = fourthStates.find((state) => state.events.some((event) => event.type === "turn_resumed"));
+  assert.ok(counted2, "the resume from the snapshot stored its count");
+
+  const fifth = await reopened(counted2);
+  const before = requests.length;
+  const guarded = await createFxEngine(options(targetBackend, undefined, { persistence: fifth, tools: [lookup] }));
+  const turn4 = guarded.resume();
+  await assert.rejects((async () => { for await (const _ of turn4) {} })(), failed);
+  await assert.rejects(turn4.result, failed);
+  assert.equal(requests.length - before, 0, "the guard sends no model request");
+  await guarded.close();
+});
+
 try {
   for (const { name, body } of cases) {
     await body();

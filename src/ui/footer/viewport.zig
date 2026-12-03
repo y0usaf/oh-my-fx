@@ -12,16 +12,9 @@ const paint_plan = render_engine.paint_plan;
 const terminal_diff = render_engine.terminal_diff;
 
 pub const Geometry = struct {
-    /// Outer top of the fx-owned footer band. Every paint clears this
-    /// row and everything below it, so stale rows from a previous
-    /// frame (collapsed banner, dismissed picker, footer that moved
-    /// up after a scroll) are wiped before the new frame diffs in.
     top: u16,
     top_divider: u16,
     input_base: u16,
-    /// First physical row and first logical visual row of the committed
-    /// primary composer window. Zero `input_first` means the composer was
-    /// not visible in the committed frame.
     input_first: u16 = 0,
     input_window_first: usize = 0,
     bottom_divider: u16,
@@ -72,6 +65,7 @@ pub const ComposedFooterFrame = struct {
     cursor: Cursor = .{ .row = 1, .col = 1 },
     cursor_visible: bool = true,
     danger_status_visible: bool = false,
+    loading_marker_visible: bool = false,
 
     pub fn deinit(self: *ComposedFooterFrame, alloc: Allocator) void {
         for (self.rows.items) |*row| row.deinit(alloc);
@@ -87,11 +81,6 @@ pub const ComposedFooterFrame = struct {
     }
 };
 
-/// Composes the footer band into a cell grid and emits the minimal
-/// ANSI delta against the shell's shadow grid. The shadow is the
-/// single source of truth for what is on the terminal — there is no
-/// private prev-row state here, so the footer cannot disagree with
-/// the transcript about row ownership.
 pub const FooterViewport = struct {
     geometry: Geometry = .{
         .top = 1,
@@ -103,17 +92,8 @@ pub const FooterViewport = struct {
     rows: std.ArrayList(ComposedFooterRow) = .empty,
     cursor: Cursor = .{ .row = 1, .col = 1 },
     cursor_visible: bool = true,
-    /// True after `beginFrame` establishes valid footer geometry. Erasing
-    /// earlier would start at row 1 and wipe pre-fx shell scrollback.
     has_frame: bool = false,
-    /// Set when transcript/body rendering emits a clear that can touch
-    /// the footer band. A later footer render must repaint even when
-    /// geometry is unchanged, because the terminal cells may have been
-    /// blanked.
     externally_invalidated: bool = false,
-    /// One-frame diagnostic flag set by the footer runtime when the
-    /// footer geometry or activity placement changed enough to be worth
-    /// logging under the low-volume `paint` scope.
     trace_paint_frame: bool = false,
 
     pub fn deinit(self: *FooterViewport, alloc: Allocator) void {
@@ -186,10 +166,6 @@ pub const FooterViewport = struct {
             .{ self.geometry.top, shell.layout.rows },
         );
         self.invalidateAfterExternalClear();
-        // Keep has_frame set so shutdownCleanupRow still targets the footer
-        // top (clearing it here made exit wipe from cursor_row and erase
-        // transcript like "cancelled"). requestTerminalReset clears frame
-        // state when a full reanchor follows job-control resume.
         recordFooterBandInvalidation(shell, self.geometry.top, shell.layout.rows, .external_clear);
     }
 };

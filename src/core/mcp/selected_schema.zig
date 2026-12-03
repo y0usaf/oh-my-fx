@@ -5,11 +5,11 @@ const model_tool_schema = @import("../tooling/model_tool_schema.zig");
 const tool_mcp_runtime = @import("../tooling/tool_mcp_runtime.zig");
 const McpTool = @import("catalog_state.zig").McpTool;
 const Allocator = std.mem.Allocator;
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const encodeScalarAlloc = model_context_encoding.scalarAlloc;
 
 pub const AlwaysLoadedTools = struct {
     tools: []tool_mcp_runtime.SelectedTool,
-    /// Owned context notice naming tools the schema budget left unloaded.
     notice: ?[]u8 = null,
 
     pub fn deinit(self: *AlwaysLoadedTools, alloc: Allocator) void {
@@ -19,9 +19,6 @@ pub const AlwaysLoadedTools = struct {
     }
 };
 
-/// Always-loaded tools share one `mcp_selected_schema_bytes` budget, in the
-/// order they are added. Once one doesn't fit, it and every later one are
-/// only counted, and stay reachable through capability_search.
 pub const AlwaysLoaded = struct {
     selected: std.ArrayList(tool_mcp_runtime.SelectedTool) = .empty,
     remaining: usize,
@@ -32,7 +29,8 @@ pub const AlwaysLoaded = struct {
     }
 
     pub fn deinit(b: *AlwaysLoaded, alloc: Allocator) void {
-        tool_mcp_runtime.freeSelectedTools(alloc, b.selected.items);
+        for (b.selected.items) |tool| tool.deinit(alloc);
+        b.selected.deinit(alloc);
         b.* = undefined;
     }
 
@@ -65,10 +63,9 @@ pub const AlwaysLoaded = struct {
         b.remaining -= payload.model_output.len;
     }
 
-    /// Hands the tools over, with a notice when the budget left any out.
     pub fn finish(b: *AlwaysLoaded, alloc: Allocator) !AlwaysLoadedTools {
         const notice = if (b.omitted > 0) try alloc.print(
-            "[context] {d} always-loaded MCP tool{s} exceeded the mcp_selected_schema_bytes budget and stay available through capability_search",
+            "[context] {d} always-loaded MCP tool{s} exceeded the mcp_selected_schema_bytes budget and stay available through toolbox",
             .{ b.omitted, if (b.omitted == 1) "" else "s" },
         ) else null;
         errdefer if (notice) |value| alloc.free(value);
@@ -109,7 +106,8 @@ fn buildToolSchemaJsonWithLimitMarker(
     instruction_observed_bytes: usize,
     limit: context_limits.Resolved,
 ) ![]u8 {
-    const encoded_description = try encodeScalarAlloc(alloc, tool.description);
+    const description = if (instructions != null) std.mem.trimEnd(u8, tool.description, &std.ascii.whitespace) else tool.description;
+    const encoded_description = try encodeScalarAlloc(alloc, description);
     defer alloc.free(encoded_description);
     const encoded_instructions = if (instructions) |text| try encodeScalarAlloc(alloc, text) else null;
     defer if (encoded_instructions) |text| alloc.free(text);
@@ -149,4 +147,43 @@ fn renderSchemaNotice(
         .{ action, observed_bytes, limit.effectiveBytes(), limit.source.label(), limit_name },
     );
     return try out.toOwnedSlice();
+}
+
+const testing = std.testing;
+
+fn loadFour(alloc: Allocator) !void {
+    var loaded: AlwaysLoaded = .init(.{});
+    errdefer loaded.deinit(alloc);
+    var names = [_][5]u8{ "srv_a".*, "srv_b".*, "srv_c".*, "srv_d".* };
+    var description = "Echoes text.".*;
+    var schema = "{\"type\":\"object\"}".*;
+    for (&names) |*name| {
+        const tool: McpTool = .{ .original_name = name[4..], .prefixed_name = name, .description = &description, .input_schema_json = &schema, .tags = &.{} };
+        loaded.add(alloc, tool, null, .{ .runtime_generation = 1, .connection_generation = 1, .catalog_generation = 1, .auth_generation = 1 }, .{}) catch |err| return switch (err) {
+            error.WriteFailed => error.OutOfMemory,
+            else => err,
+        };
+    }
+    var tools = try loaded.finish(alloc);
+    defer tools.deinit(alloc);
+    try testing.expectEqual(@as(usize, 4), tools.tools.len);
+}
+
+test "a description's trailing whitespace stays out of its join with the server's instructions" {
+    const alloc = testing.allocator;
+    var name = "srv_read".*;
+    var schema = "{\"type\":\"object\"}".*;
+    for ([_][]const u8{ "Reads a file.\n\x0b", "Reads a file.\r\n\x0c", "Reads a file. \t" }) |text| {
+        const description = try alloc.dupe(u8, text);
+        defer alloc.free(description);
+        const tool: McpTool = .{ .original_name = name[4..], .prefixed_name = &name, .description = description, .input_schema_json = &schema, .tags = &.{} };
+        var result = try project(alloc, tool, "be kind", .{});
+        defer result.deinit(alloc);
+        try testing.expect(result == .selected);
+        try testing.expect(std.mem.find(u8, result.selected.model_output, "Reads a file.\\n\\nServer instructions: be kind") != null);
+    }
+}
+
+test "always-loaded tools are freed whole when memory runs out partway" {
+    try testing.checkAllAllocationFailures(testing_allocator.no_resize, loadFour, .{});
 }

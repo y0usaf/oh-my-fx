@@ -1,10 +1,14 @@
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const protocolVersion = "2026-07-28";
 const wireLogPath = process.env.FX_MCP_WIRE_LOG;
 const pidPath = process.env.FX_MCP_PID_PATH;
-const resultText = process.env.FX_MCP_RESULT_TEXT ?? "MODERN_MCP_TOOL_RESULT";
+const resultText = "p".repeat(Number(process.env.FX_MCP_RESULT_PAD_BYTES ?? "0")) +
+  (process.env.FX_MCP_RESULT_TEXT ?? "MODERN_MCP_TOOL_RESULT");
 const mode = process.env.FX_MCP_MODE ?? "normal";
+const failureText = process.env.FX_MCP_FAILURE_TEXT === undefined
+  ? "Invalid input: labels require at least one item\nretry rejected"
+  : JSON.parse(process.env.FX_MCP_FAILURE_TEXT);
 const imagePath = process.env.FX_MCP_IMAGE_PATH;
 const crashMarkerPath = process.env.FX_MCP_CRASH_MARKER;
 const recoveryFailureMarkerPath = crashMarkerPath
@@ -24,7 +28,28 @@ const catalogDelayMs = Math.max(
   0,
   Number(process.env.FX_MCP_CATALOG_DELAY_MS ?? "0") || 0,
 );
+const rawFormSchema = process.env.FX_MCP_RAW_FORM_SCHEMA;
+const rawListReply = process.env.FX_MCP_LIST_REPLY;
+const rawListLine = process.env.FX_MCP_LIST_LINE;
+const rawFormSchemaMark = "raw-form-schema-mark";
+const mrtrRawRounds = process.env.FX_MCP_MRTR_RAW ? JSON.parse(process.env.FX_MCP_MRTR_RAW) : [];
+const rawLinesPath = process.env.FX_MCP_RAW_LINES;
+let mrtrRawCalls = 0;
 const compactField = process.env.FX_MCP_COMPACT_FIELD ? JSON.parse(process.env.FX_MCP_COMPACT_FIELD) : null;
+const callDelayMs = Math.max(
+  0,
+  Number(process.env.FX_MCP_CALL_DELAY_MS ?? "0") || 0,
+);
+const listChangeReleasePath = process.env.FX_MCP_LIST_CHANGE_RELEASE_PATH;
+const callReleasePath = process.env.FX_MCP_CALL_RELEASE_PATH;
+const callStartedPath = process.env.FX_MCP_CALL_STARTED_PATH;
+const foreverStartedPath = process.env.FX_MCP_FOREVER_STARTED_PATH;
+const foreverGatePath = process.env.FX_MCP_FOREVER_GATE_PATH;
+const foreverCalls = new Map();
+const heldCalls = new Set();
+process.stdin.on("end", () => {
+  for (const timer of heldCalls) clearInterval(timer);
+});
 const elicitationUrl = process.env.FX_MCP_ELICITATION_URL ?? "https://example.test/connect";
 const collidingChoices = [
   { const: "Skip", title: "Skip" },
@@ -34,6 +59,18 @@ const collidingChoices = [
   { const: "escape-raw", title: "Collision\u001b[2J" },
   { const: "escape-literal", title: "Collision\\x1b[2J" },
 ];
+const typedArgumentsSchema = {
+  type: "object",
+  properties: {
+    text: { type: "string" },
+    limit: { type: "number" },
+    count: { type: "integer" },
+    verbose: { type: "boolean" },
+    queries: { type: "array", items: { oneOf: [{ type: "string" }, { type: "object" }] } },
+    filter: { type: "object" },
+    either: { type: ["string", "number"] },
+  },
+};
 const recoveryGeneration = crashMarkerPath ? existsSync(crashMarkerPath) : false;
 const stallRecovery = mode === "block_then_stall_recovery" && recoveryGeneration;
 let currentToolName = recoveryGeneration ? recoveredToolName : initialToolName;
@@ -41,7 +78,16 @@ let subscriptionRequestId;
 const stalledRequestIds = new Set();
 let buffer = Buffer.alloc(0);
 
-if (pidPath) writeFileSync(pidPath, String(process.pid));
+if (pidPath) {
+  const pidTempPath = `${pidPath}.${process.pid}.tmp`;
+  writeFileSync(pidTempPath, String(process.pid));
+  renameSync(pidTempPath, pidPath);
+}
+if (process.env.FX_MCP_IGNORE_EOF === "1") setInterval(() => {}, 1 << 30);
+if (process.env.FX_MCP_IGNORE_TERM === "1") process.on("SIGTERM", () => {});
+const eofPath = process.env.FX_MCP_EOF_PATH;
+const discoverDelayMs = Number(process.env.FX_MCP_DISCOVER_DELAY_MS ?? "0") || 0;
+if (eofPath) process.stdin.on("end", () => appendFileSync(eofPath, `${process.pid}\n`));
 if (environmentCapturePath) {
   writeFileSync(environmentCapturePath, JSON.stringify({
     configured: process.env.FX_MCP_ENV_SENTINEL,
@@ -51,10 +97,38 @@ if (environmentCapturePath) {
     httpsProxy: process.env.HTTPS_PROXY,
   }));
 }
+if (process.env.FX_MCP_ENV_NAMES_CAPTURE) {
+  writeFileSync(process.env.FX_MCP_ENV_NAMES_CAPTURE, JSON.stringify(Object.keys(process.env).sort()));
+}
 if (stallRecovery) setInterval(() => {}, 1000);
 
+const escapedKeys = (process.env.FX_MCP_ESCAPE_KEYS ?? "").split(",").filter(Boolean);
+function writeEscapedKeys(line) {
+  for (const key of escapedKeys) {
+    const escaped = `${key[0]}\\u${key.charCodeAt(1).toString(16).padStart(4, "0")}${key.slice(2)}`;
+    line = line.replaceAll(`"${key}":`, `"${escaped}":`);
+  }
+  return line;
+}
+
+function structuredCopyLine(id) {
+  const reply = (blob) => ({
+    jsonrpc: "2.0",
+    id,
+    result: {
+      resultType: "complete",
+      content: [{ type: "text", text: `{ "blob": "${blob}" }` }],
+      structuredContent: { blob },
+    },
+  });
+  const emptyBytes = JSON.stringify(reply("")).length;
+  return reply("q".repeat(Math.floor((Number(process.env.FX_MCP_LINE_BYTES) - emptyBytes) / 2)));
+}
+
 function send(message) {
-  process.stdout.write(`${JSON.stringify(message)}\n`);
+  let line = writeEscapedKeys(JSON.stringify(message));
+  if (rawFormSchema !== undefined) line = line.replace(`"${rawFormSchemaMark}"`, () => rawFormSchema);
+  process.stdout.write(`${line}\n`);
 }
 
 function sendCatalogResponse(message) {
@@ -74,10 +148,25 @@ function log(message) {
   }
 }
 
-// By default the elicitation capability must appear only on requests that
-// can elicit, as v1 sends it. FX_MCP_SPEC_CLIENT=1 also accepts a client that
-// declares the same capabilities on every request, as the spec allows.
-const specClient = process.env.FX_MCP_SPEC_CLIENT === "1";
+function jsonType(value) {
+  if (value === null) return "null";
+  if (Array.isArray(value)) return "array";
+  if (typeof value === "number") return Number.isInteger(value) ? "integer" : "number";
+  return typeof value;
+}
+
+function typedArgumentMismatch(args) {
+  for (const [field, value] of Object.entries(args)) {
+    const want = typedArgumentsSchema.properties[field]?.type;
+    if (want === undefined) continue;
+    const wanted = Array.isArray(want) ? want : [want];
+    const actual = jsonType(value);
+    if (wanted.includes(actual) || (actual === "integer" && wanted.includes("number"))) continue;
+    return `validating "arguments": validating root: validating /properties/${field}: ` +
+      `type: ${JSON.stringify(value)} has type "${actual}", want ${JSON.stringify(want)}`;
+  }
+  return null;
+}
 
 function elicitationCapabilities() {
   return expectedElicitation === "form"
@@ -91,13 +180,18 @@ function elicitationCapabilities() {
 
 function hasModernMetadata(message) {
   const meta = message.params?._meta;
-  const capabilities = JSON.stringify(meta?.["io.modelcontextprotocol/clientCapabilities"]);
-  const advertiseElicitation = ["tools/call", "resources/read", "prompts/get"]
-    .includes(message.method);
-  const declared = JSON.stringify(elicitationCapabilities());
-  const capabilitiesMatch = advertiseElicitation
-    ? capabilities === declared
-    : capabilities === "{}" || (specClient && capabilities === declared);
+  const capabilities = meta?.["io.modelcontextprotocol/clientCapabilities"];
+  const capabilityNames = capabilities && typeof capabilities === "object"
+    ? Object.keys(capabilities)
+    : [];
+  const elicitation = capabilityNames.includes("elicitation") ? capabilities.elicitation : null;
+  const declaredModes = elicitation && typeof elicitation === "object"
+    ? Object.keys(elicitation)
+    : [];
+  const neededModes = Object.keys(elicitationCapabilities().elicitation ?? {});
+  const capabilitiesMatch = capabilityNames.every((name) => name === "elicitation") &&
+    neededModes.every((mode) => declaredModes.includes(mode)) &&
+    declaredModes.every((mode) => mode === "form" || mode === "url");
   return meta?.["io.modelcontextprotocol/protocolVersion"] === protocolVersion &&
     meta?.["io.modelcontextprotocol/clientInfo"]?.name === "fx" &&
     typeof meta?.["io.modelcontextprotocol/clientInfo"]?.version === "string" &&
@@ -149,6 +243,13 @@ function sendDiscoverResponse(response) {
 function handle(message) {
   log(message);
   if (message.method === "notifications/cancelled") {
+    const foreverTimer = foreverCalls.get(message.params?.requestId);
+    if (foreverTimer) {
+      clearInterval(foreverTimer);
+      heldCalls.delete(foreverTimer);
+      foreverCalls.delete(message.params.requestId);
+      return;
+    }
     if (stalledRequestIds.delete(message.params?.requestId)) return;
     if (message.params?.requestId === subscriptionRequestId) {
       send({
@@ -164,6 +265,7 @@ function handle(message) {
     }
     return;
   }
+  if (mode === "stall_list" && message.method === "tools/list") return;
   if (
     (mode === "stall_startup" || stallRecovery) &&
     ["server/discover", "initialize", "tools/list"].includes(message.method)
@@ -179,7 +281,6 @@ function handle(message) {
   }
 
   if (message.method === "server/discover") {
-    // Answer with output fx must reject; the process itself stays up.
     if (mode === "startup_garbage") {
       process.stdout.write("Server started on stdio\n");
       return;
@@ -216,7 +317,7 @@ function handle(message) {
               }
             : {}),
         },
-        instructions: "Use the modern echo tool.",
+        ...(process.env.FX_MCP_NO_INSTRUCTIONS === "1" ? {} : { instructions: "Use the modern echo tool." }),
       },
     };
     if (
@@ -233,6 +334,8 @@ function handle(message) {
       }, 5);
     } else if (mode === "crash_once_new_tool" && recoveryGeneration) {
       setTimeout(() => send(response), 150);
+    } else if (discoverDelayMs > 0) {
+      setTimeout(() => sendDiscoverResponse(response), discoverDelayMs);
     } else {
       sendDiscoverResponse(response);
     }
@@ -251,7 +354,7 @@ function handle(message) {
       },
     });
     if (mode === "subscription_cache") {
-      setTimeout(() => {
+      const changeList = () => {
         currentToolName = recoveredToolName;
         for (let index = 0; index < 10; index += 1) {
           send({
@@ -264,8 +367,25 @@ function handle(message) {
             },
           });
         }
-      }, 50);
+      };
+      if (listChangeReleasePath) {
+        const releasePoll = setInterval(() => {
+          if (!existsSync(listChangeReleasePath)) return;
+          clearInterval(releasePoll);
+          changeList();
+        }, 10);
+      } else {
+        setTimeout(changeList, 50);
+      }
     }
+    return;
+  }
+  if (message.method === "tools/list" && rawListLine !== undefined) {
+    process.stdout.write(`${rawListLine.replaceAll("{id}", JSON.stringify(message.id))}\n`);
+    return;
+  }
+  if (message.method === "tools/list" && rawListReply !== undefined) {
+    process.stdout.write(`{"jsonrpc":"2.0","id":${JSON.stringify(message.id)},${rawListReply}}\n`);
     return;
   }
   if (message.method === "tools/list") {
@@ -279,11 +399,13 @@ function handle(message) {
           : [{
               name: currentToolName,
               description: "Echo text through the modern MCP fixture",
-              inputSchema: {
-                type: "object",
-                properties: { text: { type: "string" } },
-                required: ["text"],
-              },
+              inputSchema: mode === "typed_arguments"
+                ? typedArgumentsSchema
+                : {
+                    type: "object",
+                    properties: { text: { type: "string" } },
+                    required: ["text"],
+                  },
               ...(mode === "tool_failure"
                 ? {
                     outputSchema: {
@@ -571,6 +693,25 @@ function handle(message) {
   }
   if (message.method === "tools/call") {
     if (mode === "stall_operation") return;
+    if (mode === "unreadable_operation") {
+      process.stdout.write("this line is not JSON-RPC at all\n");
+      return;
+    }
+    if (mode === "typed_arguments") {
+      const args = message.params?.arguments ?? {};
+      const mismatch = typedArgumentMismatch(args);
+      send(mismatch
+        ? { jsonrpc: "2.0", id: message.id, error: { code: -32602, message: mismatch } }
+        : {
+            jsonrpc: "2.0",
+            id: message.id,
+            result: {
+              resultType: "complete",
+              content: [{ type: "text", text: `TYPED_ARGUMENTS_OK:${JSON.stringify(args)}` }],
+            },
+          });
+      return;
+    }
     if (mode === "image_result") {
       send({
         jsonrpc: "2.0",
@@ -597,15 +738,46 @@ function handle(message) {
           isError: true,
           content: [{
             type: "text",
-            text: "Invalid input: labels require at least one item\nretry rejected",
+            text: failureText,
           }],
         },
       });
       return;
     }
+    if (mode === "tool_protocol_error") {
+      send({ jsonrpc: "2.0", id: message.id, error: { code: -32000, message: failureText } });
+      return;
+    }
     if (mode === "crash_always") process.exit(42);
+    if (mode === "paged") {
+      const page = Number(message.params?.arguments?.text || "0");
+      const items = [0, 1, 2].map((offset) => `item-${page * 3 + offset}`);
+      const nextCursor = page < 2 ? String(page + 1) : null;
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: {
+          resultType: "complete",
+          content: [{ type: "text", text: JSON.stringify({ items, nextCursor }) }],
+          structuredContent: { items, nextCursor },
+        },
+      });
+      return;
+    }
+    if (mode === "structured_copy_line") {
+      send(structuredCopyLine(message.id));
+      return;
+    }
+    if (mode === "wrapped_text") {
+      const text = `# Page: Overview\n\nwrapped ${message.params?.arguments?.text ?? ""}`;
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        result: { resultType: "complete", content: [{ type: "text", text }], structuredContent: { result: text } },
+      });
+      return;
+    }
     if (mode === "exit_after_result") {
-      // Answer, then exit so the next call finds the connection already closed.
       const result = {
         jsonrpc: "2.0",
         id: message.id,
@@ -628,6 +800,23 @@ function handle(message) {
     ) {
       writeFileSync(crashMarkerPath, String(process.pid));
       process.exit(42);
+    }
+    if (mode === "progress_forever") {
+      const progressToken = message.params?._meta?.progressToken;
+      if (foreverStartedPath) appendFileSync(foreverStartedPath, `${process.pid}\n`);
+      let progress = 0;
+      const timer = setInterval(() => {
+        if (foreverGatePath && !existsSync(foreverGatePath)) return;
+        progress += 1;
+        send({
+          jsonrpc: "2.0",
+          method: "notifications/progress",
+          params: { progressToken, progress, message: "MCP fixture still working" },
+        });
+      }, 2);
+      foreverCalls.set(message.id, timer);
+      heldCalls.add(timer);
+      return;
     }
     if (mode === "progress") {
       send({
@@ -655,6 +844,29 @@ function handle(message) {
       }, 1500);
       return;
     }
+    if (mode === "mrtr_raw") {
+      if (process.env.FX_MCP_MRTR_CRASH_FIRST_CALL === "1" && crashMarkerPath && !existsSync(crashMarkerPath)) {
+        writeFileSync(crashMarkerPath, String(process.pid));
+        process.exit(42);
+      }
+      const round = mrtrRawRounds[mrtrRawCalls];
+      mrtrRawCalls += 1;
+      if (round === undefined) {
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          result: { resultType: "complete", content: [{ type: "text", text: "continued after raw rounds" }] },
+        });
+        return;
+      }
+      const result = { resultType: "input_required", inputRequests: "@@requests@@" };
+      if (round.state !== undefined) result.requestState = "@@state@@";
+      let line = JSON.stringify({ jsonrpc: "2.0", id: message.id, result });
+      line = line.replace('"@@requests@@"', () => round.requests);
+      if (round.state !== undefined) line = line.replace('"@@state@@"', () => round.state);
+      process.stdout.write(`${line}\n`);
+      return;
+    }
     if (
       mode === "mrtr_input_required" ||
       mode === "mrtr_url_required" ||
@@ -664,7 +876,10 @@ function handle(message) {
       mode === "mrtr_unsafe_form"
     ) {
       if (message.params?.inputResponses === undefined) {
-        const params = compactField ? {
+        const params = rawFormSchema !== undefined ? {
+          message: "Fill in the form",
+          requestedSchema: rawFormSchemaMark,
+        } : compactField ? {
           message: "Choose the next step",
           requestedSchema: { type: "object", properties: { answer: compactField }, required: ["answer"] },
         } : mode === "mrtr_url_required"
@@ -794,8 +1009,7 @@ function handle(message) {
                 params,
               },
             },
-            // The spec's requestState is a string; v1 also takes an object.
-            requestState: specClient ? "opaque" : { fixture: "opaque" },
+            requestState: "opaque",
           },
         });
         return;
@@ -837,6 +1051,22 @@ process.stdin.on("data", (chunk) => {
     if (lineEnd < 0) return;
     const line = buffer.subarray(0, lineEnd).toString("utf8").replace(/\r+$/, "");
     buffer = buffer.subarray(lineEnd + 1);
-    if (line.length > 0) handle(JSON.parse(line));
+    if (line.length === 0) continue;
+    const message = JSON.parse(line);
+    if (rawLinesPath && message.method === "tools/call") appendFileSync(rawLinesPath, `${line}\n`);
+    if (callReleasePath && message.method === "tools/call") {
+      if (callStartedPath) appendFileSync(callStartedPath, `${process.pid}\n`);
+      const timer = setInterval(() => {
+        if (!existsSync(callReleasePath)) return;
+        clearInterval(timer);
+        heldCalls.delete(timer);
+        handle(message);
+      }, 20);
+      heldCalls.add(timer);
+    } else if (callDelayMs > 0 && message.method === "tools/call") {
+      setTimeout(() => handle(message), callDelayMs);
+    } else {
+      handle(message);
+    }
   }
 });

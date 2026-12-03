@@ -1,11 +1,3 @@
-//! Saved trees for one scope (format v3), so `@` can paint at launch and a
-//! refresh can confirm nothing changed without reading folders again. The
-//! caller chooses the file path. A file is used only when it is a private
-//! regular file with one link, at most `max_bytes`, matching digest, exactly
-//! the requested roots and well-formed contents; anything else is ignored
-//! with a trace and a new scan follows. Older formats fail the magic check
-//! and are overwritten by the next save.
-
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -15,13 +7,12 @@ const Allocator = std.mem.Allocator;
 const Sha256 = std.crypto.hash.sha2.Sha256;
 const Tree = tree_mod.Tree;
 
-const magic = "fx-file-index-v3\n";
+const magic = "fx-file-index-v4\n";
 const max_bytes: usize = 64 * 1024 * 1024;
 const max_path_bytes: usize = 4096;
 
 pub const Snapshot = struct {
     arena: std.heap.ArenaAllocator,
-    /// One per requested root, in the requested order.
     trees: []const Tree,
 
     pub fn deinit(self: *Snapshot) void {
@@ -30,8 +21,6 @@ pub const Snapshot = struct {
     }
 };
 
-/// Loads the snapshot at the absolute `path` for exactly `roots`, or null when
-/// it is missing or not admissible.
 pub fn load(alloc: Allocator, path: []const u8, roots: []const []const u8) Allocator.Error!?Snapshot {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     errdefer arena_state.deinit();
@@ -81,9 +70,6 @@ fn readAdmitted(arena: Allocator, path: []const u8) ![]const u8 {
     return payload;
 }
 
-/// Saves `trees` to the absolute `path`, replacing it atomically. When every
-/// tree is empty the file is deleted instead, so stale entries are never
-/// painted.
 pub fn save(alloc: Allocator, path: []const u8, trees: []const Tree) !void {
     const io = io_mod.getIo();
     var empty = true;
@@ -110,8 +96,6 @@ pub fn save(alloc: Allocator, path: []const u8, trees: []const Tree) !void {
 
     const dir_path = std.Io.Dir.path.dirname(path) orelse return error.InvalidSnapshotPath;
     try io_mod.makeDirRecursive(dir_path);
-    // `.iterate` matters on Linux: without it the descriptor is O_PATH and
-    // the directory fsync inside durableReplaceVerified fails with EBADF.
     var dir = try std.Io.Dir.openDirAbsolute(io, dir_path, .{ .follow_symlinks = false, .iterate = true });
     defer dir.close(io);
     var verified: io_mod.VerifiedDir = .{ .dir = dir };
@@ -141,6 +125,8 @@ fn encode(writer: *std.Io.Writer, trees: []const Tree) !void {
         try writeInt(writer, u64, tree.skipped_overlong);
         try writeInt(writer, u32, @intCast(tree.skipped_names.len));
         for (tree.skipped_names) |name| try writeString(writer, name);
+        try writeInt(writer, u32, @intCast(tree.skipped.len));
+        for (tree.skipped) |path| try writeString(writer, path);
         try writeInt(writer, u32, @intCast(tree.entries.len));
         for (tree.entries) |entry| {
             try writer.writeByte(@backingInt(entry.kind));
@@ -182,7 +168,6 @@ const Decoder = struct {
         return std.mem.readInt(T, (try self.take(@sizeOf(T)))[0..@sizeOf(T)], .little);
     }
 
-    /// A count of items each at least `min_item_bytes` long, bounded by what is left.
     fn count(self: *Decoder, min_item_bytes: usize) error{InvalidSnapshot}!usize {
         const value = try self.int(u32);
         if (value > (self.bytes.len - self.pos) / min_item_bytes) return error.InvalidSnapshot;
@@ -213,6 +198,8 @@ fn decode(arena: Allocator, bytes: []const u8, roots: []const []const u8) (Alloc
         const skipped_overlong = try decoder.int(u64);
         const names = try arena.alloc([]const u8, try decoder.count(4));
         for (names) |*name| name.* = try decoder.string(arena, 255, false);
+        const skipped = try arena.alloc([]const u8, try decoder.count(4));
+        for (skipped) |*path| path.* = try decoder.string(arena, max_path_bytes, false);
         const entries = try arena.alloc(tree_mod.Entry, try decoder.count(5));
         for (entries) |*entry| {
             const kind = (try decoder.take(1))[0];
@@ -263,6 +250,7 @@ fn decode(arena: Allocator, bytes: []const u8, roots: []const []const u8) (Alloc
             .cap_reached = flags & 4 != 0,
             .skipped_overlong = std.math.cast(usize, skipped_overlong) orelse return error.InvalidSnapshot,
             .skipped_names = names,
+            .skipped = skipped,
             .entries = entries,
             .folders = folders,
             .sources = stamps,
@@ -282,6 +270,7 @@ fn testTree(root: []const u8, entries: []const tree_mod.Entry) Tree {
         .cap_reached = false,
         .skipped_overlong = 2,
         .skipped_names = &.{ "node_modules", "dist" },
+        .skipped = &.{ "dist", "web/node_modules" },
         .entries = entries,
         .folders = &.{
             .{ .rel = "", .inode = 7, .mtime_ns = 5, .ctime_ns = 6, .reusable = true },
@@ -321,6 +310,8 @@ test "snapshot round trips, rejects tampering, other scopes and v1 files, and an
         try std.testing.expect(first.repository and !first.incomplete and !first.cap_reached);
         try std.testing.expectEqual(@as(usize, 2), first.skipped_overlong);
         try std.testing.expectEqualStrings("dist", first.skipped_names[1]);
+        try std.testing.expectEqual(@as(usize, 2), first.skipped.len);
+        try std.testing.expectEqualStrings("web/node_modules", first.skipped[1]);
         try std.testing.expectEqualStrings("src", first.entries[1].path);
         try std.testing.expectEqual(tree_mod.Kind.directory, first.entries[1].kind);
         try std.testing.expectEqualStrings("", first.folders[0].rel);
@@ -331,24 +322,30 @@ test "snapshot round trips, rejects tampering, other scopes and v1 files, and an
         try std.testing.expectEqualStrings("b.txt", loaded.trees[1].entries[0].path);
     }
 
-    // A different scope, or the same roots in another order, never reuses it.
     try std.testing.expect((try load(alloc, path, &.{"/w"})) == null);
     try std.testing.expect((try load(alloc, path, &.{ "/extra", "/w" })) == null);
 
-    // Every single-byte change breaks the digest.
     var file = try std.Io.Dir.openFileAbsolute(std.testing.io, path, .{ .mode = .read_write });
     try file.writePositionalAll(std.testing.io, "X", magic.len + Sha256.digest_length + 4);
     file.close(std.testing.io);
     try std.testing.expect((try load(alloc, path, &roots)) == null);
 
-    // Older formats fail the magic check. A v2 file stamped every source
-    // without following symlinks.
     for ([_][]const u8{ "fx-file-index-v1\n{}", "fx-file-index-v2\n" }) |old| {
         try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = old, .flags = .{ .permissions = .fromMode(0o600) } });
         try std.testing.expect((try load(alloc, path, &roots)) == null);
     }
+    {
+        var payload: std.Io.Writer.Allocating = .init(alloc);
+        defer payload.deinit();
+        try encode(&payload.writer, &trees);
+        var digest: [Sha256.digest_length]u8 = undefined;
+        Sha256.hash(payload.written(), &digest, .{});
+        const old = try std.mem.concat(alloc, u8, &.{ "fx-file-index-v3\n", &digest, payload.written() });
+        defer alloc.free(old);
+        try std.Io.Dir.cwd().writeFile(std.testing.io, .{ .sub_path = path, .data = old, .flags = .{ .permissions = .fromMode(0o600) } });
+        try std.testing.expect((try load(alloc, path, &roots)) == null);
+    }
 
-    // A file others can read is not trusted.
     try save(alloc, path, &trees);
     try std.Io.Dir.cwd().setFilePermissions(std.testing.io, path, .fromMode(0o644), .{});
     try std.testing.expect((try load(alloc, path, &roots)) == null);

@@ -1,18 +1,3 @@
-//! Unicode 17.0 emphasis flanking classes.
-//!
-//! Generated from:
-//! https://www.unicode.org/Public/17.0.0/ucd/UnicodeData.txt
-//! Source SHA-256: 2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c
-//!
-//! Selected properties: general categories P* and S* (punctuation and
-//! symbols) and Zs (space separators), which CommonMark uses to decide
-//! whether a delimiter run is left or right flanking. Code points below
-//! U+0080 are classified directly. To regenerate, parse the general
-//! category field of UnicodeData.txt, expanding First/Last range pairs,
-//! and emit maximal runs of matching code points at or above U+0080.
-//!
-//! Unicode data is used under https://www.unicode.org/license.txt.
-
 const std = @import("std");
 
 const SourceRange = struct { first: u21, last: u21 };
@@ -21,14 +6,11 @@ const PackedRange = packed struct(u32) {
     span: u11,
 };
 
-/// CommonMark punctuation: any code point in general category P* or S*.
 pub fn isPunctuationOrSymbol(cp: u21) bool {
     if (cp < 0x80) return cp > 0x20 and cp < 0x7f and !std.ascii.isAlphanumeric(@intCast(cp));
     return containsCodepoint(&punctuation_ranges, cp);
 }
 
-/// CommonMark whitespace: general category Zs plus tab, line feed, form
-/// feed, and carriage return.
 pub fn isWhitespace(cp: u21) bool {
     if (cp < 0x80) return cp == ' ' or cp == '\t' or cp == '\n' or cp == 0x0c or cp == '\r';
     return containsCodepoint(&space_ranges, cp);
@@ -430,17 +412,17 @@ const source_punctuation_ranges = [_]SourceRange{
 const punctuation_ranges = packRanges(&source_punctuation_ranges);
 
 test "flanking classes follow Unicode general categories" {
-    try std.testing.expect(isPunctuationOrSymbol(0x2014)); // em dash, Pd
-    try std.testing.expect(isPunctuationOrSymbol(0x201C)); // left double quote, Pi
-    try std.testing.expect(isPunctuationOrSymbol(0x00D7)); // multiplication sign, Sm
-    try std.testing.expect(isPunctuationOrSymbol(0xFF0C)); // fullwidth comma, Po
-    try std.testing.expect(isPunctuationOrSymbol(0x1F600)); // grinning face, So
-    try std.testing.expect(isPunctuationOrSymbol(0x1F979)); // face holding back tears, So, Unicode 14
-    try std.testing.expect(!isPunctuationOrSymbol(0x00B5)); // micro sign, Ll
-    try std.testing.expect(!isPunctuationOrSymbol(0x00AA)); // feminine ordinal, Lo
-    try std.testing.expect(!isPunctuationOrSymbol(0x3031)); // vertical kana repeat mark, Lm
-    try std.testing.expect(!isPunctuationOrSymbol(0x4E2D)); // CJK ideograph, Lo
-    try std.testing.expect(!isPunctuationOrSymbol(0x2460)); // circled digit one, No
+    try std.testing.expect(isPunctuationOrSymbol(0x2014));
+    try std.testing.expect(isPunctuationOrSymbol(0x201C));
+    try std.testing.expect(isPunctuationOrSymbol(0x00D7));
+    try std.testing.expect(isPunctuationOrSymbol(0xFF0C));
+    try std.testing.expect(isPunctuationOrSymbol(0x1F600));
+    try std.testing.expect(isPunctuationOrSymbol(0x1F979));
+    try std.testing.expect(!isPunctuationOrSymbol(0x00B5));
+    try std.testing.expect(!isPunctuationOrSymbol(0x00AA));
+    try std.testing.expect(!isPunctuationOrSymbol(0x3031));
+    try std.testing.expect(!isPunctuationOrSymbol(0x4E2D));
+    try std.testing.expect(!isPunctuationOrSymbol(0x2460));
     try std.testing.expect(isPunctuationOrSymbol('*') and !isPunctuationOrSymbol('a'));
     try std.testing.expect(isWhitespace(0x00A0) and isWhitespace(0x3000) and isWhitespace(0x2003));
     try std.testing.expect(isWhitespace(' ') and isWhitespace('\t') and !isWhitespace(0x200B));

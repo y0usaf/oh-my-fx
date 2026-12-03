@@ -171,6 +171,7 @@ if ! "${jq_bin}" -e \
     echo "Apple notarization log contains issues" >&2
     exit 1
 fi
+# shellcheck disable=SC2016
 if ! "${jq_bin}" -e \
     --arg cdhash "${signed_cdhash}" \
     '.ticketContents // [] | any(.cdhash == $cdhash)' \

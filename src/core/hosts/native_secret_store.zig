@@ -9,8 +9,6 @@ const secret = @import("../auth/secret.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Names the backend that answers on this platform so operators can tell where a
-/// stored key lives without knowing how the backend is selected.
 const backend_label = if (builtin.target.os.tag == .macos) "macOS Keychain" else "profile file";
 
 const max_key_file_bytes: usize = 8 * 1024;
@@ -27,13 +25,10 @@ pub const provider: host.SecretStore = .{
     .store_interactive_fn = storeInteractiveCallback,
 };
 
-/// The disable switch is named for the macOS backend, so its reader stays there.
 fn isDisabled() bool {
     return keychain.isDisabled();
 }
 
-/// Returns the stored key, or null when no key is stored. An error means the store
-/// could not be read, which callers must keep distinct from absence.
 fn load(alloc: Allocator) LoadError!?[]u8 {
     if (comptime builtin.target.os.tag == .macos) return loadFromKeychain(alloc);
     return loadFromProfile(alloc);
@@ -48,8 +43,6 @@ fn store(alloc: Allocator, value: []const u8) StoreError!void {
     return storeInProfile(alloc, value);
 }
 
-/// Let the platform credential store own terminal input when it supports a
-/// secure prompt, keeping plaintext out of the fx process.
 fn storeInteractive() StoreError!bool {
     if (comptime builtin.target.os.tag == .macos) {
         keychain.storeInteractive() catch |err| return writeFailed("keychain_interactive", err);
@@ -72,17 +65,22 @@ fn presenceCallback(_: ?*anyopaque) host.SecretStorePresence {
 
 fn presenceInProfile() host.SecretStorePresence {
     const home = io_mod.homeDir() orelse return .unavailable;
-    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{}) catch
+    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{}) catch
         return .unavailable;
     defer home_dir.close(io_mod.getIo());
-    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.root_dir_name, .{
+    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.rootName(), .{
         .follow_symlinks = false,
     }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
     defer fx_dir.close(io_mod.getIo());
+    return presenceInDir(fx_dir);
+}
+
+fn presenceInDir(fx_dir: std.Io.Dir) host.SecretStorePresence {
     const stat = fx_dir.statFile(io_mod.getIo(), profile_paths.api_key_file_name, .{
         .follow_symlinks = false,
     }) catch |err| return if (err == error.FileNotFound) .missing else .unavailable;
     if (stat.kind != .file or stat.permissions.toMode() & 0o077 != 0) return .unavailable;
+    if (stat.size > max_key_file_bytes) return .unavailable;
     return if (stat.size == 0) .missing else .present;
 }
 
@@ -115,13 +113,13 @@ fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
         debug_trace.logf("stored_key", "load failed step=home err=HomeNotSet", .{});
         return error.StoredKeyUnreadable;
     };
-    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) catch |err| {
+    var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
         debug_trace.logf("stored_key", "load failed step=open_home err={s}", .{@errorName(err)});
         return error.StoredKeyUnreadable;
     };
     defer home_dir.close(io_mod.getIo());
 
-    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.root_dir_name, .{
+    var fx_dir = home_dir.openDir(io_mod.getIo(), profile_paths.rootName(), .{
         .iterate = true,
         .follow_symlinks = false,
     }) catch |err| switch (err) {
@@ -137,12 +135,7 @@ fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
 }
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
-    var file = fx_dir.openFile(io_mod.getIo(), profile_paths.api_key_file_name, .{
-        .mode = .read_only,
-        .allow_directory = false,
-        .follow_symlinks = false,
-        .resolve_beneath = true,
-    }) catch |err| switch (err) {
+    var file = io_mod.openExistingReadOnlyRegularFile(fx_dir.*, profile_paths.api_key_file_name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => {
             debug_trace.logf("stored_key", "load failed step=open_file err={s}", .{@errorName(err)});
@@ -160,7 +153,7 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
         return error.StoredKeyInsecure;
     }
 
-    const bytes = io_mod.readFileToEnd(alloc, &file, max_key_file_bytes) catch |err| switch (err) {
+    const bytes = io_mod.readFileToEnd(alloc, &file, max_key_file_bytes + 1) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             debug_trace.logf("stored_key", "load failed step=read err={s}", .{@errorName(err)});
@@ -182,13 +175,13 @@ fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
 fn storeInProfile(alloc: Allocator, value: []const u8) StoreError!void {
     const home = io_mod.homeDir() orelse return writeFailed("home", error.HomeNotSet);
     var home_dir = io_mod.VerifiedDir{
-        .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), home, .{ .iterate = true }) catch |err| {
+        .dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
             return writeFailed("open_home", err);
         },
     };
     defer home_dir.close();
 
-    var fx_dir = io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.root_dir_name) catch |err| {
+    var fx_dir = io_mod.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName()) catch |err| {
         return writeFailed("open_profile", err);
     };
     defer fx_dir.close();
@@ -196,8 +189,6 @@ fn storeInProfile(alloc: Allocator, value: []const u8) StoreError!void {
     return storeInDir(alloc, &fx_dir, value);
 }
 
-/// `durableReplaceVerified` creates the file at 0600 and re-stats it after the rename,
-/// so the mode this store depends on is enforced rather than assumed.
 fn storeInDir(alloc: Allocator, fx_dir: *io_mod.VerifiedDir, value: []const u8) StoreError!void {
     io_mod.durableReplaceVerified(alloc, fx_dir, profile_paths.api_key_file_name, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -217,6 +208,62 @@ test "stored key backend label names the platform store" {
         try std.testing.expectEqualStrings("profile file", backend_label);
     }
     try std.testing.expectEqualStrings(backend_label, provider.backend_label);
+}
+
+extern "c" fn mkfifo(path: [*:0]const u8, mode: std.c.mode_t) c_int;
+
+test "stored key file refuses a fifo at once instead of blocking on it" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx_dir = io_mod.VerifiedDir{
+        .dir = try tmp.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true, .follow_symlinks = false }),
+    };
+    defer fx_dir.close();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "");
+    defer alloc.free(root);
+
+    var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const fifo = try std.mem.printSentinel(&path_buf, "{s}/{s}", .{ root, profile_paths.api_key_file_name }, 0);
+    if (mkfifo(fifo, 0o600) != 0) return error.SkipZigTest;
+
+    try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
+    try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(alloc, &fx_dir.dir));
+}
+
+test "stored key file of exactly max_key_file_bytes is present and loads, and one byte more is refused" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var fx_dir = io_mod.VerifiedDir{
+        .dir = try tmp.dir.openDir(io_mod.getIo(), ".", .{ .iterate = true, .follow_symlinks = false }),
+    };
+    defer fx_dir.close();
+
+    const max_key = try alloc.alloc(u8, max_key_file_bytes);
+    defer alloc.free(max_key);
+    @memset(max_key, 'k');
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = profile_paths.api_key_file_name,
+        .data = max_key,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try std.testing.expectEqual(host.SecretStorePresence.present, presenceInDir(fx_dir.dir));
+    const loaded = (try loadFromDir(alloc, &fx_dir.dir)) orelse return error.TestUnexpectedMissingStoredKey;
+    defer secret.zeroAndFree(alloc, loaded);
+    try std.testing.expectEqualStrings(max_key, loaded);
+
+    const over_key = try alloc.alloc(u8, max_key_file_bytes + 1);
+    defer alloc.free(over_key);
+    @memset(over_key, 'x');
+    try tmp.dir.writeFile(std.testing.io, .{
+        .sub_path = profile_paths.api_key_file_name,
+        .data = over_key,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    try std.testing.expectEqual(host.SecretStorePresence.unavailable, presenceInDir(fx_dir.dir));
+    try std.testing.expectError(error.StoredKeyUnreadable, loadFromDir(alloc, &fx_dir.dir));
 }
 
 test "stored key file round-trips byte-identically at mode 0600" {

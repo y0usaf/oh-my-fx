@@ -1,7 +1,3 @@
-//! Native system URL opener behind the host.UrlOpener contract. Opens a URL
-//! in the user's default browser via the platform launcher; shared by
-//! authentication and user-consented URL flows.
-
 const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("../shared/debug_trace.zig");

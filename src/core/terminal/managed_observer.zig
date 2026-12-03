@@ -1,6 +1,5 @@
 const std = @import("std");
 const managed_execution = @import("../execution/managed_execution.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
 const action_executor = @import("action_executor.zig");
 const client = @import("client.zig");
 const contracts = @import("contracts.zig");
@@ -39,8 +38,6 @@ pub const Observation = struct {
     }
 };
 
-/// Caller owns the copied metadata and screen. Reading this view does not
-/// acknowledge output or acquire a terminal write lease.
 pub const InputReview = struct {
     session_id: []u8,
     launch_command: []u8,
@@ -65,14 +62,18 @@ pub fn inspectInput(ctx: Context, session_id: []const u8) !InputReview {
     } });
     defer inspected.deinit(ctx.alloc);
     const value = switch (inspected.view()) {
-        .failure => |failure| return mapTerminalFailure(failure.code),
+        .failure => |failure| return mapTerminalFailure(failure),
         .success => |success| switch (success) {
             .inspect => |value| value,
             else => return error.InvalidTerminalResult,
         },
     };
-    if (!std.mem.eql(u8, value.session.session_id, session_id) or
-        value.session.lifecycle != .running) return error.TerminalNotReady;
+    if (!std.mem.eql(u8, value.session.session_id, session_id)) return error.TerminalNotReady;
+    switch (value.session.lifecycle) {
+        .running => {},
+        .starting => return error.TerminalNotReady,
+        .exited, .lost, .closed => return error.TerminalSessionEnded,
+    }
     const command = value.command orelse return error.TerminalCommandUnavailable;
     const owned_id = try ctx.alloc.dupe(u8, session_id);
     errdefer ctx.alloc.free(owned_id);
@@ -135,7 +136,7 @@ pub fn observe(
     } });
     defer inspected.deinit(ctx.alloc);
     const facts = switch (inspected.view()) {
-        .failure => |failure| return mapTerminalFailure(failure.code),
+        .failure => |failure| return mapTerminalFailure(failure),
         .success => |success| switch (success) {
             .inspect => |value| value.session,
             else => return error.InvalidTerminalResult,
@@ -175,7 +176,7 @@ pub fn observe(
             } });
             defer read.deinit(ctx.alloc);
             const result = switch (read.view()) {
-                .failure => |failure| return mapTerminalFailure(failure.code),
+                .failure => |failure| return mapTerminalFailure(failure),
                 .success => |success| switch (success) {
                     .read => |value| value,
                     else => return error.InvalidTerminalResult,
@@ -224,16 +225,10 @@ pub fn observe(
 }
 
 pub const SyncOutcome = enum {
-    /// The requested terminal is indexed, or this owner has no such terminal.
     indexed,
-    /// The requested terminal ended with the fx process that started it.
     ended_with_owner,
 };
 
-/// Indexes this owner's terminals that the managed runtime does not know yet,
-/// which happens after resume. Listing reconciles them first, so a terminal
-/// whose owning fx process is gone reads as lost. Such terminals are never
-/// reattached or indexed; `requested_session_id` reports whether it is one.
 pub fn syncOwned(ctx: Context, requested_session_id: []const u8) !SyncOutcome {
     var catalog_authority = try reloadOwnerCatalogAuthority(ctx);
     defer catalog_authority.deinit();
@@ -242,7 +237,7 @@ pub fn syncOwned(ctx: Context, requested_session_id: []const u8) !SyncOutcome {
     } });
     defer listed.deinit(ctx.alloc);
     const sessions = switch (listed.view()) {
-        .failure => |failure| return mapTerminalFailure(failure.code),
+        .failure => |failure| return mapTerminalFailure(failure),
         .success => |success| switch (success) {
             .list => |value| value.sessions,
             else => return error.InvalidTerminalResult,
@@ -255,8 +250,6 @@ pub fn syncOwned(ctx: Context, requested_session_id: []const u8) !SyncOutcome {
         {
             continue;
         }
-        // This process starts and indexes its own terminals, so an unknown
-        // lost terminal belonged to an fx process instance that has exited.
         if (facts.lifecycle == .lost) {
             if (std.mem.eql(u8, facts.session_id, requested_session_id)) {
                 outcome = .ended_with_owner;
@@ -271,7 +264,7 @@ pub fn syncOwned(ctx: Context, requested_session_id: []const u8) !SyncOutcome {
         } });
         defer inspected.deinit(ctx.alloc);
         const inspect = switch (inspected.view()) {
-            .failure => |failure| return mapTerminalFailure(failure.code),
+            .failure => |failure| return mapTerminalFailure(failure),
             .success => |success| switch (success) {
                 .inspect => |value| value,
                 else => return error.InvalidTerminalResult,
@@ -387,7 +380,7 @@ fn currentScreenText(
     } });
     defer screen.deinit(ctx.alloc);
     const snapshot = switch (screen.view()) {
-        .failure => |failure| return mapTerminalFailure(failure.code),
+        .failure => |failure| return mapTerminalFailure(failure),
         .success => |success| switch (success) {
             .screen => |value| value.snapshot,
             else => return error.InvalidTerminalResult,
@@ -471,12 +464,16 @@ fn reloadOwnerCatalogAuthority(
     });
 }
 
-fn mapTerminalFailure(code: contracts.StructuredErrorCode) anyerror {
-    return switch (code) {
+fn mapTerminalFailure(failure: contracts.StructuredError) anyerror {
+    return switch (failure.code) {
         .session_not_found => error.TerminalSessionNotFound,
         .session_lost => error.TerminalSessionLost,
         .authority_denied, .authority_retired => error.TerminalAuthorityLost,
         .cancelled => error.Cancelled,
+        .capacity_exceeded => if (failure.isBusyRefusal())
+            error.TerminalCapacityExceeded
+        else
+            error.TerminalObservationFailed,
         else => error.TerminalObservationFailed,
     };
 }
@@ -485,6 +482,21 @@ fn isDefinitiveLoss(err: anyerror) bool {
     return err == error.TerminalSessionNotFound or
         err == error.TerminalSessionLost or
         err == error.TerminalAuthorityLost;
+}
+
+test "only a capacity refusal marked retryable maps to the retryable error" {
+    try std.testing.expectEqual(
+        error.TerminalCapacityExceeded,
+        mapTerminalFailure(.{ .action = .read, .code = .capacity_exceeded, .retryable = true }),
+    );
+    try std.testing.expectEqual(
+        error.TerminalObservationFailed,
+        mapTerminalFailure(.{ .action = .read, .code = .capacity_exceeded, .retryable = false }),
+    );
+    try std.testing.expectEqual(
+        error.TerminalSessionLost,
+        mapTerminalFailure(.{ .action = .wait, .code = .session_lost, .retryable = true }),
+    );
 }
 
 test "screen projection collapses blank repaint rows" {

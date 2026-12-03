@@ -4,6 +4,7 @@ const token_estimate = @import("../../shared/token_estimate.zig");
 const types = @import("../../shared/types.zig");
 const stream_provider = @import("../stream_provider.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const json_decode = @import("../../shared/json_decode.zig");
 
 const Allocator = std.mem.Allocator;
 const ChatMessage = types.ChatMessage;
@@ -12,9 +13,7 @@ const textTokens = token_estimate.textTokens;
 
 pub const RequestCost = struct {
     serialized_bytes: usize,
-    /// Uncalibrated serialization estimate; non-image usage may replace it.
     text_tokens: usize,
-    /// Null means no image parts. Otherwise visual cost needs applicable usage.
     image_identity: ?[32]u8 = null,
     estimated_input_tokens: usize,
 };
@@ -29,22 +28,38 @@ pub const RequestTokenCalibration = struct {
     }
 };
 
+pub fn estimateOf(cost: RequestCost) types.RequestEstimate {
+    return .{
+        .serialized_bytes = cost.serialized_bytes,
+        .text_tokens = cost.text_tokens,
+        .estimated_input_tokens = cost.estimated_input_tokens,
+        .image_identity = cost.image_identity,
+    };
+}
+
+pub fn costOfEstimate(estimate: types.RequestEstimate) ?RequestCost {
+    return .{
+        .serialized_bytes = std.math.cast(usize, estimate.serialized_bytes) orelse return null,
+        .text_tokens = std.math.cast(usize, estimate.text_tokens) orelse return null,
+        .estimated_input_tokens = std.math.cast(usize, estimate.estimated_input_tokens) orelse return null,
+        .image_identity = estimate.image_identity,
+    };
+}
+
 const ImagePartData = struct {
     type: []const u8 = "",
     data: ?[]const u8 = null,
 };
 
-/// Responses `input_image` parts carry the URL as a string; chat-completions
-/// `image_url` parts wrap it in an object.
 const ImageUrl = struct {
     url: []const u8,
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !ImageUrl {
         if (try source.peekNextTokenType() == .string) {
-            return .{ .url = try std.json.innerParse([]const u8, alloc, source, options) };
+            return .{ .url = try json_decode.innerParse([]const u8, alloc, source, options) };
         }
         const Wrapped = struct { url: []const u8 };
-        const wrapped = try std.json.innerParse(Wrapped, alloc, source, options);
+        const wrapped = try json_decode.innerParse(Wrapped, alloc, source, options);
         return .{ .url = wrapped.url };
     }
 };
@@ -62,7 +77,7 @@ const MessageContent = struct {
 
     pub fn jsonParse(alloc: Allocator, source: anytype, options: std.json.ParseOptions) !MessageContent {
         if (try source.peekNextTokenType() == .array_begin) {
-            return .{ .parts = try std.json.innerParse([]const ImagePart, alloc, source, options) };
+            return .{ .parts = try json_decode.innerParse([]const ImagePart, alloc, source, options) };
         }
         try source.skipValue();
         return .{};
@@ -84,16 +99,11 @@ const CostRequest = struct {
 
 pub const MeasurementError = error{ OutOfMemory, InvalidRequestMeasurement };
 
-/// Borrows the prepared body and request; releases parsing scratch before returning.
-/// Image payloads are transport bytes, not text. Their initial token cost is unknown.
 pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: stream_provider.RequestData) MeasurementError!RequestCost {
     const has_images = image_input: {
         if (request.verified_images) |images| if (images.len != 0) break :image_input true;
         for (request.messages) |message| {
             if (message.images.len != 0) break :image_input true;
-            // Retained tool images serialize as follow-up user-message file
-            // parts, so they never appear in message.images. Count them as
-            // image input or their base64 payloads are priced as text.
             if (message.tool_result_memory) |memory| if (memory.tool_images.len != 0) break :image_input true;
         }
         break :image_input false;
@@ -103,8 +113,7 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens };
     }
 
-    // Typed parsing borrows unescaped payload strings. Value parsing copies them.
-    const parsed = std.json.parseFromSlice(CostRequest, alloc, body, .{
+    const parsed = json_decode.parseFromSlice(CostRequest, alloc, body, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_if_needed,
     }) catch |err| return switch (err) {
@@ -117,8 +126,6 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
         @intFromBool(parsed.value.messages != null);
     if (envelopes > 1) return error.InvalidRequestMeasurement;
     const messages = parsed.value.prompt orelse parsed.value.input orelse parsed.value.messages orelse {
-        // Unrecognized envelope: degrade to the conservative text estimate
-        // rather than fail the request over a shape this measurer does not know.
         const tokens = textTokens(body);
         return .{ .serialized_bytes = body.len, .text_tokens = tokens, .estimated_input_tokens = tokens };
     };
@@ -127,10 +134,6 @@ pub fn measureProviderRequest(alloc: Allocator, body: []const u8, request: strea
     var cursor: usize = 0;
     var found_image = false;
     for (messages) |message| {
-        // Retained tool images never land in user-message content on
-        // input-style bodies: the responses protocol writes them as
-        // input_image parts inside function_call_output items, which carry no
-        // role. Scan both carriers.
         const parts = if (std.mem.eql(u8, message.role, "user"))
             message.content.parts
         else if (parsed.value.input != null and std.mem.eql(u8, message.type, "function_call_output"))
@@ -362,7 +365,6 @@ test "buildProviderPrompt keeps compacted session context out of instructions" {
 
     var leading_summary_count: usize = 0;
     var late_summary_count: usize = 0;
-    var file_evidence_count: usize = 0;
     var interruption_count: usize = 0;
     for (prompt.instructions.items) |entry| try std.testing.expectEqual(types.ChatRole.system, entry.role);
     for (prompt.messages.items) |entry| {
@@ -376,12 +378,7 @@ test "buildProviderPrompt keeps compacted session context out of instructions" {
             try std.testing.expectEqual(types.ChatRole.user, entry.role);
             late_summary_count += 1;
         }
-        if (std.mem.find(u8, content, "src/portable.zig") != null and
-            std.mem.find(u8, content, "Session file evidence") != null)
-        {
-            try std.testing.expectEqual(types.ChatRole.user, entry.role);
-            file_evidence_count += 1;
-        }
+        try std.testing.expect(std.mem.find(u8, content, "src/portable.zig") == null);
         if (std.mem.find(u8, content, "<turn_aborted>") != null) {
             try std.testing.expectEqual(types.ChatRole.user, entry.role);
             interruption_count += 1;
@@ -389,7 +386,6 @@ test "buildProviderPrompt keeps compacted session context out of instructions" {
     }
     try std.testing.expectEqual(@as(usize, 1), leading_summary_count);
     try std.testing.expectEqual(@as(usize, 1), late_summary_count);
-    try std.testing.expectEqual(@as(usize, 1), file_evidence_count);
     try std.testing.expectEqual(@as(usize, 1), interruption_count);
     try std.testing.expectEqualStrings("current portable prompt", prompt.messages.items[prompt.messages.items.len - 2].content.?);
     try std.testing.expectEqualStrings("within-turn suffix", prompt.messages.items[prompt.messages.items.len - 1].content.?);
@@ -492,15 +488,11 @@ test "provider request measurement prices retained tool images as image input" {
     ;
     try std.testing.expectEqual(textTokens(without_image_payload), measured.text_tokens);
 
-    // Tool images must not be priced as text: their encoded payload inflates
-    // the estimate by roughly bytes/4 phantom tokens.
     const text_only = try measureProviderRequest(std.testing.allocator, body, measurement_test_request(false));
     try std.testing.expect(text_only.estimated_input_tokens > measured.estimated_input_tokens);
 }
 
 test "provider request measurement excludes responses-protocol tool image payloads" {
-    // The responses protocol writes retained tool images as input_image parts
-    // inside function_call_output items, which carry no role.
     const body =
         \\{"input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":"capture"},{"type":"input_image","image_url":"data:image/png;base64,AAAABBBBCCCCDDDD"}]},{"role":"user","content":[{"type":"input_text","text":"next"}]}]}
     ;
@@ -521,8 +513,6 @@ test "provider request measurement excludes responses-protocol tool image payloa
 }
 
 test "provider request measurement excludes chat-completions image payloads" {
-    // Chat-completions bodies carry user images, including retained tool
-    // images, as image_url parts with data URLs.
     const body =
         \\{"model":"fixture/model","messages":[{"role":"tool","tool_call_id":"call_1","content":"capture"},{"role":"user","content":[{"type":"text","text":"The tool \"read_file\" returned 1 image(s)."},{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAABBBBCCCCDDDD"}}]}]}
     ;
@@ -624,8 +614,6 @@ test "provider request image accounting handles allocation and malformed input f
         "{\"input\":[],\"prompt\":[]}",
         "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\"}]}]}",
         "{\"input\":[{\"role\":\"user\",\"content\":[{\"type\":\"input_image\",\"image_url\":\"escaped\\nimage\"}]}]}",
-        // Prompt-shape file parts must carry the nested v4 data object; every
-        // other shape is rejected rather than mis-measured.
         "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":\"AAAA\"}]}]}",
         "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\"}]}]}",
         "{\"prompt\":[{\"role\":\"user\",\"content\":[{\"type\":\"file\",\"mediaType\":\"image/png\",\"data\":{\"type\":\"url\",\"url\":\"https://x/y.png\"}}]}]}",

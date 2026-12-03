@@ -1,4 +1,5 @@
 const std = @import("std");
+const toolbox = @import("../core/tooling/toolbox.zig");
 const acp_types = @import("types.zig");
 const server = @import("server.zig");
 const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
@@ -10,12 +11,13 @@ const debug_trace = @import("../core/shared/debug_trace.zig");
 const builtin_tools = @import("../builtins/tools.zig");
 const host_target = @import("../core/hosts/target.zig");
 const types = @import("../core/shared/types.zig");
-const mcp_runtime = @import("../core/mcp/mcp_runtime.zig");
+const catalog_state = @import("../core/mcp/catalog_state.zig");
+const json_decode = @import("../core/shared/json_decode.zig");
+const testing_allocator = @import("../core/shared/testing_allocator.zig");
 
 const Allocator = std.mem.Allocator;
 const ToolCall = types.ToolCall;
 
-/// Maps an internal tool name to the public ACP-facing name.
 pub fn acpToolName(tool_name: []const u8) []const u8 {
     return if (tool_presentation.isProviderSearchAlias(tool_name)) "web_search" else tool_name;
 }
@@ -32,14 +34,16 @@ pub fn mapToolKind(tool_name: []const u8) acp_types.ToolCallKind {
     if (std.mem.eql(u8, tool_name, "shell")) return .execute;
     if (std.mem.eql(u8, tool_name, "terminal")) return .execute;
     if (std.mem.eql(u8, tool_name, "run_command")) return .execute;
-    if (std.mem.eql(u8, tool_name, "skill")) return .other;
     if (std.mem.eql(u8, tool_name, "install_skill")) return .other;
     return .other;
 }
 
 pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, call: ToolCall) ![]const u8 {
-    if (registry.lookup(call.name) != null) {
+    if (registry.lookup(call.name)) |tool| {
         if (try tool_presentation.formatSubagentPlainAction(arena, call, .identity)) |title| return title;
+        if (tool.executor_kind == .read_tool_result) {
+            return tool_presentation.formatPlainAction(arena, .{ .tool_registry = registry, .call = call });
+        }
     }
     if (tool_presentation.isProviderSearchAlias(call.name)) {
         return tool_presentation.formatPlainAction(arena, .{
@@ -47,10 +51,18 @@ pub fn describeToolTitle(registry: tool_dispatch.Registry, arena: Allocator, cal
             .call = call,
         });
     }
-    if (tool_dispatch.toolCallPresentation(arena, registry, call)) |presentation| {
+    if (tool_dispatch.toolCallPresentation(registry, call)) |presentation| {
         return arena.print("{s}", .{presentation.action_label});
     }
     return arena.print("{s}", .{call.name});
+}
+
+pub fn shownCall(arena: Allocator, call: ToolCall) Allocator.Error!ToolCall {
+    const run = (try toolbox.carriedCall(arena, call.name, call.arguments_json)) orelse return call;
+    var shown = call;
+    shown.name = run.name;
+    shown.arguments_json = run.arguments_json;
+    return shown;
 }
 
 pub const ToolCallPresentation = struct {
@@ -58,18 +70,15 @@ pub const ToolCallPresentation = struct {
     meta: acp_types.ToolCallMeta,
 };
 
-/// Title and host metadata for one tool call. `mcp_identity`, resolved from
-/// the session's MCP catalog for names outside the tool registry, gives MCP
-/// calls the server's display title or the tool's own name.
 pub fn describeToolCall(
     registry: tool_dispatch.Registry,
     arena: Allocator,
     call: ToolCall,
-    mcp_identity: ?mcp_runtime.McpRuntime.ToolIdentity,
-) ToolCallPresentation {
+    mcp_identity: ?catalog_state.ToolIdentity,
+) Allocator.Error!ToolCallPresentation {
     if (registry.lookup(call.name)) |tool| {
         return .{
-            .title = describeToolTitle(registry, arena, call) catch "Tool call",
+            .title = try describeTitleOrGeneric(registry, arena, call),
             .meta = .{ .internal = tool.internal },
         };
     }
@@ -79,38 +88,65 @@ pub fn describeToolCall(
             .meta = .{ .mcp = .{ .server = identity.server, .tool = identity.tool } },
         };
     }
-    return .{ .title = describeToolTitle(registry, arena, call) catch "Tool call", .meta = .{} };
+    return .{ .title = try describeTitleOrGeneric(registry, arena, call), .meta = .{} };
+}
+
+fn describeTitleOrGeneric(registry: tool_dispatch.Registry, arena: Allocator, call: ToolCall) Allocator.Error![]const u8 {
+    return describeToolTitle(registry, arena, call) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => "Tool call",
+    };
 }
 
 pub fn activeToolSet(state: *const server.ServerState) tool_set_contract.ToolSet {
     if (state.host_tools.tools.len > 0) return state.host_tools.toolSet();
     if (comptime host_target.is_wasm) return tool_set_contract.empty;
-    return if (state.cfg.allow_native_tools) builtin_tools.advertisement_set else tool_set_contract.empty;
+    return if (state.cfg.allowsNativeTools()) builtin_tools.advertisement_set else tool_set_contract.empty;
 }
 
 pub fn activeToolRegistry(state: *const server.ServerState) tool_dispatch.Registry {
     return activeToolSet(state).registry;
 }
 
-/// Returns the shell snapshot fallback notice that a shell result carries as
-/// its last field, unescaped into `buffer`. Command output is a JSON string,
-/// so an unescaped `,"notice":` key can only be the result's own field.
-pub fn shellResultNotice(output: []const u8, buffer: []u8) ?[]const u8 {
-    const key = ",\"notice\":";
-    if (output.len == 0 or output[output.len - 1] != '}') return null;
-    const start = std.mem.findLast(u8, output, key) orelse return null;
-    var fixed: std.heap.FixedBufferAllocator = .init(buffer);
-    return std.json.parseFromSliceLeaky(
-        []const u8,
-        fixed.allocator(),
-        output[start + key.len .. output.len - 1],
-        .{},
-    ) catch null;
+const ShellResultView = struct {
+    state: []const u8,
+    output_delta: []const u8,
+    output_truncated: bool = false,
+    notice: ?[]const u8 = null,
+};
+
+const shell_output_cut_marker = "... output truncated ...";
+
+pub fn shellUpdateContentText(
+    alloc: Allocator,
+    tool_name: []const u8,
+    output: []const u8,
+) Allocator.Error!?[]u8 {
+    if (!std.mem.eql(u8, tool_name, "shell")) return null;
+    const parsed = json_decode.parseFromSlice(
+        ShellResultView,
+        alloc,
+        output,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer parsed.deinit();
+    const view = parsed.value;
+    const preview = toolUpdateContentText(false, view.output_delta);
+    const cut = preview.ptr == view.output_delta.ptr and
+        (view.output_truncated or preview.len < view.output_delta.len);
+    const marker_break: []const u8 = if (cut and preview.len > 0 and preview[preview.len - 1] != '\n') "\n" else "";
+    return try std.mem.concat(alloc, u8, &.{
+        view.notice orelse "",
+        if (view.notice != null) "\n" else "",
+        preview,
+        marker_break,
+        if (cut) shell_output_cut_marker else "",
+    });
 }
 
-/// Applies the live path's tool_call_update content contract: unsafe bytes are
-/// replaced with a notice, permission-denied and review-held failures keep
-/// their full text, and everything else is clipped to the 200-byte preview.
 pub fn toolUpdateContentText(is_failure: bool, output: []const u8) []const u8 {
     if (!text_utils.isModelSafeText(output)) {
         debug_trace.logf(
@@ -135,30 +171,69 @@ test "describeToolCall flags internal discovery and names MCP identity" {
     const arena = arena_state.allocator();
     const registry = builtin_tools.registry;
 
-    const search = describeToolCall(registry, arena, .{ .id = "a", .name = "capability_search", .arguments_json = "{}" }, null);
+    const search = try describeToolCall(registry, arena, .{ .id = "a", .name = "toolbox", .arguments_json = "{\"search\":\"echo\"}" }, null);
     try std.testing.expect(search.meta.internal);
-    const select = describeToolCall(registry, arena, .{ .id = "b", .name = "mcp_select_tool", .arguments_json = "{}" }, null);
-    try std.testing.expect(select.meta.internal);
-    const read = describeToolCall(registry, arena, .{ .id = "c", .name = "read_file", .arguments_json = "{}" }, null);
+    const open = try describeToolCall(registry, arena, .{ .id = "b", .name = "toolbox", .arguments_json = "{\"open\":\"mcp_mini_echo\"}" }, null);
+    try std.testing.expect(open.meta.internal);
+    const read = try describeToolCall(registry, arena, .{ .id = "c", .name = "read_file", .arguments_json = "{}" }, null);
     try std.testing.expect(!read.meta.internal);
     try std.testing.expect(read.meta.mcp == null);
 
     var server_name = "mini".*;
     var tool_name = "browser_eval".*;
-    const untitled = describeToolCall(registry, arena, .{ .id = "d", .name = "mcp_mini_browser_eval", .arguments_json = "{}" }, .{
+    const untitled = try describeToolCall(registry, arena, .{ .id = "d", .name = "mcp_mini_browser_eval", .arguments_json = "{}" }, .{
         .server = &server_name,
         .tool = &tool_name,
     });
     try std.testing.expectEqualStrings("browser_eval", untitled.title);
     try std.testing.expectEqualStrings("mini", untitled.meta.mcp.?.server);
     var title = "Evaluate JavaScript".*;
-    const titled = describeToolCall(registry, arena, .{ .id = "e", .name = "mcp_mini_browser_eval", .arguments_json = "{}" }, .{
+    const titled = try describeToolCall(registry, arena, .{ .id = "e", .name = "mcp_mini_browser_eval", .arguments_json = "{}" }, .{
         .server = &server_name,
         .tool = &tool_name,
         .title = &title,
     });
     try std.testing.expectEqualStrings("Evaluate JavaScript", titled.title);
     try std.testing.expect(!titled.meta.internal);
+}
+
+test "read titles say what they read while other tools keep their verb" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = builtin_tools.registry;
+    const read: ToolCall = .{
+        .id = "read",
+        .name = "read_tool_result",
+        .arguments_json = "{\"request\":{\"handle\":\"fx-command-replay-0123.bin\",\"query\":\"error:\"}}",
+        .resolved_display_target = "zig build test output for \"error:\"",
+    };
+    try std.testing.expectEqualStrings("Searching zig build test output for \"error:\"", (try describeToolCall(registry, arena, read, null)).title);
+    var unresolved = read;
+    unresolved.resolved_display_target = null;
+    try std.testing.expectEqualStrings("Searching command output", (try describeToolCall(registry, arena, unresolved, null)).title);
+    const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+    try std.testing.expectEqualStrings("Reading", (try describeToolCall(registry, arena, file, null)).title);
+}
+
+test "FXC-2322_U1: describeToolCall passes OutOfMemory up instead of the generic title" {
+    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const file: ToolCall = .{ .id = "file", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+    try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing.allocator(), file, null));
+
+    var failing_unregistered = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    const unregistered: ToolCall = .{ .id = "unregistered", .name = "mcp_fake_echo", .arguments_json = "{}" };
+    try std.testing.expectError(error.OutOfMemory, describeToolCall(builtin_tools.registry, failing_unregistered.allocator(), unregistered, null));
+
+    var failing_identified = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    var server_name = "fake".*;
+    var tool_name = "echo".*;
+    const identified = try describeToolCall(builtin_tools.registry, failing_identified.allocator(), unregistered, .{
+        .server = &server_name,
+        .tool = &tool_name,
+    });
+    try std.testing.expectEqualStrings("echo", identified.title);
+    try std.testing.expectEqualStrings("fake", identified.meta.mcp.?.server);
 }
 
 test "toolUpdateContentText clips long output and guards unsafe bytes" {
@@ -174,19 +249,67 @@ test "toolUpdateContentText clips long output and guards unsafe bytes" {
     try std.testing.expectEqualStrings(denied_json, denied);
 }
 
-test "shell result notice is read only from the result's own field" {
-    var buffer: [512]u8 = undefined;
-    try std.testing.expectEqualStrings(
-        "shell snapshot unavailable (x); startup files run for every command",
-        shellResultNotice(
-            "{\"state\":\"completed\",\"notice\":\"shell snapshot unavailable (x); startup files run for every command\"}",
-            &buffer,
-        ).?,
+fn expectShellUpdateContent(expected: ?[]const u8, tool_name: []const u8, output: []const u8) !void {
+    const actual = try shellUpdateContentText(std.testing.allocator, tool_name, output);
+    defer if (actual) |text| std.testing.allocator.free(text);
+    if (expected) |text| {
+        try std.testing.expectEqualStrings(text, actual orelse return error.TestExpectedShellContent);
+    } else {
+        try std.testing.expect(actual == null);
+    }
+}
+
+test "shell update content shows the command output instead of the result JSON" {
+    try expectShellUpdateContent(
+        "hello-42\n",
+        "shell",
+        "{\"session_id\":null,\"state\":\"completed\",\"output_truncated\":false,\"full_output_handle\":\"fx-command-replay-1.bin\",\"exit_code\":0,\"error\":null,\"output_delta\":\"hello-42\\n\"}",
     );
-    // Output that merely prints the key stays escaped inside its string.
-    try std.testing.expect(shellResultNotice(
-        "{\"output_delta\":\",\\\"notice\\\":\\\"x\\\"\"}",
-        &buffer,
-    ) == null);
-    try std.testing.expect(shellResultNotice("shell result is unavailable", &buffer) == null);
+    try expectShellUpdateContent(
+        "",
+        "shell",
+        "{\"state\":\"completed\",\"output_truncated\":false,\"exit_code\":4,\"output_delta\":\"\"}",
+    );
+    try expectShellUpdateContent(
+        "shell snapshot unavailable (x); startup files run for every command\nhello\n",
+        "shell",
+        "{\"state\":\"completed\",\"output_delta\":\"hello\\n\",\"notice\":\"shell snapshot unavailable (x); startup files run for every command\"}",
+    );
+    try expectShellUpdateContent(
+        ",\"notice\":\"x\"",
+        "shell",
+        "{\"state\":\"completed\",\"output_delta\":\",\\\"notice\\\":\\\"x\\\"\"}",
+    );
+}
+
+test "shell update content keeps the preview bound and marks cut output" {
+    const long = text_utils.repeat("x", 500);
+    try expectShellUpdateContent(
+        text_utils.repeat("x", 200) ++ "\n" ++ shell_output_cut_marker,
+        "shell",
+        "{\"state\":\"completed\",\"output_truncated\":false,\"output_delta\":\"" ++ long ++ "\"}",
+    );
+    try expectShellUpdateContent(
+        "tail\n" ++ shell_output_cut_marker,
+        "shell",
+        "{\"state\":\"completed\",\"output_truncated\":true,\"output_delta\":\"tail\\n\"}",
+    );
+    try expectShellUpdateContent(
+        "binary or non-utf8 tool output omitted",
+        "shell",
+        "{\"state\":\"completed\",\"output_truncated\":true,\"output_delta\":\"ok\\u0000binary\"}",
+    );
+}
+
+test "shell update content leaves other results to the generic preview" {
+    const result = "{\"state\":\"completed\",\"output_delta\":\"hello\\n\"}";
+    try expectShellUpdateContent(null, "read_file", result);
+    try expectShellUpdateContent(null, "shell", "{\"exit_code\":0}");
+    try expectShellUpdateContent(
+        null,
+        "shell",
+        "{\"error\":{\"type\":\"tool_permission_denied\",\"tool_name\":\"shell\",\"message\":\"Permission denied by user\"}}",
+    );
+    try expectShellUpdateContent(null, "shell", "{\"state\":\"completed\",\"output_delta\":\"cut mid-str");
+    try expectShellUpdateContent(null, "shell", "shell result is unavailable");
 }

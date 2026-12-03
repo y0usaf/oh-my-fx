@@ -4,7 +4,6 @@ const hooks = @import("../../core/hooks/hooks.zig");
 const notification_contract = @import("../../core/notifications/notification_contract.zig");
 const notification_sound = @import("../../core/notifications/sound.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
-const app_session_runtime = @import("../../core/app/app_session_runtime.zig");
 
 const Preferences = notification_contract.Preferences;
 const Kind = notification_contract.Kind;
@@ -45,7 +44,6 @@ pub const State = struct {
         };
     }
 
-    // Gate for max-only sound points. Requires sound on and max selected.
     fn maxEnabled(self: *const State) bool {
         return self.soundEnabled() and self.max_enabled.load(.acquire);
     }
@@ -57,8 +55,6 @@ pub const State = struct {
         };
     }
 
-    // The /sound master switch moves both flags together, so turn_end stands
-    // in for "sound on" when playing cues without a turn/attention hook.
     fn soundEnabled(self: *const State) bool {
         return self.turn_end_enabled.load(.acquire);
     }
@@ -74,18 +70,16 @@ pub const State = struct {
     fn queue(
         self: *State,
         notification: Notification,
-        presentation_pending: bool,
+        turn_end_held: bool,
     ) bool {
         return switch (notification.kind) {
             .turn_end => blk: {
-                // Turn notifications only ever carry success or error; bloom and
-                // press play directly via playCue, never through this queue.
                 if (notification.cue == .@"error") {
                     self.pending_turn_end_error +|= 1;
                 } else {
                     self.pending_turn_end_success +|= 1;
                 }
-                break :blk !presentation_pending;
+                break :blk !turn_end_held;
             },
             .attention_required => blk: {
                 self.pending_attention_required +|= 1;
@@ -100,14 +94,17 @@ pub const State = struct {
 
     fn takeReady(
         self: *State,
-        presentation_pending: bool,
+        turn_end_held: bool,
     ) ReadyNotifications {
         const ready = ReadyNotifications{
-            .turn_end_success = if (presentation_pending) 0 else self.pending_turn_end_success,
-            .turn_end_error = if (presentation_pending) 0 else self.pending_turn_end_error,
+            .turn_end_success = if (turn_end_held) 0 else @min(self.pending_turn_end_success, 1),
+            .turn_end_error = if (turn_end_held) 0 else @min(self.pending_turn_end_error, 1),
             .attention_required = self.pending_attention_required,
         };
-        if (!presentation_pending) {
+        if (!turn_end_held) {
+            const merged = (self.pending_turn_end_success - ready.turn_end_success) +
+                (self.pending_turn_end_error - ready.turn_end_error);
+            if (merged > 0) debug_trace.logf("notifications", "turn-end cues merged count={d} reason=one_cue_per_run", .{merged});
             self.pending_turn_end_success = 0;
             self.pending_turn_end_error = 0;
         }
@@ -147,20 +144,22 @@ fn Runtime(comptime App: type) type {
             return app.notifications.preferences();
         }
 
-        // Whether max-only sound points should fire. Consulted by future
-        // trigger sites gated on the max level.
         pub fn maxEnabled(app: *const App) bool {
             return app.notifications.maxEnabled();
         }
 
+        fn turnEndHeld(app: *App) bool {
+            if (app.pacer.hasPending()) return true;
+            if (comptime !@hasDecl(App, "screenWorkGoing")) return false;
+            return app.screenWorkGoing();
+        }
+
         pub fn queue(app: *App, notification: Notification) void {
-            if (app.notifications.queue(notification, app.pacer.hasPending())) {
+            if (app.notifications.queue(notification, turnEndHeld(app))) {
                 app.shell.render_requests.request(.notification);
             }
         }
 
-        // Plays a cue immediately, bypassing the turn/attention queue. Used for
-        // one-off events (startup, cancellation) gated by the /sound switch.
         pub fn playCue(app: *App, cue: Cue) void {
             if (!app.notifications.soundEnabled()) return;
             const player = if (app.notifications.player) |*configured| configured else return;
@@ -168,7 +167,6 @@ fn Runtime(comptime App: type) type {
             player.play(cue);
         }
 
-        // Plays a cue for a max-only point: silent unless the level is max.
         pub fn playMaxCue(app: *App, cue: Cue) void {
             if (!app.notifications.maxEnabled()) return;
             const player = if (app.notifications.player) |*configured| configured else return;
@@ -177,13 +175,13 @@ fn Runtime(comptime App: type) type {
         }
 
         pub fn presentationFinished(app: *App) void {
-            if (app.notifications.presentationFinished()) {
+            if (app.notifications.presentationFinished() and !turnEndHeld(app)) {
                 app.shell.render_requests.request(.notification);
             }
         }
 
         pub fn flush(app: *App) void {
-            const ready = app.notifications.takeReady(app.pacer.hasPending());
+            const ready = app.notifications.takeReady(turnEndHeld(app));
             const count = ready.attention_required +| ready.turn_end_success +| ready.turn_end_error;
             if (count == 0) return;
 
@@ -204,6 +202,7 @@ fn Runtime(comptime App: type) type {
 
         pub fn dispatchAttentionRequired(
             app: *App,
+            session_id: ?[]const u8,
             turn_id: u64,
             kind: hooks.AttentionKind,
         ) void {
@@ -212,7 +211,7 @@ fn Runtime(comptime App: type) type {
                 .scope = .{
                     .kind = .interactive,
                     .workspace_root = app.workspace_root,
-                    .session_id = app_session_runtime.Runtime(App).activeSessionId(app),
+                    .session_id = session_id,
                 },
                 .outcome_allocator = app.alloc,
             }, .{
@@ -233,7 +232,6 @@ fn Runtime(comptime App: type) type {
             const cue: Cue = switch (input.outcome) {
                 .completed => .success,
                 .failed => .@"error",
-                // Cancellation already plays the press cue; stay silent here.
                 .interrupted, .paused => return,
             };
             enqueue(app, .{ .kind = .turn_end, .cue = cue });
@@ -252,7 +250,7 @@ fn Runtime(comptime App: type) type {
         }
 
         fn enqueue(app: *App, notification: Notification) void {
-            app.worker.pushEvent(std.heap.c_allocator, .{ .notification = notification }) catch |err| {
+            app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .notification = notification }) catch |err| {
                 debug_trace.logf(
                     "notifications",
                     "interactive notification enqueue failed kind={s} err={s}",
@@ -354,11 +352,12 @@ fn ProviderAdapter(comptime App: type) type {
 
         fn dispatchAttentionRequired(
             raw: *anyopaque,
+            session_id: ?[]const u8,
             turn_id: u64,
             kind: hooks.AttentionKind,
         ) void {
             const app: *App = @ptrCast(@alignCast(raw));
-            Concrete.dispatchAttentionRequired(app, turn_id, kind);
+            Concrete.dispatchAttentionRequired(app, session_id, turn_id, kind);
         }
     };
 }
@@ -391,6 +390,21 @@ test "turn-end delivery waits for paced presentation while attention remains imm
     try std.testing.expect(!state.presentationFinished());
 }
 
+test "turn-end cues held across several turns play once" {
+    var state = State{};
+    state.setPreferences(.{
+        .turn_end = true,
+        .attention_required = true,
+    });
+
+    try std.testing.expect(!state.queue(.{ .kind = .turn_end, .cue = .success }, true));
+    try std.testing.expect(!state.queue(.{ .kind = .turn_end, .cue = .success }, true));
+
+    try std.testing.expectEqual(@as(usize, 0), state.takeReady(true).turn_end_success);
+    try std.testing.expectEqual(@as(usize, 1), state.takeReady(false).turn_end_success);
+    try std.testing.expectEqual(@as(usize, 0), state.takeReady(false).turn_end_success);
+}
+
 test "max gate requires both sound on and max selected" {
     var state = State{};
     try std.testing.expect(!state.maxEnabled());
@@ -403,7 +417,6 @@ test "max gate requires both sound on and max selected" {
     try std.testing.expect(state.maxEnabled());
     try std.testing.expect(state.preferences().max);
 
-    // Sound off suppresses max even if the flag lingers.
     state.setPreferences(.{ .turn_end = false, .attention_required = false, .max = true });
     try std.testing.expect(!state.maxEnabled());
 }

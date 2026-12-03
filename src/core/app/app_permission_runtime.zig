@@ -1,5 +1,9 @@
 const std = @import("std");
+const agents = @import("../agents/agents.zig");
 const app_worker_runtime = @import("app_worker_runtime.zig");
+const app_hook_gate_runtime = @import("app_hook_gate_runtime.zig");
+const app_session_runtime = @import("app_session_runtime.zig");
+const app_agent_runtime = @import("app_agent_runtime.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
@@ -18,6 +22,10 @@ pub const State = struct {
 
 pub const yolo_warning_text = permissions.yolo_warning_text;
 pub const yolo_warning_compact_text = "Full access";
+pub const ModeChange = enum { applied, refused, pending };
+
+pub const ChangeOrigin = enum { typed, shortcut };
+
 const yolo_warning_visible_ms: i64 = 4000;
 
 pub fn monotonicMillis() i64 {
@@ -69,18 +77,178 @@ const YoloWarning = struct {
 
 pub fn Runtime(comptime App: type) type {
     return struct {
-        /// Session-scoped mode change: applies the mode and syncs queued
-        /// prompts without touching the persisted preference.
-        pub fn setMode(app: *App, mode: types.PermissionMode) void {
+        const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+        const own_mode_supported = blk: {
+            if (!@hasField(App, "main_agent") or !@hasField(App, "screen_owner")) break :blk false;
+            const Agent = @FieldType(App, "main_agent");
+            break :blk @hasField(Agent, "permission_mode") and @hasField(Agent, "child_run");
+        };
+
+        const per_instance = own_mode_supported and
+            agents.hasAgentField(App, "session_grants") and agents.hasAgentField(App, "role");
+
+        fn isSubagent(app: anytype, agent: anytype) bool {
+            if (comptime !own_mode_supported) return false;
+            if (comptime agents.hasAgentField(App, "role")) return agent.role == .subagent;
+            return agent != &app.main_agent;
+        }
+
+        fn permissionOwner(app: anytype, agent: anytype) @TypeOf(agent) {
+            if (isSubagent(app, agent)) {
+                if (comptime @hasField(@TypeOf(agent.*), "root_instance")) if (agent.root_instance) |root| return root;
+                return &app.main_agent;
+            }
+            return agent;
+        }
+
+        fn instanceMode(app: anytype, owner: anytype) types.PermissionMode {
+            if (comptime per_instance) return owner.permission_mode orelse .ask;
+            return app.permission_engine.mode;
+        }
+
+        fn lockAuthority(app: anytype) void {
             if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
                 app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
             }
-            app.permission_engine.mode = mode;
+        }
+
+        fn unlockAuthority(app: anytype) void {
             if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
                 app.permission_state.authority_mutex.unlock(io_mod.getIo());
             }
+        }
+
+        fn tryLockAuthority(app: anytype) bool {
+            if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
+                return app.permission_state.authority_mutex.tryLock();
+            }
+            return true;
+        }
+
+        pub fn currentMode(app: anytype) types.PermissionMode {
+            return modeOf(app, agents.screenAgentOf(app));
+        }
+
+        pub fn modeOf(app: anytype, agent: anytype) types.PermissionMode {
+            if (comptime !@hasField(App, "permission_engine")) return .ask;
+            if (comptime own_mode_supported) if (isSubagent(app, agent)) {
+                if (agent.permission_mode) |own| return own;
+                if (agent.child_run) |*run| return run.authority_resolver.currentMode(app.alloc, run.child_id) catch
+                    run.admission.permission_mode;
+            };
+            return instanceMode(app, permissionOwner(app, agent));
+        }
+
+        pub fn initMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) void {
+            if (comptime per_instance) {
+                agent.permission_mode = mode;
+            } else {
+                app.permission_engine.mode = mode;
+            }
+        }
+
+        pub fn grantsLocked(app: anytype, agent: anytype) []const types.PermissionGrant {
+            if (comptime per_instance) return permissionOwner(app, agent).session_grants.items;
+            return app.permission_engine.grants.items;
+        }
+
+        pub fn copyGrants(app: anytype, agent: anytype, alloc: std.mem.Allocator) ![]types.PermissionGrant {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            return types.dupePermissionGrantSlice(alloc, grantsLocked(app, agent));
+        }
+
+        pub fn tryCopyGrants(app: anytype, agent: anytype, alloc: std.mem.Allocator) !?[]types.PermissionGrant {
+            if (!tryLockAuthority(app)) return null;
+            defer unlockAuthority(app);
+            return try types.dupePermissionGrantSlice(alloc, grantsLocked(app, agent));
+        }
+
+        pub fn copyGrantsAfter(app: anytype, agent: anytype, arena: std.mem.Allocator, own: []const types.PermissionGrant) ![]types.PermissionGrant {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            const live = grantsLocked(app, agent);
+            const merged = try arena.alloc(types.PermissionGrant, own.len + live.len);
+            @memcpy(merged[0..own.len], own);
+            for (live, merged[own.len..]) |grant, *slot| slot.* = .{
+                .tool_name = try arena.dupe(u8, grant.tool_name),
+                .target_path = try arena.dupe(u8, grant.target_path),
+                .shell_epoch = grant.shell_epoch,
+            };
+            return merged;
+        }
+
+        pub fn liveGrantCount(app: anytype, agent: anytype) usize {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            return permissions.liveSessionGrantCount(grantsLocked(app, agent));
+        }
+
+        pub fn liveGrants(app: anytype, agent: anytype, alloc: std.mem.Allocator) ![]types.PermissionGrant {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            const live = try permissions.liveSessionGrants(alloc, grantsLocked(app, agent));
+            defer alloc.free(live);
+            return types.dupePermissionGrantSlice(alloc, live);
+        }
+
+        pub fn allowForSession(app: *App, agent: *AppAgent, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            if (comptime per_instance) {
+                try permissions.allowToolForSession(app.alloc, &permissionOwner(app, agent).session_grants, tool_name, target_path, shell_epoch);
+            } else {
+                try app.permission_engine.allow(app.alloc, tool_name, target_path, shell_epoch);
+            }
+        }
+
+        pub fn allowAtOnce(app: *App, agent: *AppAgent, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
+            if (comptime !per_instance) return;
+            try allowForSession(app, agent, tool_name, target_path, shell_epoch);
+        }
+
+        pub fn clearSessionGrants(app: *App, agent: *AppAgent) void {
+            lockAuthority(app);
+            defer unlockAuthority(app);
+            if (comptime per_instance) {
+                permissions.clearAllowedTools(app.alloc, &permissionOwner(app, agent).session_grants);
+            } else {
+                app.permission_engine.clear(app.alloc);
+            }
+        }
+
+        pub fn deinitSessionGrants(app: *App, agent: *AppAgent) void {
+            if (comptime !per_instance) return;
+            permissions.clearAllowedTools(app.alloc, &agent.session_grants);
+            agent.session_grants.deinit(app.alloc);
+        }
+
+        const View = struct {
+            mode: types.PermissionMode,
+        };
+
+        pub fn viewOf(app: anytype, agent: anytype) View {
+            if (comptime !per_instance) return .{ .mode = app.permission_engine.mode };
+            return .{ .mode = instanceMode(app, permissionOwner(app, agent)) };
+        }
+
+        pub fn setMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) void {
+            if (comptime own_mode_supported) if (isSubagent(app, agent)) {
+                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+                agent.permission_mode = mode;
+                app.permission_state.authority_mutex.unlock(io_mod.getIo());
+                debug_trace.eventf("host", "agent_permission_mode_set", .{}, "mode={s}", .{@tagName(mode)});
+                return;
+            };
+            lockAuthority(app);
+            if (comptime per_instance) {
+                agent.permission_mode = mode;
+            } else {
+                app.permission_engine.mode = mode;
+            }
+            unlockAuthority(app);
             updateYoloWarningForMode(app);
-            syncQueuedPermissionSnapshot(app);
+            syncQueuedPermissionSnapshot(app, agent);
         }
 
         pub fn initializeYoloWarning(app: *App) void {
@@ -111,62 +279,169 @@ pub fn Runtime(comptime App: type) type {
             persistYoloAcknowledgment(app);
         }
 
-        /// Snapshots the live permission state owned by this runtime.
-        pub fn livePermissionSnapshot(app: *App) worker_runtime.PermissionSnapshot {
-            if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
-                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
-            }
-            defer if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
-                app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            };
+        pub fn livePermissionSnapshot(app: *App, agent: anytype) worker_runtime.PermissionSnapshot {
+            lockAuthority(app);
+            defer unlockAuthority(app);
             return .{
-                .mode = app.permission_engine.mode,
+                .mode = instanceMode(app, permissionOwner(app, agent)),
             };
         }
 
-        pub fn selectMode(app: *App, mode: types.PermissionMode) !void {
-            setMode(app, mode);
+        pub fn selectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
+            _ = try trySelectMode(app, agent, mode, .shortcut);
+        }
+
+        pub fn trySelectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode, origin: ChangeOrigin) !ModeChange {
+            const current = modeOf(app, agent);
+            if (mode != current) {
+                if (try gateModeChange(app, agent, .{
+                    .old = current,
+                    .target = mode,
+                    .reset = false,
+                    .typed = origin == .typed,
+                })) |outcome| return outcome;
+            }
+            try applySelectMode(app, agent, mode);
+            return .applied;
+        }
+
+        fn applySelectMode(app: *App, agent: *AppAgent, mode: types.PermissionMode) !void {
+            setMode(app, agent, mode);
             if (comptime @hasDecl(App, "persistAcceptedPermissionMode")) {
                 try app.persistAcceptedPermissionMode(mode);
             }
             try finalizeModePreference(app);
         }
 
-        pub fn toggleMode(app: *App) !void {
+        pub fn toggleMode(app: *App, agent: *AppAgent) !void {
             if (comptime !@hasField(App, "permission_engine")) return;
-            try selectMode(app, switch (app.permission_engine.mode) {
+            try selectMode(app, agent, switch (modeOf(app, agent)) {
                 .ask => .auto,
                 .auto => .yolo,
                 .yolo => .ask,
             });
         }
 
-        pub fn reset(app: *App) !void {
-            if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
-                app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+        pub fn reset(app: *App, agent: *AppAgent) !void {
+            _ = try tryReset(app, agent, .shortcut);
+        }
+
+        pub fn tryReset(app: *App, agent: *AppAgent, origin: ChangeOrigin) !ModeChange {
+            const current = modeOf(app, agent);
+            if (current != .ask) {
+                if (try gateModeChange(app, agent, .{
+                    .old = current,
+                    .target = .ask,
+                    .reset = true,
+                    .typed = origin == .typed,
+                })) |outcome| return outcome;
             }
-            app.permission_engine.mode = .ask;
+            try resetNow(app, agent);
+            return .applied;
+        }
+
+        fn gateModeChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.PermissionModeChange) !?ModeChange {
+            if (comptime !@hasField(App, "hook_gate")) return null;
+            const lifecycle = app_agent_runtime.Runtime(App).lifecycleContext(app, agent);
+            const session_id = app_session_runtime.Runtime(App).activeSessionId(agent);
+            const started = app.hook_gate.begin(lifecycle, .{ .permission_mode = change }, @intFromPtr(agent), session_id) catch |err| {
+                switch (err) {
+                    error.HookGateBusy => writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
+                    else => {
+                        debug_trace.logf("hooks", "refused the permission mode change: its hook check could not start: {s}", .{@errorName(err)});
+                        writeChangeNotice(app, "The permission mode change was refused: its hook check could not start.");
+                    },
+                }
+                return .refused;
+            };
+            return if (started) .pending else null;
+        }
+
+        pub fn finishGatedChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
+            const agent = switch (app_agent_runtime.gatedTarget(app, taken)) {
+                .agent => |agent| agent,
+                .dropped => |reach| {
+                    debug_trace.logf("hooks", "dropped the permission mode change: reason={t}", .{reach});
+                    writeChangeNotice(app, reach.droppedNotice("permission mode change"));
+                    return;
+                },
+            };
+            switch (taken.result.outcome) {
+                .allowed => {},
+                .refused => writeChangeNotice(app, taken.result.refusal orelse "A hook refused the permission mode change."),
+                .cancelled => writeChangeNotice(app, "The permission mode change was cancelled. Its hooks were stopped."),
+            }
+            app_agent_runtime.showHookNotices(app, taken.result.notices, "ConfigChange");
+            if (taken.result.outcome != .allowed) return;
+            switch (taken.change) {
+                .permission_mode => |change| {
+                    if (change.reset) {
+                        try resetNow(app, agent);
+                        if (change.typed) try writeResetNotice(app);
+                    } else {
+                        try applySelectMode(app, agent, change.target);
+                        if (change.typed) try writeModeNotice(app, change.target);
+                    }
+                },
+                .setting, .model, .model_switched => unreachable,
+            }
+        }
+
+        pub fn writeModeNotice(app: *App, mode: types.PermissionMode) !void {
+            try app.writeDomainNotice(.{
+                .topic = "permissions",
+                .tone = if (mode == .yolo) .warning else .neutral,
+                .body = switch (mode) {
+                    .ask => "mode set to ask",
+                    .auto => "mode set to auto",
+                    .yolo => "mode set to full access",
+                },
+            }, true);
+        }
+
+        pub fn writeResetNotice(app: *App) !void {
+            try app.writeDomainNotice(.{ .topic = "permissions", .tone = .neutral, .body = "permissions reset to ask, session grants cleared" }, true);
+        }
+
+        pub fn writeChangeNotice(app: *App, body: []const u8) void {
+            app.writeDomainNotice(.{ .topic = "settings", .tone = .warning, .body = body }, true) catch |err| {
+                debug_trace.logf("hooks", "dropped a permission mode notice: {s}", .{@errorName(err)});
+            };
+        }
+
+        fn resetNow(app: *App, agent: *AppAgent) !void {
+            lockAuthority(app);
+            if (comptime per_instance) {
+                const owner = permissionOwner(app, agent);
+                owner.permission_mode = .ask;
+                permissions.clearAllowedTools(app.alloc, &owner.session_grants);
+            } else {
+                app.permission_engine.mode = .ask;
+                app.permission_engine.clear(app.alloc);
+            }
             updateYoloWarningForMode(app);
-            app.permission_engine.clear(app.alloc);
-            if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
-                app.permission_state.authority_mutex.unlock(io_mod.getIo());
-            }
+            unlockAuthority(app);
             try app_worker_runtime.Runtime(App).syncQueuedPromptPermissionState(
                 app,
-                livePermissionSnapshot(app),
+                agent,
+                livePermissionSnapshot(app, agent),
             );
             try finalizeModePreference(app);
         }
 
-        fn syncQueuedPermissionSnapshot(app: *App) void {
+        fn syncQueuedPermissionSnapshot(app: *App, agent: *AppAgent) void {
             app_worker_runtime.Runtime(App).syncQueuedPromptPermissionSnapshot(
-                app,
-                livePermissionSnapshot(app),
+                agent,
+                livePermissionSnapshot(app, agent),
             );
         }
 
         fn updateYoloWarningForMode(app: *App) void {
-            if (app.permission_engine.mode == .yolo and
+            const mode = if (comptime per_instance)
+                instanceMode(app, permissionOwner(app, agents.screenAgentOf(app)))
+            else
+                app.permission_engine.mode;
+            if (mode == .yolo and
                 !app.permission_state.yolo_acknowledged)
             {
                 app.permission_state.yolo_warning.arm();
@@ -225,13 +500,13 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf(
                 "permission",
                 "interactive_permission_mode_selected mode={s}",
-                .{permissions.permissionModeLabel(app.permission_engine.mode)},
+                .{permissions.permissionModeLabel(currentMode(app))},
             );
             app.shell.render_requests.request(.footer);
         }
 
         fn persistModePreference(app: *App) !void {
-            const mode = app.permission_engine.mode;
+            const mode = currentMode(app);
             if (comptime @hasDecl(App, "persistPermissionModePreference")) {
                 try app.persistPermissionModePreference(mode);
                 return;
@@ -307,7 +582,9 @@ const TestApp = struct {
     alloc: std.mem.Allocator,
     permission_engine: permissions.PermissionEngine = .{},
     permission_state: State = .{},
-    worker: TestWorker = .{},
+    main_agent: struct {
+        worker: TestWorker = .{},
+    } = .{},
     shell: struct {
         render_requests: render_request.RenderRequestState = .{},
     } = .{},
@@ -327,11 +604,11 @@ const TestApp = struct {
         self.permission_commit_snapshot = .{
             .engine_mode = self.permission_engine.mode,
             .engine_grant_count = self.permission_engine.grants.items.len,
-            .synced_mode = self.worker.synced_mode,
-            .mode_sync_count = self.worker.mode_sync_count,
-            .synced_state_mode = self.worker.synced_state_mode,
-            .synced_state_grant_count = self.worker.synced_state_grant_count,
-            .state_sync_count = self.worker.state_sync_count,
+            .synced_mode = self.agent().worker.synced_mode,
+            .mode_sync_count = self.agent().worker.mode_sync_count,
+            .synced_state_mode = self.agent().worker.synced_state_mode,
+            .synced_state_grant_count = self.agent().worker.synced_state_grant_count,
+            .state_sync_count = self.agent().worker.state_sync_count,
         };
     }
 
@@ -339,17 +616,21 @@ const TestApp = struct {
         self.yolo_acknowledgment_commit_count += 1;
         return self.yolo_acknowledgment_commit_succeeds;
     }
+
+    pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+        return &self.main_agent;
+    }
 };
 
 fn expectPersistentModeSelection(mode: types.PermissionMode) !void {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
 
-    try Runtime(TestApp).selectMode(&app, mode);
+    try Runtime(TestApp).selectMode(&app, (&app).agent(), mode);
 
     try std.testing.expectEqual(mode, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(?types.PermissionMode, mode), app.worker.synced_mode);
-    try std.testing.expectEqual(@as(usize, 1), app.worker.mode_sync_count);
+    try std.testing.expectEqual(@as(?types.PermissionMode, mode), app.agent().worker.synced_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.mode_sync_count);
     try std.testing.expectEqual(@as(usize, 1), app.permission_mode_preference_commit_count);
     try std.testing.expectEqual(@as(?types.PermissionMode, mode), app.last_preference_permission_mode);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -379,7 +660,7 @@ test "yolo acknowledgment follows the first committed warning frame" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
 
-    try Runtime(TestApp).selectMode(&app, .yolo);
+    try Runtime(TestApp).selectMode(&app, (&app).agent(), .yolo);
     try std.testing.expect(app.permission_state.yolo_warning.active);
     try std.testing.expect(!app.permission_state.yolo_acknowledged);
 
@@ -423,7 +704,7 @@ test "failed yolo acknowledgment is attempted at most once per process" {
     };
     defer app.deinit();
 
-    Runtime(TestApp).setMode(&app, .yolo);
+    Runtime(TestApp).setMode(&app, (&app).agent(), .yolo);
     Runtime(TestApp).noteFrameCommitted(&app, 100, true);
     Runtime(TestApp).noteFrameCommitted(&app, 200, true);
 
@@ -436,11 +717,11 @@ test "app_permission_runtime toggleMode cycles ask auto yolo and persists" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
 
-    try Runtime(TestApp).toggleMode(&app);
+    try Runtime(TestApp).toggleMode(&app, (&app).agent());
 
     try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.worker.synced_mode);
-    try std.testing.expectEqual(@as(usize, 1), app.worker.mode_sync_count);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.agent().worker.synced_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.mode_sync_count);
     try std.testing.expectEqual(@as(usize, 1), app.permission_mode_preference_commit_count);
     try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.last_preference_permission_mode);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
@@ -448,20 +729,20 @@ test "app_permission_runtime toggleMode cycles ask auto yolo and persists" {
     try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.permission_commit_snapshot.?.synced_mode);
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(TestApp).toggleMode(&app);
+    try Runtime(TestApp).toggleMode(&app, (&app).agent());
 
     try std.testing.expectEqual(types.PermissionMode.yolo, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.worker.synced_mode);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.agent().worker.synced_mode);
     try std.testing.expectEqual(@as(usize, 2), app.permission_mode_preference_commit_count);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
     try std.testing.expectEqual(@as(usize, 2), app.permission_commit_snapshot.?.mode_sync_count);
     try std.testing.expectEqual(@as(?types.PermissionMode, .yolo), app.permission_commit_snapshot.?.synced_mode);
 
     app.shell.render_requests.clearReason(.footer);
-    try Runtime(TestApp).toggleMode(&app);
+    try Runtime(TestApp).toggleMode(&app, (&app).agent());
 
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.worker.synced_mode);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.agent().worker.synced_mode);
     try std.testing.expectEqual(@as(usize, 3), app.permission_mode_preference_commit_count);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 }
@@ -470,11 +751,11 @@ test "app_permission_runtime setMode syncs queued prompts without persisting" {
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
 
-    Runtime(TestApp).setMode(&app, .auto);
+    Runtime(TestApp).setMode(&app, (&app).agent(), .auto);
 
     try std.testing.expectEqual(types.PermissionMode.auto, app.permission_engine.mode);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.worker.synced_mode);
-    try std.testing.expectEqual(@as(usize, 1), app.worker.mode_sync_count);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .auto), app.agent().worker.synced_mode);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.mode_sync_count);
     try std.testing.expectEqual(@as(usize, 0), app.permission_mode_preference_commit_count);
     try std.testing.expect(!app.shell.render_requests.hasReason(.footer));
 }
@@ -483,18 +764,18 @@ test "app_permission_runtime reset clears grants before syncing permission state
     var app = TestApp{ .alloc = std.testing.allocator };
     defer app.deinit();
     app.permission_engine.mode = .auto;
-    try app.permission_engine.allow(std.testing.allocator, "run_command", "/tmp/workspace::git status");
+    try app.permission_engine.allow(std.testing.allocator, "run_command", "/tmp/workspace::git status", 0);
 
-    try Runtime(TestApp).reset(&app);
+    try Runtime(TestApp).reset(&app, (&app).agent());
 
     try std.testing.expectEqual(types.PermissionMode.ask, app.permission_engine.mode);
     try std.testing.expectEqual(@as(usize, 0), app.permission_engine.grants.items.len);
-    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.worker.synced_state_mode);
-    try std.testing.expectEqual(@as(usize, 0), app.worker.synced_state_grant_count);
-    try std.testing.expectEqual(@as(usize, 1), app.worker.state_sync_count);
+    try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.agent().worker.synced_state_mode);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.synced_state_grant_count);
+    try std.testing.expectEqual(@as(usize, 1), app.agent().worker.state_sync_count);
     try std.testing.expectEqual(@as(usize, 1), app.permission_mode_preference_commit_count);
     try std.testing.expectEqual(@as(?types.PermissionMode, .ask), app.last_preference_permission_mode);
-    try std.testing.expectEqual(@as(usize, 0), app.worker.mode_sync_count);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().worker.mode_sync_count);
     try std.testing.expect(app.shell.render_requests.hasReason(.footer));
 
     const snapshot = app.permission_commit_snapshot.?;

@@ -1,13 +1,3 @@
-//! Version detection core. Events are the client's actions, and effects are
-//! the detection messages to send. Pure: no I/O, clock, allocation, or globals.
-//!
-//! The client's versions live in `Config`. A server's version lists arrive as
-//! a `Listed` mask over them, so the core never stores the server's strings.
-//! The `classify*` functions turn a server's answer into an event, and the
-//! `write*` functions build the detection messages.
-//!
-//! TLA+ model: `tests/tla/mcp/Era.tla`.
-
 const std = @import("std");
 const trace = @import("../io/trace.zig");
 const wire = @import("../protocol/wire.zig");
@@ -17,17 +7,12 @@ pub const max_preferred = 8;
 pub const State = enum { unknown, probing, initializing, modern, legacy, failed };
 
 pub const Config = struct {
-    /// Modern versions, most preferred first.
     preferred: []const []const u8 = &.{"2026-07-28"},
-    /// The 2025-era versions `initialize` may agree on, newest first. The
-    /// first is the one offered.
     legacy: []const []const u8 = &.{ "2025-11-25", "2025-06-18", "2025-03-26" },
     probe_timeout_ms: u32 = 10_000,
 };
 
-/// Which of the client's versions a server listed.
 pub const Listed = struct {
-    /// Bit i stands for `Config.preferred[i]`.
     preferred: u8 = 0,
     legacy: bool = false,
 
@@ -36,17 +21,13 @@ pub const Listed = struct {
     }
 };
 
-/// A version as the core sees it: one of the client's, by index, or another.
 pub const Version = union(enum) {
     none,
-    /// Index into `Config.legacy`.
     legacy: u8,
-    /// Index into `Config.preferred`.
     preferred: u8,
     other,
 };
 
-/// The version string for `version`, if it is one of the client's.
 pub fn versionName(config: Config, version: Version) ?[]const u8 {
     return switch (version) {
         .legacy => |i| config.legacy[i],
@@ -56,57 +37,38 @@ pub fn versionName(config: Config, version: Version) ?[]const u8 {
 }
 
 pub const Failure = enum {
-    /// The server lists no version the client supports.
     no_shared_version,
-    /// -32020 or -32021: a modern server that won't serve this client.
     rejected,
-    /// A server that answered like a modern one stopped answering.
     went_quiet,
-    /// initialize was answered with a version other than the legacy one.
     unsupported_version,
-    /// initialize was rejected, or never answered.
     initialize_failed,
 };
 
 pub const Event = union(enum) {
-    /// A new server process is running.
     process_started,
     detect_requested,
     discover_result: Listed,
-    /// The probe got -32022.
     unsupported_version: Listed,
-    /// The probe got -32020 or -32021.
     modern_rejection,
-    /// The probe got any other error, or an error without an id.
     legacy_answer,
-    /// HTTP only: the probe got 404 with -32601, from a modern server
-    /// that doesn't implement discovery. It is served with the probe's version.
     discover_not_implemented,
-    /// The probe's timer. A timer from an earlier probe changes nothing.
     probe_timer_fired: u32,
-    /// The version initialize was answered with.
     initialize_result: Version,
-    /// initialize was rejected; true when the error hints at a modern server.
     initialize_error: bool,
     initialize_timed_out,
-    /// An operation request is about to go out; `Output.meta` says what it carries.
     operation_sent,
-    /// An operation request got -32022.
     operation_version_rejected: Listed,
 };
 
 pub const Effect = union(enum) {
-    /// Send server/discover with `Config.preferred[index]`.
     send_discover: u8,
     send_initialize,
     send_initialized,
     arm_probe_timer: struct { probe: u32, after_ms: u32 },
-    /// Requests may go out, on a modern server with this version or on a legacy one.
     ready: Version,
     failed: Failure,
 };
 
-/// The version an operation request carried, for the trace.
 pub const Meta = union(enum) {
     unset,
     none,
@@ -115,7 +77,6 @@ pub const Meta = union(enum) {
 
 pub const Pending = enum { none, discover, initialize };
 
-/// The model's variables after a step, for the trace.
 pub const Projection = struct {
     version: Version,
     pending: Pending,
@@ -131,7 +92,6 @@ pub const Transition = struct {
     listed: ?Listed = null,
     result_version: ?Version = null,
     hint: ?bool = null,
-    /// The event isn't enabled in the model here, so nothing changed.
     ignored: bool = false,
     state: Projection,
 };
@@ -141,9 +101,7 @@ pub const max_effects = 2;
 pub const Output = struct {
     effect_buffer: [max_effects]Effect = undefined,
     effect_count: usize = 0,
-    /// For `operation_sent`: the version the request carries.
     meta: ?Version = null,
-    /// Null for a timer from an earlier probe, which is no model step.
     transition: ?Transition = null,
 
     pub fn effects(output: *const Output) []const Effect {
@@ -158,7 +116,6 @@ pub const Output = struct {
 };
 
 pub const StepError = error{
-    /// Operation requests wait until detection finishes.
     NotReady,
 };
 
@@ -172,7 +129,6 @@ pub const Detector = struct {
     process: u32 = 0,
     last_meta: Meta = .unset,
     modern_seen: bool = false,
-    /// Counts probes, so a timer from an earlier one is recognized.
     probe: u32 = 0,
     failure: ?Failure = null,
 
@@ -185,7 +141,6 @@ pub const Detector = struct {
         return d.state == .modern or d.state == .legacy;
     }
 
-    /// Applies one event. Resets `out` first. Errors leave the detector unchanged.
     pub fn step(d: *Detector, event: Event, out: *Output) StepError!void {
         out.* = .{};
         const from = d.state;
@@ -237,7 +192,6 @@ pub const Detector = struct {
                 }
             },
             .probe_timer_fired => |probe| {
-                // A timer from an earlier probe, or for one already answered, is no step.
                 if (probe != d.probe or d.pending != .discover) return;
                 d.legacyAnswer(out);
             },
@@ -253,9 +207,6 @@ pub const Detector = struct {
                 if (d.pending != .initialize) {
                     ignored = true;
                 } else if (hint and d.tried[0] < 2) {
-                    // A modern server that missed the probe; probe once more.
-                    // Detection always starts with the first preferred version,
-                    // so its two-probe limit allows exactly one fall forward.
                     d.modern_seen = true;
                     d.startProbe(0, out);
                 } else d.fail(.initialize_failed, out);
@@ -276,7 +227,6 @@ pub const Detector = struct {
                     ignored = true;
                 } else {
                     d.advertised = listed;
-                    // Never switch eras mid-process.
                     if (d.nextCandidate(listed)) |index| {
                         d.tried[index] += 1;
                         d.version = .{ .preferred = index };
@@ -307,9 +257,6 @@ pub const Detector = struct {
         };
     }
 
-    /// The first preferred version the server listed and hasn't been tried;
-    /// else the current version, tried once, if listed (a server that rejects
-    /// a version it lists gets one retry).
     fn nextCandidate(d: *const Detector, listed: Listed) ?u8 {
         for (0..d.config.preferred.len) |i| {
             if (listed.has(i) and d.tried[i] == 0) return @intCast(i);
@@ -337,7 +284,6 @@ pub const Detector = struct {
         out.push(.{ .arm_probe_timer = .{ .probe = d.probe, .after_ms = d.config.probe_timeout_ms } });
     }
 
-    /// Fall back to initialize.
     fn startInitialize(d: *Detector, out: *Output) void {
         d.state = .initializing;
         d.version = .{ .legacy = 0 };
@@ -345,8 +291,6 @@ pub const Detector = struct {
         out.push(.send_initialize);
     }
 
-    /// The server is legacy, unless it already answered like a modern one in
-    /// this process and didn't list the legacy version.
     fn legacyAnswer(d: *Detector, out: *Output) void {
         if (d.modern_seen and !d.advertised.legacy) d.fail(.went_quiet, out) else d.startInitialize(out);
     }
@@ -366,7 +310,6 @@ pub const Detector = struct {
     }
 };
 
-/// The client versions a JSON array of strings lists.
 pub fn listedIn(config: Config, array: []const u8) wire.DecodeError!Listed {
     var listed: Listed = .{};
     for (config.legacy) |version| listed.legacy = listed.legacy or try wire.arrayHasString(array, version);
@@ -376,19 +319,16 @@ pub fn listedIn(config: Config, array: []const u8) wire.DecodeError!Listed {
     return listed;
 }
 
-/// The versions in the `supported` list of a -32022 error's data, if any.
 fn supportedIn(config: Config, failure: wire.Failure) Listed {
     var found: [1]?[]const u8 = undefined;
     wire.objectFields(failure.data orelse return .{}, &.{"supported"}, &found) catch return .{};
     return listedIn(config, found[0] orelse return .{}) catch .{};
 }
 
-/// The event for the answer to the current probe. A result without a
-/// `supportedVersions` list isn't a DiscoverResult, so it counts as legacy,
-/// like every error that isn't a recognized modern one.
 pub fn classifyDiscover(config: Config, body: @FieldType(wire.Response, "body")) Event {
     switch (body) {
         .result => |result| {
+            if (result.kind != .complete) return .legacy_answer;
             var found: [1]?[]const u8 = undefined;
             wire.objectFields(result.raw, &.{"supportedVersions"}, &found) catch return .legacy_answer;
             return .{ .discover_result = listedIn(config, found[0] orelse return .legacy_answer) catch return .legacy_answer };
@@ -401,19 +341,12 @@ pub fn classifyDiscover(config: Config, body: @FieldType(wire.Response, "body"))
     }
 }
 
-/// The event for an HTTP answer to the current probe: its status, and the
-/// JSON-RPC message in its body, if any. A 404 with -32601 is a modern server
-/// without discovery; a body that isn't a JSON-RPC message counts as
-/// legacy.
 pub fn classifyDiscoverHttp(config: Config, status: u16, body: ?@FieldType(wire.Response, "body")) Event {
     const b = body orelse return .legacy_answer;
     if (status == 404 and b == .failure and b.failure.code == wire.code.method_not_found) return .discover_not_implemented;
     return classifyDiscover(config, b);
 }
 
-/// The event for the answer to initialize. An error hints at a modern server
-/// when it is a recognized modern error, or names a preferred version in its
-/// supported list or message.
 pub fn classifyInitialize(config: Config, body: @FieldType(wire.Response, "body")) Event {
     switch (body) {
         .result => |result| {
@@ -440,22 +373,16 @@ pub fn classifyInitialize(config: Config, body: @FieldType(wire.Response, "body"
     }
 }
 
-/// The event for -32022 in reply to an operation request.
 pub fn classifyOperationRejection(config: Config, failure: wire.Failure) ?Event {
     if (failure.code != wire.code.unsupported_protocol_version) return null;
     return .{ .operation_version_rejected = supportedIn(config, failure) };
 }
 
-/// Who the client is, for the detection messages and per-request `_meta`.
 pub const Client = struct {
     info: wire.Implementation,
-    /// A JSON object; `{}` declares no capabilities.
     capabilities: []const u8 = "{}",
 };
 
-/// The `_meta` for a request: the 2026 fields when `version` is a preferred
-/// version, only the progress token otherwise. The progress token
-/// is the request id.
 pub fn meta(config: Config, client: Client, version: Version, id: wire.RequestId) wire.Meta {
     return .{
         .progress_token = id,
@@ -475,7 +402,6 @@ pub fn writeDiscover(out: *std.Io.Writer, config: Config, client: Client, index:
     try w.end();
 }
 
-/// The newest legacy version, the client's capabilities, and who it is.
 pub fn writeInitialize(out: *std.Io.Writer, config: Config, client: Client, id: wire.RequestId) wire.EncodeError!void {
     var w: wire.Writer = try .request(out, id, "initialize", meta(config, client, .{ .legacy = 0 }, id));
     try w.field("protocolVersion");
@@ -501,9 +427,6 @@ fn versionCode(version: Version) i64 {
     };
 }
 
-/// Writes the step in `out` as one trace line for machine "era". Versions
-/// are written as codes: -1 none, 0 legacy, k for preferred version k (from
-/// 1), -2 another; a listed set is a bitmask over the preferred versions.
 pub fn writeTrace(writer: *trace.Writer, instance: []const u8, out: *const Output) std.Io.Writer.Error!void {
     const t = out.transition orelse return;
     const s = t.state;
@@ -553,32 +476,23 @@ const testing = std.testing;
 
 const test_config: Config = .{ .preferred = &.{ "2026-07-28", "2027-01-01" }, .probe_timeout_ms = 50 };
 
-/// What the server and the client have done this process, rebuilt from the
-/// core's effects. Tests offer only answers to what is pending, and check the
-/// model's invariants from the effects alone.
 const World = struct {
     processes: u32 = 0,
     pending: Pending = .none,
-    /// Armed probe timers that haven't fired, by probe number. Timers are
-    /// never cancelled, so earlier ones can still fire.
     timers: u64 = 0,
-    /// Fall forwards this process.
     forwards: u8 = 0,
     probes: [max_preferred]u8 = @splat(0),
-    /// The server answered like a modern one.
     modern_answer: bool = false,
     last_listed: Listed = .{},
     ready: ?Version = null,
     ready_era: ?State = null,
     initialized: u8 = 0,
-    /// Modern without discovery: the server hasn't listed its versions.
     unlisted: bool = false,
 };
 
 const Move = Event;
 
 fn apply(d: *Detector, w: *World, event: Event) !bool {
-    // The environment offers only answers to what is pending.
     switch (event) {
         .process_started => if (w.processes >= 2) return false,
         .discover_result, .unsupported_version, .modern_rejection, .legacy_answer, .discover_not_implemented => if (w.pending != .discover) return false,
@@ -590,7 +504,6 @@ fn apply(d: *Detector, w: *World, event: Event) !bool {
     var out: Output = .{};
     d.step(event, &out) catch |err| switch (err) {
         error.NotReady => {
-            // LegacyOrder: operation requests wait for detection.
             try testing.expect(!before.ready());
             try testing.expectEqual(before, d.*);
             return true;
@@ -616,7 +529,6 @@ fn apply(d: *Detector, w: *World, event: Event) !bool {
         .legacy_answer, .initialize_result, .initialize_error, .initialize_timed_out => w.pending = .none,
         .probe_timer_fired => |n| {
             w.timers &= ~(@as(u64, 1) << @intCast(n));
-            // Only the current probe's timer answers anything.
             if (n == before.probe and before.pending == .discover) w.pending = .none;
         },
         .operation_version_rejected => |listed| if (before.state == .modern) {
@@ -635,11 +547,9 @@ fn apply(d: *Detector, w: *World, event: Event) !bool {
             }
             w.pending = .discover;
             w.probes[i] += 1;
-            // ProbesBounded.
             try testing.expect(w.probes[i] <= 2);
         },
         .send_initialize => {
-            // NoFallbackAfterModern.
             if (w.modern_answer) try testing.expect(w.last_listed.legacy);
             w.pending = .initialize;
         },
@@ -653,11 +563,9 @@ fn apply(d: *Detector, w: *World, event: Event) !bool {
         },
         .ready => |v| {
             const era: State = if (v == .legacy) .legacy else .modern;
-            // EraSticky.
             if (w.ready_era) |e| try testing.expectEqual(e, era);
             w.ready_era = era;
             w.ready = v;
-            // ChosenSupported.
             switch (v) {
                 .preferred => |i| try testing.expect(w.last_listed.has(i) or w.unlisted),
                 .legacy => try testing.expect(event == .initialize_result and event.initialize_result == .legacy),
@@ -667,11 +575,9 @@ fn apply(d: *Detector, w: *World, event: Event) !bool {
         .failed => {},
     };
     if (d.state == .legacy) try testing.expectEqual(@as(u8, 1), w.initialized);
-    // LegacyOrder and VersionOnEveryRequest: only after detection, with the version in use.
     if (event == .operation_sent) try testing.expect(w.ready != null);
     if (event == .operation_sent) try testing.expectEqual(if (d.state == .modern) w.ready.? else Version.none, out.meta.?);
 
-    // Where the model has no choice, the core must act.
     switch (event) {
         .discover_result => |listed| if (before.pending == .discover and listed.preferred != 0) try testing.expectEqual(State.modern, d.state),
         .legacy_answer => if (before.pending == .discover and !before.modern_seen) try testing.expectEqual(State.initializing, d.state),
@@ -679,7 +585,6 @@ fn apply(d: *Detector, w: *World, event: Event) !bool {
         .probe_timer_fired => |n| if (n == before.probe and before.pending == .discover) {
             try testing.expect(d.state != .probing or d.probe != before.probe);
         } else {
-            // A timer from an earlier probe is no step at all.
             try testing.expect(out.transition == null);
             try testing.expectEqual(before, d.*);
         },
@@ -747,7 +652,6 @@ test "random long runs keep the model's invariants, and detection always ends (R
         var d: Detector = .init(test_config);
         var w: World = .{};
         for (0..random.uintLessThan(usize, 60)) |_| _ = try apply(&d, &w, moves[random.uintLessThan(usize, moves.len)]);
-        // Only the fair moves from here: probe timers fire, initialize times out.
         for (0..16) |_| {
             if (d.state != .probing and d.state != .initializing) break;
             if (d.pending == .discover) _ = try apply(&d, &w, .{ .probe_timer_fired = d.probe }) else _ = try apply(&d, &w, .initialize_timed_out);
@@ -792,7 +696,6 @@ test "initialize may agree on an older 2025 version, which the detector keeps" {
     try d.step(answer, &out);
     try testing.expectEqualSlices(Effect, &.{ .send_initialized, .{ .ready = .{ .legacy = 2 } } }, out.effects());
     try testing.expectEqualStrings("2025-03-26", versionName(d.config, d.version).?);
-    // 2025 requests carry no version in `_meta`; over HTTP it goes in the header.
     try d.step(.operation_sent, &out);
     try testing.expectEqual(Version.none, out.meta.?);
 }
@@ -805,7 +708,6 @@ test "a legacy server is found by any other error, no answer, or an error withou
         try d.step(.detect_requested, &out);
         try d.step(answer, &out);
         try testing.expectEqualSlices(Effect, &.{.send_initialize}, out.effects());
-        // A late answer to the abandoned probe changes nothing.
         try d.step(.{ .discover_result = .{ .preferred = 1 } }, &out);
         try testing.expect(out.transition.?.ignored);
         try d.step(.{ .initialize_result = .{ .preferred = 0 } }, &out);
@@ -866,6 +768,9 @@ test "classifies answers by their content" {
     const cases = [_]struct { []const u8, Event }{
         .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2027-01-01\",\"2025-11-25\"]}}", .{ .discover_result = .{ .preferred = 0b10, .legacy = true } } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}", .legacy_answer },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"supportedVersions\":[\"2025-11-25\"]}}", .{ .discover_result = .{ .legacy = true } } },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"input_required\",\"supportedVersions\":[\"2027-01-01\"]}}", .legacy_answer },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"bogus\",\"supportedVersions\":[\"2027-01-01\"]}}", .legacy_answer },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"x\",\"data\":{\"supported\":[\"2026-07-28\"]}}}", .{ .unsupported_version = .{ .preferred = 1 } } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"x\"}}", .{ .unsupported_version = .{} } },
         .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32021,\"message\":\"x\"}}", .modern_rejection },
@@ -886,6 +791,18 @@ test "classifies answers by their content" {
     for (init_cases) |case| try testing.expectEqual(case[1], classifyInitialize(test_config, (try wire.decode(case[0])).response.body));
 }
 
+test "a version the server writes with escapes is listed all the same" {
+    const cases = [_]struct { []const u8, Event }{
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"supportedVersions\":[\"2027\\u002d01\\u002d01\",\"2025\\u002d11\\u002d25\"]}}", .{ .discover_result = .{ .preferred = 0b10, .legacy = true } } },
+        .{ "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32022,\"message\":\"x\",\"data\":{\"supported\":[\"2026\\u002d07\\u002d28\"]}}}", .{ .unsupported_version = .{ .preferred = 1 } } },
+    };
+    for (cases) |case| try testing.expectEqual(case[1], classifyDiscover(test_config, (try wire.decode(case[0])).response.body));
+
+    for ([_][]const u8{ "[\"2027\\u00zz01\\u002d01\"]", "[\"2026\\u002d07\\u002d28\",\"\\ud800\"]" }) |bad| {
+        try testing.expectError(error.InvalidJson, listedIn(test_config, bad));
+    }
+}
+
 test "over HTTP, 404 with -32601 to the probe is a modern server without discovery" {
     const not_found = (try wire.decode("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32601,\"message\":\"Method not found\"}}")).response.body;
     try testing.expectEqual(Event.discover_not_implemented, classifyDiscoverHttp(test_config, 404, not_found));
@@ -897,7 +814,6 @@ test "over HTTP, 404 with -32601 to the probe is a modern server without discove
     try d.step(.detect_requested, &out);
     try d.step(.discover_not_implemented, &out);
     try testing.expectEqualSlices(Effect, &.{.{ .ready = .{ .preferred = 0 } }}, out.effects());
-    // The first request learns the real versions.
     try d.step(.{ .operation_version_rejected = .{ .preferred = 0b10 } }, &out);
     try testing.expectEqualSlices(Effect, &.{.{ .ready = .{ .preferred = 1 } }}, out.effects());
 }

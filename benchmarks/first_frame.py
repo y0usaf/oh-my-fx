@@ -1,23 +1,4 @@
 #!/usr/bin/env python3
-"""Measure interactive launch latency: keypress to first fx frame.
-
-Each run starts fx on a fresh pseudo-terminal, answers the terminal queries a
-fast emulator answers (background color, cursor position, color scheme,
-device attributes), and timestamps the output. After a fixed window it sends
-Ctrl+D and records exit latency plus the process's CPU time and peak RSS.
-
-Binaries are interleaved round-robin, after unrecorded warmup launches, so
-every candidate sees the same machine load. Results depend on the profile and
-working directory in use: by default fx runs with the caller's environment and
-HOME, which is what users feel. Pass --isolated-home for a reproducible empty
-profile. Auto-upgrade is disabled, and a binary that changes on disk during
-the run invalidates the results.
-
-Usage:
-  python3 benchmarks/first_frame.py                              # ./zig-out/bin/fx, 30 runs
-  python3 benchmarks/first_frame.py --binary /tmp/fx-base --binary ./zig-out/bin/fx
-  python3 benchmarks/first_frame.py --isolated-home --cwd /tmp --runs 50 --json out.json
-"""
 
 import argparse
 import fcntl
@@ -27,6 +8,7 @@ import math
 import os
 import re
 import select
+import signal
 import struct
 import subprocess
 import sys
@@ -35,8 +17,8 @@ import termios
 import time
 
 DEFAULT_MARKER = "Run /help"
+EOF_EXIT_TIMEOUT_S = 10.0
 
-# (pattern, reply). A None reply answers DECRQM for the captured mode.
 QUERY_REPLIES = [
     (re.compile(rb"\x1b\]11;\?(?:\x1b\\|\x07)"), b"\x1b]11;rgb:1d1d/1f1f/2121\x1b\\"),
     (re.compile(rb"\x1b\]10;\?(?:\x1b\\|\x07)"), b"\x1b]10;rgb:e5e5/e5e5/e5e5\x1b\\"),
@@ -51,11 +33,6 @@ QUERY_REPLIES = [
 
 
 def query_replies(chunk, background_reply=True):
-    """Return the bytes a responsive terminal would send back for `chunk`.
-
-    Without `background_reply`, act like a terminal that ignores the OSC 11
-    background color query but answers everything else.
-    """
     out = b""
     for pattern, reply in QUERY_REPLIES if background_reply else QUERY_REPLIES[1:]:
         for match in pattern.finditer(chunk):
@@ -64,14 +41,23 @@ def query_replies(chunk, background_reply=True):
 
 
 def percentile(values, p):
-    """Nearest-rank percentile; None for an empty sample."""
     if not values:
         return None
     ordered = sorted(values)
     return ordered[max(1, math.ceil(p / 100 * len(ordered))) - 1]
 
 
-def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=True):
+def kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
+
+
+def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=True, eof_timeout_s=EOF_EXIT_TIMEOUT_S):
     master, slave = os.openpty()
     fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", rows, cols, 0, 0))
 
@@ -110,11 +96,13 @@ def run_once(binary, cwd, env, window_s, marker, rows, cols, background_reply=Tr
                     first_frame = stamp
         pid, status, rusage = os.wait4(proc.pid, os.WNOHANG)
         if pid:
+            proc.returncode = os.waitstatus_to_exitcode(status)
             exited = time.perf_counter()
             break
-        if eof_sent is not None and time.perf_counter() - eof_sent > 10:
-            proc.kill()
+        if eof_sent is not None and time.perf_counter() - eof_sent > eof_timeout_s:
+            kill_process_group(proc)
             _, status, rusage = os.wait4(proc.pid, 0)
+            proc.returncode = -signal.SIGKILL
             exited = time.perf_counter()
             status = -9
             break
@@ -214,7 +202,6 @@ def main():
 
     env = dict(os.environ)
     env.pop("TMUX", None)
-    # fx updates its own executable in place; a measured binary must not change.
     env.setdefault("FX_AUTO_UPGRADE", "0")
     env.setdefault("TERM_PROGRAM", "ghostty")
     env["TERM"] = "xterm-256color"

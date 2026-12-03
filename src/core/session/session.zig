@@ -1,6 +1,10 @@
 const std = @import("std");
+const agent_frame = @import("../shared/agent_frame.zig");
+const recovery_prompt = @import("../shared/recovery_prompt.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const kernel_agent = @import("../agent/runtime/agent.zig");
+const cache_warmer = @import("../agent/runtime/cache_warmer.zig");
+const host_target = @import("../hosts/target.zig");
 const core_types = @import("../shared/types.zig");
 const history_range = @import("../shared/history_range.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -8,13 +12,15 @@ const io_mod = @import("../shared/io.zig");
 const message = @import("../shared/message.zig");
 const language_script = @import("../shared/language_script.zig");
 const tool_result_errors = @import("../tooling/tool_result_errors.zig");
+const toolbox = @import("../tooling/toolbox.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const compactor = @import("../compactor/compactor.zig");
+const model_provider = @import("../config/model_provider.zig");
+const served_model = @import("../config/served_model.zig");
 const web_fetch_artifacts = @import("web_fetch_artifacts.zig");
 const command_replay_store = @import("command_replay_store.zig");
 const session_child_store = @import("session_child_store.zig");
-const command_contract = @import("../execution/command_contract.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -25,18 +31,25 @@ const compact_recent_messages_note = "Recent conversation turns are preserved ve
 const compact_direct_resume_instruction = "Continue the conversation from where it left off without asking the user to repeat context. Resume directly.";
 
 pub const interrupted_turn_notice: core_types.SemanticNotice = .{
-    .topic = "system",
+    .topic = "",
     .tone = .cancelled,
-    .body = "cancelled",
+    .body = "Cancelled",
 };
 
 pub const failed_turn_notice: core_types.SemanticNotice = .{
-    .topic = "system",
+    .topic = "",
     .tone = .@"error",
-    .body = "failed",
+    .body = "Failed",
+};
+
+pub const stopped_turn_notice: core_types.SemanticNotice = .{
+    .topic = "",
+    .tone = .warning,
+    .body = "fx stopped before this turn finished",
 };
 
 pub fn interruptedTurnNotice(entry: InterruptedHistoryTurn) core_types.SemanticNotice {
+    if (entry.stopped_by_exit) return stopped_turn_notice;
     return switch (entry.terminal_reason) {
         .cancelled => interrupted_turn_notice,
         .failed => failed_turn_notice,
@@ -49,6 +62,83 @@ pub const interrupted_turn_context =
     "Do not continue this request unless the user explicitly asks to continue.\n" ++
     "</turn_aborted>";
 
+pub const resumed_request_prompt =
+    "<session_resumed>\n" ++
+    "fx stopped before the previous turn finished, because it crashed or its window was closed. " ++
+    "A tool that was running may have partly run. Check what finished, rerun only what is safe to repeat, " ++
+    "and continue the previous request.\n" ++
+    "</session_resumed>";
+
+pub const resumed_request_note_no_tool =
+    "<session_resumed>\n" ++
+    "fx stopped before it answered the message above, because it crashed or its window was closed. " ++
+    "Nothing ran. Answer that message now.\n" ++
+    "</session_resumed>";
+
+fn ranNothing(entry: core_types.InterruptedHistoryTurn) bool {
+    return entry.tool_call == null and entry.completed_tool_names.len == 0 and entry.execution.tool_steps.len == 0;
+}
+
+pub fn withoutSupersededResumes(history: []const HistoryTurn) []const HistoryTurn {
+    var end = history.len;
+    while (end > 0) : (end -= 1) {
+        switch (history[end - 1]) {
+            .interrupted => |entry| if (ranNothing(entry) and std.mem.eql(u8, entry.user.text, resumed_request_prompt)) continue,
+            else => {},
+        }
+        break;
+    }
+    return history[0..end];
+}
+
+pub fn isResumePrompt(text: []const u8) bool {
+    return std.mem.eql(u8, text, resumed_request_prompt);
+}
+
+fn isResumeTurn(turn: HistoryTurn) bool {
+    const text = switch (turn) {
+        .assistant => |entry| entry.user.text,
+        .interrupted => |entry| entry.user.text,
+        .compacted_summary => return false,
+    };
+    return isResumePrompt(text);
+}
+
+pub fn isSupersededResume(history: []const HistoryTurn, index: usize) bool {
+    if (index + 1 >= history.len) return false;
+    return switch (history[index]) {
+        .interrupted => |entry| ranNothing(entry) and isResumeTurn(history[index]) and isResumeTurn(history[index + 1]),
+        else => false,
+    };
+}
+
+fn isResumedLater(history: []const HistoryTurn, index: usize) bool {
+    if (history[index] != .interrupted) return false;
+    var next = index + 1;
+    while (next < history.len and isSupersededResume(history, next)) next += 1;
+    return next < history.len and isResumeTurn(history[next]);
+}
+
+pub fn resumedRequestNote(history: []const HistoryTurn) []const u8 {
+    if (history.len == 0) return resumed_request_note_no_tool;
+    return switch (history[history.len - 1]) {
+        .interrupted => |entry| if (ranNothing(entry)) resumed_request_note_no_tool else resumed_request_prompt,
+        else => resumed_request_note_no_tool,
+    };
+}
+
+pub const resumed_request_notice: core_types.SemanticNotice = .{
+    .topic = "session",
+    .tone = .neutral,
+    .body = "Resuming the interrupted request",
+};
+
+pub const continued_turn_notice: core_types.SemanticNotice = .{
+    .topic = "update",
+    .tone = .neutral,
+    .body = "continuing the turn after the update",
+};
+
 pub fn projectSnapshotLocator(buffer: []u8, path: []const u8) ![]const u8 {
     if (!std.Io.Dir.path.isAbsolute(path)) return path;
     return std.mem.print(buffer, "images/{s}", .{std.Io.Dir.path.basename(path)});
@@ -57,19 +147,12 @@ pub fn projectSnapshotLocator(buffer: []u8, path: []const u8) ![]const u8 {
 pub const interrupted_before_completion_output = "The previous response ended before completion.";
 pub const aborted_tool_output = "aborted by user";
 
-/// Conversation language tag stored in session records.
 pub const ConversationLanguage = core_types.ConversationLanguage;
-/// Image attachment metadata stored on user turns.
 pub const ImageAttachment = core_types.ImageAttachment;
-/// User-side text and image attachments for a stored history turn.
 pub const UserTurn = core_types.UserTurn;
-/// Gateway tool call metadata stored when an interrupted turn is cancelled during a tool call.
 pub const ToolCall = core_types.ToolCall;
-/// Stored assistant response paired with the user turn that produced it.
 pub const AssistantHistoryTurn = core_types.AssistantHistoryTurn;
-/// Stored background command metadata paired with the user turn that produced it.
 pub const CancelledCommandPresentation = core_types.CancelledCommandPresentation;
-/// Stored interrupted turn marker, optionally paired with the active tool call.
 pub const InterruptedHistoryTurn = core_types.InterruptedHistoryTurn;
 pub const InterruptedTerminalReason = core_types.InterruptedTerminalReason;
 
@@ -102,9 +185,7 @@ fn formatInterruptedToolOutput(
     };
 }
 
-/// Stored compacted context summary produced by core history compaction.
 pub const CompactedSummaryHistoryTurn = core_types.CompactedSummaryHistoryTurn;
-/// One persisted session history record.
 pub const HistoryTurn = core_types.HistoryTurn;
 pub const freeUserTurn = core_types.freeUserTurn;
 pub const dupeUserTurn = core_types.dupeUserTurn;
@@ -138,7 +219,6 @@ pub fn historyTurnWorkId(turn: HistoryTurn) ?[]const u8 {
     };
 }
 
-/// Purely decides how authoritative event provenance relates to one turn.
 pub fn decideWorkIdAssociation(
     turn: HistoryTurn,
     event_work_id: ?[]const u8,
@@ -160,7 +240,6 @@ pub fn decideWorkIdAssociation(
     return .copy_event;
 }
 
-/// Installs a separately owned work ID after pure association succeeds.
 pub fn copyWorkIdToTurn(
     alloc: Allocator,
     turn: *HistoryTurn,
@@ -189,9 +268,6 @@ pub const freeExecutionMemory = core_types.freeExecutionMemory;
 pub const freeToolCallSlice = core_types.freeToolCallSlice;
 pub const freePersistedToolResults = core_types.freePersistedToolResults;
 
-/// Builds a sorted, independently owned attachment catalog from complete
-/// canonical history plus current-turn images. The caller frees the returned
-/// slice with `core_types.freeImageAttachmentSlice` using the same allocator.
 pub fn collect_image_catalog(
     alloc: Allocator,
     canonical_history: []const HistoryTurn,
@@ -220,12 +296,12 @@ pub fn collect_image_catalog(
 
     for (canonical_history) |turn| {
         for (images_for_history_turn(turn)) |attachment| {
-            catalog[copied] = try dupeImageAttachment(alloc, attachment);
+            catalog[copied] = try core_types.dupeImageAttachment(alloc, attachment);
             copied += 1;
         }
     }
     for (current_images) |attachment| {
-        catalog[copied] = try dupeImageAttachment(alloc, attachment);
+        catalog[copied] = try core_types.dupeImageAttachment(alloc, attachment);
         copied += 1;
     }
 
@@ -240,9 +316,6 @@ pub fn collect_image_catalog(
     return catalog;
 }
 
-/// Returns a new owned catalog containing any image authority introduced by a
-/// completed history turn. Existing IDs must either match exactly or the
-/// queued catalog is rejected as stale.
 pub fn merge_image_catalog_history_turn(
     alloc: Allocator,
     catalog: []const ImageAttachment,
@@ -278,12 +351,12 @@ pub fn merge_image_catalog_history_turn(
         core_types.freeImageAttachment(alloc, attachment);
     };
     for (catalog) |attachment| {
-        merged[copied] = try dupeImageAttachment(alloc, attachment);
+        merged[copied] = try core_types.dupeImageAttachment(alloc, attachment);
         copied += 1;
     }
     for (additions) |attachment| {
         if (image_attachment_for_id(catalog, attachment.id) != null) continue;
-        merged[copied] = try dupeImageAttachment(alloc, attachment);
+        merged[copied] = try core_types.dupeImageAttachment(alloc, attachment);
         copied += 1;
     }
     sort_utils.sort(ImageAttachment, merged, {}, image_id_less_than);
@@ -342,14 +415,6 @@ fn mutable_images_for_history_turn(turn: *HistoryTurn) []ImageAttachment {
         .compacted_summary => &.{},
         .assistant => |*entry| entry.user.images,
         .interrupted => |*entry| entry.user.images,
-    };
-}
-
-fn mutable_images_slice_for_history_turn(turn: *HistoryTurn) ?*[]ImageAttachment {
-    return switch (turn.*) {
-        .compacted_summary => null,
-        .assistant => |*entry| &entry.user.images,
-        .interrupted => |*entry| &entry.user.images,
     };
 }
 
@@ -498,9 +563,6 @@ fn mutable_user_for_history_turn(turn: *HistoryTurn) ?*UserTurn {
     };
 }
 
-/// Repairs image IDs omitted by the legacy session deep-copy path. This is
-/// only for allocator-owned history loaded from durable storage. Rebuilt text
-/// remains owned by its history turn. Returns whether any attachment changed.
 pub fn repair_legacy_zero_image_ids(
     alloc: Allocator,
     history: []HistoryTurn,
@@ -553,160 +615,6 @@ pub fn repair_legacy_zero_image_ids(
     return true;
 }
 
-pub fn repair_legacy_image_snapshots(
-    alloc: Allocator,
-    history: []HistoryTurn,
-    snapshot_dir: []const u8,
-) Allocator.Error!bool {
-    const snapshot_dir_existed = snapshot_directory_exists(snapshot_dir);
-    const candidate = try alloc.alloc(HistoryTurn, history.len);
-    var copied: usize = 0;
-    errdefer {
-        for (candidate[0..copied]) |turn| freeHistoryTurn(alloc, turn);
-        alloc.free(candidate);
-    }
-    while (copied < history.len) : (copied += 1) {
-        candidate[copied] = try dupeHistoryTurn(alloc, history[copied]);
-    }
-
-    const changed = repair_legacy_image_snapshots_in_place(
-        alloc,
-        candidate,
-        snapshot_dir,
-    ) catch |err| {
-        cleanup_candidate_snapshot_files(candidate, history);
-        if (!snapshot_dir_existed) remove_empty_snapshot_directory(snapshot_dir);
-        return err;
-    };
-    if (!changed) {
-        freeHistoryTurnSlice(alloc, candidate);
-        return false;
-    }
-
-    for (history, candidate) |*current, *replacement| {
-        std.mem.swap(HistoryTurn, current, replacement);
-    }
-    freeHistoryTurnSlice(alloc, candidate);
-    return true;
-}
-
-pub fn repair_legacy_images_transactionally(
-    alloc: Allocator,
-    history: []HistoryTurn,
-    snapshot_dir: []const u8,
-) (Allocator.Error || error{ImageIdOverflow})!bool {
-    const candidate = try alloc.alloc(HistoryTurn, history.len);
-    var copied: usize = 0;
-    errdefer {
-        for (candidate[0..copied]) |turn| freeHistoryTurn(alloc, turn);
-        alloc.free(candidate);
-    }
-    while (copied < history.len) : (copied += 1) {
-        candidate[copied] = try dupeHistoryTurn(alloc, history[copied]);
-    }
-
-    const ids_changed = try repair_legacy_zero_image_ids(alloc, candidate);
-    const snapshots_changed = try repair_legacy_image_snapshots(
-        alloc,
-        candidate,
-        snapshot_dir,
-    );
-    if (!ids_changed and !snapshots_changed) {
-        freeHistoryTurnSlice(alloc, candidate);
-        return false;
-    }
-
-    for (history, candidate) |*current, *replacement| {
-        std.mem.swap(HistoryTurn, current, replacement);
-    }
-    freeHistoryTurnSlice(alloc, candidate);
-    return true;
-}
-
-fn snapshot_directory_exists(path: []const u8) bool {
-    var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), path, .{}) catch return false;
-    dir.close(io_mod.getIo());
-    return true;
-}
-
-fn remove_empty_snapshot_directory(path: []const u8) void {
-    std.Io.Dir.deleteDirAbsolute(io_mod.getIo(), path) catch |err| switch (err) {
-        error.FileNotFound => {},
-        else => debug_trace.logf(
-            "session",
-            "event=legacy_snapshot_directory_cleanup_failed err={s}",
-            .{@errorName(err)},
-        ),
-    };
-}
-
-fn repair_legacy_image_snapshots_in_place(
-    alloc: Allocator,
-    history: []HistoryTurn,
-    snapshot_dir: []const u8,
-) Allocator.Error!bool {
-    var changed = false;
-    for (history) |*turn| {
-        const images_ptr = mutable_images_slice_for_history_turn(turn) orelse continue;
-        if (images_ptr.*.len == 0) continue;
-
-        var drop_indexes: std.ArrayList(usize) = .empty;
-        defer drop_indexes.deinit(alloc);
-        for (images_ptr.*, 0..) |*image, image_index| {
-            if (image.snapshot_path != null and image.snapshot_sha256 != null) continue;
-            image_attachments.captureImageSnapshot(alloc, image, snapshot_dir) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => {
-                    debug_trace.logf(
-                        "session",
-                        "legacy image snapshot unavailable id={d} err={s}",
-                        .{ image.id, @errorName(err) },
-                    );
-                    try drop_indexes.append(alloc, image_index);
-                    continue;
-                },
-            };
-            changed = true;
-        }
-        if (drop_indexes.items.len == 0) continue;
-
-        const retained_len = images_ptr.*.len - drop_indexes.items.len;
-        var retained: []ImageAttachment = if (retained_len > 0)
-            try alloc.alloc(ImageAttachment, retained_len)
-        else
-            &.{};
-        var retained_index: usize = 0;
-        var drop_cursor: usize = 0;
-        for (images_ptr.*, 0..) |image, image_index| {
-            const drop = drop_cursor < drop_indexes.items.len and
-                drop_indexes.items[drop_cursor] == image_index;
-            if (drop) {
-                core_types.freeImageAttachment(alloc, image);
-                drop_cursor += 1;
-                continue;
-            }
-            retained[retained_index] = image;
-            retained_index += 1;
-        }
-        alloc.free(images_ptr.*);
-        images_ptr.* = retained;
-        changed = true;
-    }
-    return changed;
-}
-
-fn cleanup_candidate_snapshot_files(
-    candidate: []const HistoryTurn,
-    original: []const HistoryTurn,
-) void {
-    for (candidate, original) |candidate_turn, original_turn| {
-        image_attachments.deleteUnreferencedImageSnapshots(
-            images_for_history_turn(candidate_turn),
-            images_for_history_turn(original_turn),
-        );
-    }
-}
-
 fn make_owned_legacy_image_turn(
     alloc: Allocator,
     text: []const u8,
@@ -722,139 +630,14 @@ fn make_owned_legacy_image_turn(
     return turn;
 }
 
-fn sessionTestSnapshotDir(alloc: Allocator, tmp: *std.testing.TmpDir) ![]u8 {
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    return std.Io.Dir.path.join(alloc, &.{ root, "snapshots" });
-}
-
-fn writeSessionTestImage(
-    alloc: Allocator,
-    tmp: *std.testing.TmpDir,
-    name: []const u8,
-    data: []const u8,
-) ![]u8 {
-    {
-        var file = try tmp.dir.createFile(std.testing.io, name, .{ .truncate = true });
-        defer file.close(std.testing.io);
-        try file.writeStreamingAll(std.testing.io, data);
-    }
-    return io_mod.dirRealpathAlloc(alloc, tmp.dir, name);
-}
-
-test "legacy image snapshot repair captures available path once" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const image_a = "\x89PNG\r\n\x1a\nlegacy-a";
-    const image_b = "\x89PNG\r\n\x1a\nlegacy-b";
-    const path = try writeSessionTestImage(alloc, &tmp, "legacy.png", image_a);
-    defer alloc.free(path);
-    const snapshot_dir = try sessionTestSnapshotDir(alloc, &tmp);
-    defer alloc.free(snapshot_dir);
-    var turn = try make_owned_legacy_image_turn(alloc, "legacy [Image #1]", "answer", path);
-    var turn_owned = true;
-    errdefer if (turn_owned) freeHistoryTurn(alloc, turn);
-    turn.assistant.user.images[0].id = 1;
-    var history = [_]HistoryTurn{turn};
-    defer freeHistoryTurn(alloc, history[0]);
-    turn_owned = false;
-
-    try std.testing.expect(try repair_legacy_image_snapshots(alloc, &history, snapshot_dir));
-    try std.testing.expect(history[0].assistant.user.images[0].snapshot_path != null);
-    try std.testing.expect(history[0].assistant.user.images[0].snapshot_sha256 != null);
-    const replaced_path = try writeSessionTestImage(alloc, &tmp, "legacy.png", image_b);
-    defer alloc.free(replaced_path);
-
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-    try image_attachments.writeImageFilePartJson(alloc, &out.writer, history[0].assistant.user.images[0]);
-    var expected_buf: [128]u8 = undefined;
-    const expected = std.base64.standard.Encoder.encode(&expected_buf, image_a);
-    var unexpected_buf: [128]u8 = undefined;
-    const unexpected = std.base64.standard.Encoder.encode(&unexpected_buf, image_b);
-    try std.testing.expect(std.mem.find(u8, out.written(), expected) != null);
-    try std.testing.expect(std.mem.find(u8, out.written(), unexpected) == null);
-}
-
-test "legacy image snapshot repair drops unavailable path-only images" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(root);
-    const missing_path = try std.Io.Dir.path.join(alloc, &.{ root, "missing.png" });
-    defer alloc.free(missing_path);
-    const snapshot_dir = try sessionTestSnapshotDir(alloc, &tmp);
-    defer alloc.free(snapshot_dir);
-    var turn = try make_owned_legacy_image_turn(alloc, "legacy [Image #1]", "answer", missing_path);
-    var turn_owned = true;
-    errdefer if (turn_owned) freeHistoryTurn(alloc, turn);
-    turn.assistant.user.images[0].id = 1;
-    var history = [_]HistoryTurn{turn};
-    defer freeHistoryTurn(alloc, history[0]);
-    turn_owned = false;
-
-    try std.testing.expect(try repair_legacy_image_snapshots(alloc, &history, snapshot_dir));
-    try std.testing.expectEqual(@as(usize, 0), history[0].assistant.user.images.len);
-}
-
-test "legacy image snapshot repair propagates OOM without changing memory or disk" {
-    const alloc = testing_allocator.no_resize;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const image_bytes = "\x89PNG\r\n\x1a\nlegacy-oom";
-    const path = try writeSessionTestImage(alloc, &tmp, "legacy-oom.png", image_bytes);
-    defer alloc.free(path);
-    var reached_success = false;
-    for (0..256) |fail_index| {
-        var name_buf: [64]u8 = undefined;
-        const snapshot_name = try std.mem.print(
-            &name_buf,
-            "snapshots-{d}",
-            .{fail_index},
-        );
-        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(root);
-        const snapshot_dir = try std.Io.Dir.path.join(alloc, &.{ root, snapshot_name });
-        defer alloc.free(snapshot_dir);
-        const turn = try make_owned_legacy_image_turn(
-            alloc,
-            "legacy [Image #1]",
-            "answer",
-            path,
-        );
-        var history = [_]HistoryTurn{turn};
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
-
-        if (repair_legacy_images_transactionally(
-            failing.allocator(),
-            &history,
-            snapshot_dir,
-        )) |changed| {
-            try std.testing.expect(changed);
-            try std.testing.expect(!failing.has_induced_failure);
-            freeHistoryTurn(failing.allocator(), history[0]);
-            reached_success = true;
-            break;
-        } else |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expect(failing.has_induced_failure);
-            try std.testing.expectEqualStrings("legacy [Image #1]", history[0].assistant.user.text);
-            try std.testing.expectEqual(@as(usize, 1), history[0].assistant.user.images.len);
-            const image = history[0].assistant.user.images[0];
-            try std.testing.expectEqual(@as(usize, 0), image.id);
-            try std.testing.expectEqualStrings(path, image.path);
-            try std.testing.expect(image.snapshot_path == null);
-            try std.testing.expect(image.snapshot_sha256 == null);
-            try std.testing.expectError(
-                error.FileNotFound,
-                std.Io.Dir.openDirAbsolute(std.testing.io, snapshot_dir, .{ .iterate = true }),
-            );
-            freeHistoryTurn(alloc, history[0]);
-        }
-    }
-    try std.testing.expect(reached_success);
+test "a turn fx stopped by crashing or closing reads as stopped, not failed or cancelled" {
+    const stopped: InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") }, .terminal_reason = .failed, .stopped_by_exit = true };
+    try std.testing.expectEqualStrings("fx stopped before this turn finished", interruptedTurnNotice(stopped).body);
+    try std.testing.expectEqual(core_types.NoticeTone.warning, interruptedTurnNotice(stopped).tone);
+    const cancelled: InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") }, .terminal_reason = .cancelled };
+    try std.testing.expectEqualStrings("Cancelled", interruptedTurnNotice(cancelled).body);
+    const failed: InterruptedHistoryTurn = .{ .user = .{ .text = @constCast("go") }, .terminal_reason = .failed };
+    try std.testing.expectEqualStrings("Failed", interruptedTurnNotice(failed).body);
 }
 
 test "legacy image repair rewrites repeated per-turn ordinals to stable session ids" {
@@ -1055,7 +838,6 @@ test "legacy image repair leaves history unchanged when text reconstruction runs
     second_text_owned = false;
     third_text_owned = false;
 
-    // Metadata and the first rebuilt turn succeed; the second rebuild fails.
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 2 });
     try std.testing.expectError(
         error.OutOfMemory,
@@ -1468,7 +1250,6 @@ pub fn repairPersistedToolArguments(
         const result = try persistedResultForMalformedCall(calls, results, call.*);
         const integrity = call.argument_integrity;
         if (integrity == .non_object_json) {
-            // Repair replay input without changing what the stored result says happened.
             if (call.provider_result != null or result.provider_native) {
                 call.provenance = .provider_executed;
                 call.argument_integrity = .valid;
@@ -1567,9 +1348,6 @@ pub const WebFetchArtifactState = union(enum) {
 const shell_id_key_raw = "\"session_id\":\"shell-";
 const shell_id_key_escaped = "\\\"session_id\\\":\\\"shell-";
 
-/// Collect every shell execution id referenced by restored history turns into
-/// `out` (deduplicated; slices borrow from the turns, so history must outlive
-/// the list). Matches both raw and JSON-escaped tool result envelopes.
 fn collectReferencedShellIds(
     alloc: Allocator,
     history: []const HistoryTurn,
@@ -1616,10 +1394,9 @@ fn collectShellIdsFromExecution(
     }
 }
 
-/// True when restored history references shell execution handles that `exec`
-/// does not own. Registry membership, not the resume event, decides staleness:
-/// in-process resumes share the registry with executions started by this
-/// process, so those handles stay valid and stay quiet.
+pub const stale_shell_handles_note =
+    "Runtime context: fx restarted since this session was last active, so earlier shell session_id handles no longer exist; stopping or interacting with them fails with ExecutionNotFound. Their processes are normally terminated when fx exits but can survive an unclean exit, so check for a survivor before starting a duplicate. Otherwise start fresh shell sessions instead of reusing earlier handles.";
+
 pub fn detectStaleShellHandles(
     alloc: Allocator,
     history: []const HistoryTurn,
@@ -1646,8 +1423,6 @@ fn collectShellIdsWithKey(alloc: Allocator, text: []const u8, key: []const u8, o
         from = at + key.len;
         const id_start = at + key.len - "shell-".len;
         var id_end = id_start + "shell-".len;
-        // Counter ids are digits; interactive terminal ids are base64url. Both
-        // share the charset checked by validHistoricalSessionId.
         while (id_end < text.len) : (id_end += 1) {
             const byte = text[id_end];
             if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') break;
@@ -1662,6 +1437,7 @@ fn collectShellIdsWithKey(alloc: Allocator, text: []const u8, key: []const u8, o
 
 pub const SessionRuntime = struct {
     agent: kernel_agent.Agent = .{},
+    cache_warmer: ?*cache_warmer.Warmer = null,
     context_notice_hashes: std.AutoHashMapUnmanaged(u64, void) = .empty,
     context_notice_lock: std.Io.Mutex = .init,
     web_fetch_artifacts: WebFetchArtifactState = .none,
@@ -1669,22 +1445,14 @@ pub const SessionRuntime = struct {
     conversation_language: ConversationLanguage = ConversationLanguage.default(),
     permission_state_lock: std.Io.Mutex = .init,
     permission_state: session_permission_state.State = .{},
-    /// Count limit for owned model-context snapshots; canonical history is not truncated.
     max_history_turns: usize,
-    /// In-memory boundary for handle-free history loaded without writer
-    /// provenance. It is never persisted; accepted checkpoints move the model
-    /// window beyond it.
     unversioned_history_len: usize = 0,
-    /// True when restored history references shell execution handles that this
-    /// process does not own. Resume seams set it once after restore, before the
-    /// first agent turn of the resumed session, so no lock is required.
     has_stale_shell_handles: bool = false,
 
     pub fn init(max_history_turns: usize) SessionRuntime {
         return .{ .max_history_turns = max_history_turns };
     }
 
-    /// `init` in place, for a runtime too large to build on the stack.
     pub fn initInto(self: *SessionRuntime, max_history_turns: usize) void {
         const session_runtime_info = @typeInfo(SessionRuntime).@"struct";
         inline for (session_runtime_info.field_names, session_runtime_info.field_types, session_runtime_info.field_attrs) |field_name, field_type, field_attrs| {
@@ -1695,10 +1463,44 @@ pub const SessionRuntime = struct {
     }
 
     pub fn deinit(self: *SessionRuntime, alloc: Allocator) void {
+        self.closeCacheWarmer();
         self.clearWebFetchArtifacts();
         self.permission_state.deinit(alloc);
         self.agent.deinit(alloc);
         self.context_notice_hashes.deinit(alloc);
+    }
+
+    pub fn takeStaleShellHandles(self: *SessionRuntime) bool {
+        defer self.has_stale_shell_handles = false;
+        return self.has_stale_shell_handles;
+    }
+
+    pub fn returnStaleShellHandles(self: *SessionRuntime, turn_id: u64) void {
+        self.has_stale_shell_handles = true;
+        debug_trace.logf("session", "stale shell handles note returned from dropped prompt turn_id={d}", .{turn_id});
+    }
+
+    pub fn cacheWarmer(self: *SessionRuntime) ?*cache_warmer.Warmer {
+        if (comptime host_target.is_wasm) return null;
+        if (self.cache_warmer == null) {
+            self.cache_warmer = cache_warmer.Warmer.create() catch |err| {
+                debug_trace.logf("cache_warming", "event=unavailable err={s}", .{@errorName(err)});
+                return null;
+            };
+        }
+        return self.cache_warmer;
+    }
+
+    pub fn closeCacheWarmer(self: *SessionRuntime) void {
+        if (comptime host_target.is_wasm) return;
+        const warmer = self.cache_warmer orelse return;
+        self.cache_warmer = null;
+        warmer.destroy();
+    }
+
+    fn disarmCacheWarming(self: *SessionRuntime, why: []const u8) void {
+        if (comptime host_target.is_wasm) return;
+        if (self.cache_warmer) |warmer| warmer.disarm(why);
     }
 
     pub fn reset(self: *SessionRuntime, alloc: Allocator) void {
@@ -1726,6 +1528,27 @@ pub const SessionRuntime = struct {
             0
         else
             self.agent.history.items.len;
+        try self.claimSavedServedModelNotices(alloc, history);
+    }
+
+    fn claimSavedServedModelNotices(self: *SessionRuntime, alloc: Allocator, history: []const HistoryTurn) !void {
+        for (history) |turn| switch (turn) {
+            .assistant => |entry| try self.claimServedModelNotices(alloc, entry.execution, entry.saved_execution),
+            .interrupted => |entry| try self.claimServedModelNotices(alloc, entry.execution, entry.saved_execution),
+            .compacted_summary => {},
+        };
+    }
+
+    fn claimServedModelNotices(self: *SessionRuntime, alloc: Allocator, execution: core_types.ExecutionMemory, saved: ?core_types.ExecutionMemory) !void {
+        for (execution.model_calls) |call| try self.claimServedModelNotice(alloc, call);
+        if (saved) |whole| for (whole.model_calls) |call| try self.claimServedModelNotice(alloc, call);
+    }
+
+    fn claimServedModelNotice(self: *SessionRuntime, alloc: Allocator, call: core_types.ModelCallRecord) !void {
+        const served = call.served_model orelse return;
+        const text = try served_model.notice(alloc, call.model, served);
+        defer alloc.free(text);
+        _ = try self.claimContextNotice(alloc, text);
     }
 
     pub fn restoreWithPermissionState(
@@ -1798,17 +1621,6 @@ pub const SessionRuntime = struct {
         self.permission_state.deinit(alloc);
     }
 
-    pub fn configureWebFetchArtifacts(self: *SessionRuntime, alloc: Allocator, session_dir: []const u8) void {
-        self.clearWebFetchArtifacts();
-        const store = web_fetch_artifacts.Store.init(alloc, session_dir) catch |err| {
-            self.web_fetch_artifacts = .{ .unavailable = err };
-            return;
-        };
-        self.web_fetch_artifacts = .{ .store = store };
-    }
-
-    /// As `configureWebFetchArtifacts`, for a v2 session, whose downloads
-    /// are its blobs (D44, D49).
     pub fn configureWebFetchArtifactBlobs(
         self: *SessionRuntime,
         alloc: Allocator,
@@ -1831,9 +1643,6 @@ pub const SessionRuntime = struct {
         self.web_fetch_artifacts = .none;
     }
 
-    /// Returns true once for each distinct source-limit notice in this live
-    /// session. Size and limit are part of the rendered notice, so either
-    /// changing makes the updated condition visible again.
     pub fn claimContextNotice(self: *SessionRuntime, alloc: Allocator, notice: []const u8) !bool {
         self.context_notice_lock.lockUncancelable(io_mod.getIo());
         defer self.context_notice_lock.unlock(io_mod.getIo());
@@ -1864,9 +1673,34 @@ pub const SessionRuntime = struct {
         };
     }
 
+    pub const TakenTurn = struct {
+        turn: HistoryTurn,
+        unversioned: bool,
+    };
+
     pub fn clearHistory(self: *SessionRuntime, alloc: Allocator) void {
+        self.disarmCacheWarming("history_cleared");
         self.agent.clearHistory(alloc);
         self.unversioned_history_len = 0;
+    }
+
+    pub fn takeNewestTurn(self: *SessionRuntime) ?TakenTurn {
+        const turn = self.agent.history.pop() orelse return null;
+        const len = self.agent.history.items.len;
+        const unversioned = self.unversioned_history_len > len;
+        self.unversioned_history_len = @min(self.unversioned_history_len, len);
+        self.disarmCacheWarming("history_turn_taken");
+        return .{ .turn = turn, .unversioned = unversioned };
+    }
+
+    pub fn returnNewestTurn(self: *SessionRuntime, taken: TakenTurn) void {
+        self.agent.history.appendAssumeCapacity(taken.turn);
+        if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
+    }
+
+    pub fn restoreTakenTurn(self: *SessionRuntime, alloc: Allocator, taken: TakenTurn) Allocator.Error!void {
+        try self.agent.history.append(alloc, taken.turn);
+        if (taken.unversioned) self.unversioned_history_len = self.agent.history.items.len;
     }
 
     pub fn historyLen(self: *const SessionRuntime) usize {
@@ -1938,10 +1772,14 @@ pub const SessionRuntime = struct {
     pub fn commitPreparedHistoryEntry(
         self: *SessionRuntime,
         alloc: Allocator,
-        turn: HistoryTurn,
+        prepared: HistoryTurn,
     ) void {
+        var turn = prepared;
+        core_types.dropSavedExecution(alloc, &turn);
         if (isCurrentCompactionCheckpoint(turn)) {
-            self.agent.clearHistory(alloc);
+            self.disarmCacheWarming("history_compacted");
+            self.agent.compaction_requested = false;
+            self.agent.dropHistory(alloc);
             self.unversioned_history_len = 0;
         }
         self.agent.history.appendAssumeCapacity(turn);
@@ -1951,10 +1789,11 @@ pub const SessionRuntime = struct {
         }
     }
 
-    /// Takes ownership of a fully prepared replacement only after durable commit.
     pub fn commitCompactedHistory(self: *SessionRuntime, alloc: Allocator, history: []HistoryTurn) void {
         const uncertain = self.unversioned_history_len != 0;
-        self.agent.clearHistory(alloc);
+        self.disarmCacheWarming("history_compacted");
+        self.agent.compaction_requested = false;
+        self.agent.dropHistory(alloc);
         self.agent.history.deinit(alloc);
         self.agent.history = std.ArrayList(HistoryTurn).fromOwnedSlice(history);
         self.agent.fresh = false;
@@ -1998,18 +1837,20 @@ pub const SessionRuntime = struct {
         return mutable.conversation_language;
     }
 
-    pub fn lastAssistantReply(self: *const SessionRuntime) ?[]const u8 {
+    pub fn copyReplies(self: *const SessionRuntime, buffer: [][]const u8) []const []const u8 {
+        var count: usize = 0;
         var i = self.agent.history.items.len;
-        while (i > 0) {
+        while (i > 0 and count < buffer.len) {
             i -= 1;
             switch (self.agent.history.items[i]) {
-                .assistant => |entry| {
-                    if (entry.assistant.len > 0) return entry.assistant;
+                .assistant => |entry| if (entry.assistant.len > 0) {
+                    buffer[count] = entry.assistant;
+                    count += 1;
                 },
                 else => {},
             }
         }
-        return null;
+        return buffer[0..count];
     }
 
     pub fn lastSummary(self: *const SessionRuntime) ?[]const u8 {
@@ -2048,7 +1889,6 @@ fn appendHistoryCopies(
     }
 }
 
-/// Builds an independently owned prompt-history snapshot from canonical history.
 pub fn snapshotOwnedContextHistory(
     alloc: Allocator,
     canonical_history: []const HistoryTurn,
@@ -2107,59 +1947,17 @@ test "retained context history replacement is allocation-failure atomic" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Fixture.run, .{});
 }
 
-/// Frees an owned image attachment slice and each attachment field.
 pub fn freeImageAttachmentSlice(alloc: Allocator, attachments: []ImageAttachment) void {
     for (attachments) |attachment| {
         core_types.freeImageAttachment(alloc, attachment);
     }
     if (attachments.len > 0) alloc.free(attachments);
 }
-/// Frees an owned history slice; callers pass slices returned by session helpers.
 pub fn freeHistoryTurnSlice(alloc: Allocator, turns: []HistoryTurn) void {
     for (turns) |turn| freeHistoryTurn(alloc, turn);
     if (turns.len > 0) alloc.free(turns);
 }
-/// Deep-copies an image attachment slice; caller owns the returned slice and frees with freeImageAttachmentSlice.
-pub fn dupeImageAttachmentSlice(alloc: Allocator, attachments: []const ImageAttachment) ![]ImageAttachment {
-    if (attachments.len == 0) return &.{};
-    const copy = try alloc.alloc(ImageAttachment, attachments.len);
-    errdefer alloc.free(copy);
-    var copied: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < copied) : (i += 1) {
-            core_types.freeImageAttachment(alloc, copy[i]);
-        }
-    }
-    for (attachments, 0..) |attachment, i| {
-        copy[i] = try dupeImageAttachment(alloc, attachment);
-        copied += 1;
-    }
-    return copy;
-}
-fn dupeImageAttachment(alloc: Allocator, src: ImageAttachment) !ImageAttachment {
-    const path = try alloc.dupe(u8, src.path);
-    errdefer alloc.free(path);
-    const media_type = try alloc.dupe(u8, src.media_type);
-    errdefer alloc.free(media_type);
-    const snapshot_path = if (src.snapshot_path) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    errdefer if (snapshot_path) |value| alloc.free(value);
-    const snapshot_sha256 = if (src.snapshot_sha256) |value|
-        try alloc.dupe(u8, value)
-    else
-        null;
-    return .{
-        .id = src.id,
-        .path = path,
-        .media_type = media_type,
-        .snapshot_path = snapshot_path,
-        .snapshot_sha256 = snapshot_sha256,
-    };
-}
-/// Deep-copies one history turn; caller owns the returned turn and frees with freeHistoryTurn.
+pub const dupeImageAttachmentSlice = core_types.dupeImageAttachmentSlice;
 pub const dupeHistoryTurn = core_types.dupeHistoryTurn;
 pub fn appendAssistantTurnWithExecution(
     alloc: Allocator,
@@ -2186,8 +1984,6 @@ pub fn appendAssistantTurnWithExecution(
     return next;
 }
 
-/// Appends a finished turn to an owned prompt-context projection and reapplies its turn limit.
-/// Builds one owned assistant history turn; caller frees with freeHistoryTurn.
 pub fn makeAssistantTurn(alloc: Allocator, user_text: []const u8, assistant_text: []const u8) !HistoryTurn {
     const user_copy = try alloc.dupe(u8, user_text);
     errdefer alloc.free(user_copy);
@@ -2260,7 +2056,6 @@ test "appendAssistantTurnWithExecution keeps source memory on allocation failure
     }
 }
 
-/// Projects stored history into request messages while preserving stored turn order.
 pub fn appendHistoryMessages(
     alloc: Allocator,
     messages: *std.ArrayList(message.Message),
@@ -2284,10 +2079,6 @@ fn isCurrentCompactionCheckpoint(turn: HistoryTurn) bool {
     };
 }
 
-/// Projects the active model window from one complete canonical snapshot.
-/// New checkpoints may retain raw turns immediately before the appended
-/// checkpoint; those turns are emitted after the checkpoint without
-/// duplicating them in canonical storage.
 pub fn appendActiveContextHistoryChatMessages(
     alloc: Allocator,
     messages: *std.ArrayList(core_types.ChatMessage),
@@ -2366,22 +2157,40 @@ fn appendActiveContextHistoryChatMessagesWithTrailingProjection(
         if (remaining != 0) return error.InvalidContextHistoryStart;
         for (history[retained_start..context_history_start], retained_start..) |turn, index| {
             if (turn == .compacted_summary) continue;
-            try appendHistoryChatMessagesImpl(
-                alloc,
-                messages,
-                history[index .. index + 1],
-                .closed,
-            );
+            try appendHistoryRangeChatMessages(alloc, messages, history, index, index + 1, .closed);
         }
     }
     if (context_history_start + 1 < history.len) {
-        try appendHistoryChatMessagesImpl(
+        try appendHistoryRangeChatMessages(
             alloc,
             messages,
-            history[context_history_start + 1 ..],
+            history,
+            context_history_start + 1,
+            history.len,
             interrupted_projection,
         );
     }
+}
+
+test "each turn projects the update it saved on its own message, after a provider block too (D106)" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const low = core_types.ReasoningEffort.literal("low");
+    const block = "fx-compactor-v1\n{\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2,\"reasoning_anchor\":\"high\"}}";
+    const history = [_]HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast(block), .removed_turn_count = 2, .compaction_count = 1 } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept") }, .assistant = @constCast("done"), .execution = .{ .turn_effort = low } } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("new") }, .assistant = @constCast("done"), .execution = .{ .turn_effort = low, .effort_update = low } } },
+    };
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena, &messages, &history);
+    try std.testing.expectEqual(core_types.ChatRole.assistant, messages.items[0].role);
+    try std.testing.expect(messages.items[0].effort_update == null);
+    try std.testing.expectEqualStrings("kept", messages.items[1].content.?);
+    try std.testing.expect(messages.items[1].effort_update == null);
+    try std.testing.expectEqualStrings("new", messages.items[3].content.?);
+    try std.testing.expect(messages.items[3].effort_update.?.eql(low));
 }
 
 test "active context projects checkpoint before retained raw tail" {
@@ -2416,6 +2225,43 @@ test "active context projects checkpoint before retained raw tail" {
     try std.testing.expectEqualStrings("retained assistant", messages.items[2].content.?);
     try std.testing.expectEqualStrings("later user", messages.items[3].content.?);
     try std.testing.expectEqualStrings("later assistant", messages.items[4].content.?);
+}
+
+test "the turns a provider block kept send another model's reasoning as text, the last one too" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const claude: core_types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "anthropic/claude-fable-5.2" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"c\"}]" };
+    const gpt: core_types.ProviderReplay = .{ .source = .{ .provider = .gateway, .model = "openai/gpt-6.1-sol" }, .parts_json = "[{\"type\":\"reasoning\",\"text\":\"g\"}]" };
+    const block: HistoryTurn = .{ .compacted_summary = .{
+        .summary = @constCast("fx-compactor-v1\n{\"earlier\":\"e\",\"provider\":{\"provider\":\"gateway\",\"model\":\"openai/gpt-6.1-sol\",\"parts_json\":\"[]\",\"kept_turns\":2}}"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+    } };
+    const kept = [_]HistoryTurn{
+        block,
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept one") }, .assistant = @constCast("a"), .provider_replay = claude } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept two") }, .assistant = @constCast("b"), .provider_replay = claude } },
+    };
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena, &messages, &kept);
+    try std.testing.expectEqual(@as(usize, 5), messages.items.len);
+    try std.testing.expectEqualStrings("openai/gpt-6.1-sol", messages.items[0].provider_replay.?.source.model);
+    try std.testing.expect(messages.items[2].provider_replay == null);
+    try std.testing.expect(messages.items[4].provider_replay == null);
+
+    const later = [_]HistoryTurn{
+        block,
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept one") }, .assistant = @constCast("a"), .provider_replay = gpt } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("kept two") }, .assistant = @constCast("b"), .provider_replay = claude } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("after") }, .assistant = @constCast("c"), .provider_replay = claude } },
+    };
+    messages = .empty;
+    try appendHistoryChatMessages(arena, &messages, &later);
+    try std.testing.expectEqual(@as(usize, 7), messages.items.len);
+    try std.testing.expect(messages.items[2].provider_replay != null);
+    try std.testing.expect(messages.items[4].provider_replay == null);
+    try std.testing.expectEqualStrings("anthropic/claude-fable-5.2", messages.items[6].provider_replay.?.source.model);
 }
 
 test "active context rejects corrupt retained-tail accounting" {
@@ -2459,20 +2305,8 @@ fn appendHistoryChatMessagesWithTrailingProjection(
         return;
     }
 
-    if (history.len > 1) {
-        try appendHistoryChatMessagesImpl(
-            alloc,
-            messages,
-            history[0 .. history.len - 1],
-            .closed,
-        );
-    }
-    try appendHistoryChatMessagesImpl(
-        alloc,
-        messages,
-        history[history.len - 1 ..],
-        trailing_interrupted_projection,
-    );
+    try appendHistoryRangeChatMessages(alloc, messages, history, 0, history.len - 1, .closed);
+    try appendHistoryRangeChatMessages(alloc, messages, history, history.len - 1, history.len, trailing_interrupted_projection);
 }
 
 fn appendHistoryMessagesImpl(
@@ -2598,11 +2432,6 @@ fn appendExecutionMemoryMessages(
             }
         }
     }
-    if (execution.files.len > 0) {
-        const text = try formatExecutionFileContext(alloc, execution.files);
-        errdefer alloc.free(text);
-        try messages.append(alloc, message.Message.userOwned(text));
-    }
     while (steering_index < execution.steering.len) : (steering_index += 1) {
         const steering = execution.steering[steering_index];
         if (steering.assistant_prefix) |prefix| {
@@ -2615,13 +2444,26 @@ fn appendExecutionMemoryMessages(
     }
 }
 
+fn savedRanToolName(arena: Allocator, calls: []const core_types.ToolCall, result: core_types.PersistedToolResult) Allocator.Error![]const u8 {
+    for (calls) |call| {
+        if (!std.mem.eql(u8, call.id, result.tool_call_id)) continue;
+        const carried = (try toolbox.carriedCall(arena, call.name, call.arguments_json)) orelse return call.name;
+        return carried.name;
+    }
+    return result.tool_name;
+}
+
 pub fn appendExecutionMemoryChatMessages(
     alloc: Allocator,
     messages: *std.ArrayList(core_types.ChatMessage),
     execution: core_types.ExecutionMemory,
 ) !void {
+    var scratch_state = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_state.deinit();
     var steering_index: usize = 0;
+    var note_index: usize = 0;
     for (execution.tool_steps, 0..) |step, step_index| {
+        try appendContextNoteChatMessages(alloc, messages, execution.context_notes, &note_index, step_index);
         while (steering_index < execution.steering.len and
             execution.steering[steering_index].after_tool_step_count == step_index)
         {
@@ -2643,13 +2485,18 @@ pub fn appendExecutionMemoryChatMessages(
             .standalone_response = step.tool_calls.len == 0,
         });
         for (step.tool_results) |result| {
+            const ran_tool = try savedRanToolName(scratch_state.allocator(), step.tool_calls, result);
+            const memory = toolResultMemory(result);
             try messages.append(alloc, .{
                 .role = .tool,
                 .content = result.output,
                 .tool_call_id = result.tool_call_id,
                 .tool_name = result.tool_name,
                 .tool_result_status = result.status,
-                .tool_result_memory = toolResultMemory(result),
+                .tool_result_memory = memory,
+                .tool_result_created_at_ms = if (result.created_at_ms > 0) result.created_at_ms else null,
+                .user_answer = try core_types.isUserAnswer(scratch_state.allocator(), ran_tool, result.status, result.output),
+                .stored_user_answer = core_types.isStoredUserAnswer(ran_tool, result.status, memory),
             });
         }
         for (step.tool_results) |result| {
@@ -2662,11 +2509,7 @@ pub fn appendExecutionMemoryChatMessages(
             }
         }
     }
-    if (execution.files.len > 0) {
-        const text = try formatExecutionFileContext(alloc, execution.files);
-        errdefer alloc.free(text);
-        try messages.append(alloc, .{ .role = .user, .content = text });
-    }
+    try appendContextNoteChatMessages(alloc, messages, execution.context_notes, &note_index, null);
     while (steering_index < execution.steering.len) : (steering_index += 1) {
         const steering = execution.steering[steering_index];
         if (steering.assistant_prefix) |prefix| {
@@ -2678,16 +2521,246 @@ pub fn appendExecutionMemoryChatMessages(
     }
 }
 
-/// Steering comes from whoever drives this session, so compaction keeps it as
-/// user text rather than a generated notice. Empty entries only mark a
-/// checkpoint boundary. Borrows `text`.
+test "a rebuilt turn marks the user's answers by the call that ran, as the live turn did" {
+    const alloc = std.testing.allocator;
+    const answers = "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]";
+    const cancelled = "(user cancelled the question)";
+    const not_available = "(ask_user_question is only available in the interactive shell; ask the user freeform instead)";
+    const invalid = "(ask_user_question: invalid arguments; provide {questions})";
+    const direct_args = "{\"questions\":[]}";
+    const toolbox_args = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}";
+    const saved = struct {
+        fn result(id: []const u8, name: []const u8, status: core_types.PersistedToolStatus, output: []const u8) core_types.PersistedToolResult {
+            return .{ .tool_call_id = @constCast(id), .tool_name = @constCast(name), .status = status, .output = @constCast(output), .output_bytes = output.len, .stored_output_bytes = output.len };
+        }
+    }.result;
+    var calls = [_]core_types.ToolCall{
+        .{ .id = "direct", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "toolbox", .name = "toolbox", .arguments_json = toolbox_args },
+        .{ .id = "failed", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "search", .name = "toolbox", .arguments_json = "{\"search\":\"ask_user_question\"}" },
+        .{ .id = "read", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" },
+        .{ .id = "direct-cancelled", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "toolbox-cancelled", .name = "toolbox", .arguments_json = toolbox_args },
+        .{ .id = "direct-not-available", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "toolbox-not-available", .name = "toolbox", .arguments_json = toolbox_args },
+        .{ .id = "direct-invalid", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "toolbox-invalid", .name = "toolbox", .arguments_json = toolbox_args },
+    };
+    var results = [_]core_types.PersistedToolResult{
+        saved("direct", "ask_user_question", .success, answers),
+        saved("toolbox", "toolbox", .success, answers),
+        saved("failed", "ask_user_question", .failure, answers),
+        saved("search", "toolbox", .success, answers),
+        saved("read", "read_file", .success, answers),
+        saved("unpaired", "ask_user_question", .success, answers),
+        saved("direct-cancelled", "ask_user_question", .success, cancelled),
+        saved("toolbox-cancelled", "toolbox", .success, cancelled),
+        saved("direct-not-available", "ask_user_question", .success, not_available),
+        saved("toolbox-not-available", "toolbox", .success, not_available),
+        saved("direct-invalid", "ask_user_question", .success, invalid),
+        saved("toolbox-invalid", "toolbox", .success, invalid),
+        saved("unpaired-cancelled", "ask_user_question", .success, cancelled),
+    };
+    var steps = [_]core_types.ToolExecutionStep{.{ .tool_calls = calls[0..], .tool_results = results[0..] }};
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+
+    try appendExecutionMemoryChatMessages(alloc, &messages, .{ .tool_steps = steps[0..] });
+
+    const user_answers = [_]bool{ true, true, false, false, false, true, false, false, false, false, false, false, false };
+    try std.testing.expectEqual(@as(usize, 1 + user_answers.len), messages.items.len);
+    for (messages.items[1..], results, user_answers) |rebuilt, result, user_answer| {
+        try std.testing.expectEqualStrings(result.tool_name, rebuilt.tool_name.?);
+        try std.testing.expectEqual(user_answer, rebuilt.user_answer);
+    }
+}
+
+test "a rebuilt turn marks stored answers by the call that ran, as the live turn did" {
+    const alloc = std.testing.allocator;
+    const preview = "[{\"question\":\"Batch decision 01?\",\"answer\":\"Yes\"}";
+    const answers = "[{\"question\":\"Choose next step?\",\"answer\":\"Run tests\"}]";
+    const cancelled = "(user cancelled the question)";
+    const direct_args = "{\"questions\":[]}";
+    const toolbox_args = "{\"run\":\"ask_user_question\",\"arguments\":{\"questions\":[]}}";
+    const large_bytes: usize = 16 * 1024 + 128;
+    const saved = struct {
+        fn result(
+            id: []const u8,
+            name: []const u8,
+            status: core_types.PersistedToolStatus,
+            output: []const u8,
+            handle: ?[]const u8,
+            bytes: usize,
+            truncated: bool,
+        ) core_types.PersistedToolResult {
+            return .{
+                .tool_call_id = @constCast(id),
+                .tool_name = @constCast(name),
+                .status = status,
+                .output = @constCast(output),
+                .output_bytes = bytes,
+                .stored_output_bytes = bytes,
+                .output_handle = if (handle) |value| @constCast(value) else null,
+                .truncated = truncated,
+            };
+        }
+    }.result;
+    var calls = [_]core_types.ToolCall{
+        .{ .id = "stored", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "stored-toolbox", .name = "toolbox", .arguments_json = toolbox_args },
+        .{ .id = "stored-failed", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "kept-whole", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "small", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "cancelled", .name = "ask_user_question", .arguments_json = direct_args },
+        .{ .id = "stored-read", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" },
+    };
+    var results = [_]core_types.PersistedToolResult{
+        saved("stored", "ask_user_question", .success, preview, "answers-1", large_bytes, true),
+        saved("stored-toolbox", "toolbox", .success, preview, "answers-2", large_bytes, true),
+        saved("stored-failed", "ask_user_question", .failure, preview, "answers-3", large_bytes, true),
+        saved("kept-whole", "ask_user_question", .success, answers, "answers-5", answers.len, false),
+        saved("small", "ask_user_question", .success, answers, null, answers.len, false),
+        saved("cancelled", "ask_user_question", .success, cancelled, null, cancelled.len, false),
+        saved("stored-read", "read_file", .success, preview, "answers-4", large_bytes, true),
+    };
+    const stored_answer = [_]bool{ true, true, false, false, false, false, false };
+    var steps = [_]core_types.ToolExecutionStep{.{ .tool_calls = calls[0..], .tool_results = results[0..] }};
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+
+    try appendExecutionMemoryChatMessages(alloc, &messages, .{ .tool_steps = steps[0..] });
+
+    try std.testing.expectEqual(@as(usize, 1 + stored_answer.len), messages.items.len);
+    for (messages.items[1..], results, stored_answer) |rebuilt, result, expected| {
+        try std.testing.expectEqual(expected, rebuilt.stored_user_answer);
+        if (expected) {
+            try std.testing.expectEqualStrings(result.output_handle.?, rebuilt.tool_result_memory.?.output_handle.?);
+        }
+    }
+}
+
+fn appendContextNoteChatMessages(
+    alloc: Allocator,
+    messages: *std.ArrayList(core_types.ChatMessage),
+    notes: []const core_types.PersistedContextNote,
+    index: *usize,
+    step_index: ?usize,
+) !void {
+    while (index.* < notes.len) : (index.* += 1) {
+        const note = notes[index.*];
+        if (step_index) |count| if (note.after_tool_step_count != count) break;
+        try messages.append(alloc, .{ .role = .system, .content = note.text, .context_note = true, .context_note_sources = note.sources });
+    }
+}
+
 fn restoredSteeringChatMessage(text: []const u8) core_types.ChatMessage {
+    if (recovery_prompt.fromSaved(text)) |prompt| {
+        return .{ .role = .user, .content = prompt, .recovery_prompt = true };
+    }
     return .{
         .role = .user,
         .content = text,
         .restored_steering = true,
-        .context_origin = if (text.len > 0) .user_turn else .ordinary,
+        .context_origin = if (text.len > 0 and !agent_frame.isFrame(text)) .user_turn else .ordinary,
     };
+}
+
+test "saved steering with a half marker comes back as the user's words, never as fx's message" {
+    for ([_][]const u8{
+        "<fx_recovery_prompt>\nnotice with no closing line",
+        "no opening line\n</fx_recovery_prompt>",
+        "<fx_recovery_prompt>\n</fx_recovery_prompt>x",
+    }) |text| {
+        const back = restoredSteeringChatMessage(text);
+        try std.testing.expect(back.restored_steering and !back.recovery_prompt);
+        try std.testing.expectEqualStrings(text, back.content.?);
+        try std.testing.expect(back.context_origin == .user_turn);
+    }
+}
+
+test "a recovery prompt a turn sent after its last step ends the saved turn as the turn sent it" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var calls = [_]core_types.ToolCall{.{ .id = "call_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }};
+    var results = [_]core_types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_1"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("a"),
+        .output_bytes = 1,
+        .stored_output_bytes = 1,
+    }};
+    var steps = [_]core_types.ToolExecutionStep{.{ .tool_calls = &calls, .tool_results = &results }};
+    var files = [_]core_types.FileEvidence{.{
+        .path = @constCast("a"),
+        .tool_call_id = @constCast("call_1"),
+        .tool_name = @constCast("read_file"),
+        .action = .read,
+    }};
+    const prompt = try recovery_prompt.saved(arena, "Summarize what you just did.");
+    var steering = [_]core_types.PersistedSteering{
+        .{ .text = prompt, .after_tool_step_count = 1 },
+        .{ .text = @constCast("later update"), .after_tool_step_count = 1 },
+    };
+
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendExecutionMemoryChatMessages(arena, &messages, .{ .tool_steps = &steps, .files = &files, .steering = &steering });
+
+    try std.testing.expectEqual(@as(usize, 4), messages.items.len);
+    try std.testing.expect(messages.items[2].recovery_prompt);
+    try std.testing.expectEqualStrings("Summarize what you just did.", messages.items[2].content.?);
+    try std.testing.expect(messages.items[3].restored_steering);
+    try std.testing.expectEqualStrings("later update", messages.items[3].content.?);
+
+    var user_only: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendExecutionMemoryChatMessages(arena, &user_only, .{ .tool_steps = &steps, .files = &files, .steering = steering[1..] });
+    try std.testing.expectEqual(@as(usize, 3), user_only.items.len);
+    try std.testing.expectEqualStrings("later update", user_only.items[2].content.?);
+}
+
+test "a turn-start context message restores as one recovery prompt right after the prompt" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const saved = try recovery_prompt.saved(arena, "CTX-MARK-7");
+    var steering = [_]core_types.PersistedSteering{.{ .text = saved, .after_tool_step_count = 0 }};
+
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try messages.append(arena, .{ .role = .user, .content = "Say hello." });
+    try appendExecutionMemoryChatMessages(arena, &messages, .{ .steering = &steering });
+
+    try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    try std.testing.expectEqualStrings("Say hello.", messages.items[0].content.?);
+    try std.testing.expect(messages.items[1].recovery_prompt);
+    try std.testing.expectEqualStrings("CTX-MARK-7", messages.items[1].content.?);
+}
+
+test "a turn-start context note restores before the context message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const saved = try recovery_prompt.saved(arena, "CTX-MARK-7");
+    var steering = [_]core_types.PersistedSteering{.{ .text = saved, .after_tool_step_count = 0 }};
+    var notes = [_]core_types.PersistedContextNote{.{ .text = @constCast("NOTE-MARK"), .after_tool_step_count = 0 }};
+
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try messages.append(arena, .{ .role = .user, .content = "Say hello." });
+    try appendExecutionMemoryChatMessages(arena, &messages, .{ .steering = &steering, .context_notes = &notes });
+
+    try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+    try std.testing.expect(messages.items[1].context_note);
+    try std.testing.expectEqualStrings("NOTE-MARK", messages.items[1].content.?);
+    try std.testing.expect(messages.items[2].recovery_prompt);
+    try std.testing.expectEqualStrings("CTX-MARK-7", messages.items[2].content.?);
+}
+
+test "a restored subagent frame is never the user's text" {
+    const report = agent_frame.report_header ++ "{\"child_id\":\"c1\",\"work_id\":\"w1\"}\n";
+    try std.testing.expect(restoredSteeringChatMessage(report).context_origin == .ordinary);
+    try std.testing.expect(restoredSteeringChatMessage("focus on rendering").context_origin == .user_turn);
 }
 
 fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResultMemory {
@@ -2704,6 +2777,9 @@ fn toolResultMemory(result: core_types.PersistedToolResult) core_types.ToolResul
         .command_output_replay = result.command_output_replay,
         .command_process_presentation = result.command_process_presentation,
         .terminal_action_presentation = result.terminal_action_presentation,
+        .subagent_started = result.subagent_started,
+        .opened_record = result.opened_record,
+        .display_output = result.display_output,
     };
 }
 
@@ -2713,26 +2789,44 @@ fn appendHistoryChatMessagesImpl(
     history: []const HistoryTurn,
     interrupted_projection: InterruptedChatProjection,
 ) !void {
-    for (history) |turn| {
+    return appendHistoryRangeChatMessages(alloc, messages, history, 0, history.len, interrupted_projection);
+}
+
+fn appendHistoryRangeChatMessages(
+    alloc: Allocator,
+    messages: *std.ArrayList(core_types.ChatMessage),
+    history: []const HistoryTurn,
+    start: usize,
+    end: usize,
+    trailing_projection: InterruptedChatProjection,
+) !void {
+    var scratch = std.heap.ArenaAllocator.init(alloc);
+    defer scratch.deinit();
+    var kept = try keptBefore(scratch.allocator(), history, start);
+    for (history[start..end], start..) |turn, index| {
+        const strip_for = if (turn == .compacted_summary) null else if (kept) |*after| after.next() else null;
+        const first_message = messages.items.len;
+        defer if (strip_for) |model| keepOnlyReplayOf(messages.items[first_message..], model);
+        if (isSupersededResume(history, index)) continue;
+        const interrupted_projection: InterruptedChatProjection = if (isResumedLater(history, index))
+            .steering_continuation
+        else
+            trailing_projection;
+        const resume_note: ?[]const u8 = if (isResumeTurn(turn))
+            resumedRequestNote(withoutSupersededResumes(history[0..index]))
+        else
+            null;
         switch (turn) {
-            .compacted_summary => |entry| {
-                const text = try formatCompactedContinuationMessage(alloc, entry.summary);
-                errdefer alloc.free(text);
-                try messages.append(alloc, .{
-                    .role = .user,
-                    .content = text,
-                    .context_origin = .handoff,
-                });
-            },
+            .compacted_summary => |entry| kept = try appendCompactedSummaryChatMessage(alloc, messages, entry.summary),
             .assistant => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = entry.user.text, .images = entry.user.images, .context_origin = .user_turn });
+                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn, .effort_update = entry.execution.effort_update });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.assistant.len > 0 or entry.provider_replay != null) {
                     try messages.append(alloc, .{ .role = .assistant, .content = entry.assistant, .provider_replay = entry.provider_replay });
                 }
             },
             .interrupted => |entry| {
-                try messages.append(alloc, .{ .role = .user, .content = entry.user.text, .images = entry.user.images, .context_origin = .user_turn });
+                try messages.append(alloc, .{ .role = .user, .content = resume_note orelse entry.user.text, .images = entry.user.images, .context_origin = .user_turn, .effort_update = entry.execution.effort_update });
                 try appendExecutionMemoryChatMessages(alloc, messages, entry.execution);
                 if (entry.tool_call) |tool_call| {
                     const assistant_content = try formatInterruptedAssistantToolContent(alloc, entry);
@@ -2770,7 +2864,6 @@ fn appendHistoryChatMessagesImpl(
         }
     }
 }
-/// Infers a conversation language tag from text using core's script-counting heuristic.
 pub fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguage) ConversationLanguage {
     const script = language_script.profile(text).script orelse return fallback;
     return switch (script) {
@@ -2787,34 +2880,75 @@ pub fn inferConversationLanguage(text: []const u8, fallback: ConversationLanguag
     };
 }
 
+const KeptAfterBlock = struct {
+    model: []const u8,
+    left: usize,
+
+    fn next(self: *KeptAfterBlock) ?[]const u8 {
+        if (self.left == 0) return null;
+        self.left -= 1;
+        return self.model;
+    }
+};
+
+fn keptBefore(arena: Allocator, history: []const HistoryTurn, start: usize) !?KeptAfterBlock {
+    var index = start;
+    var raw: usize = 0;
+    while (index > 0) {
+        index -= 1;
+        const entry = switch (history[index]) {
+            .compacted_summary => |entry| entry,
+            else => {
+                raw += 1;
+                continue;
+            },
+        };
+        const block = (try compactor.providerBlock(arena, entry.summary)) orelse return null;
+        return .{ .model = block.model, .left = block.kept_turns -| raw };
+    }
+    return null;
+}
+
+fn keepOnlyReplayOf(projected: []core_types.ChatMessage, model: []const u8) void {
+    for (projected) |*sent| {
+        const replay = sent.provider_replay orelse continue;
+        if (!std.mem.eql(u8, replay.source.model, model)) sent.provider_replay = null;
+    }
+}
+
+fn appendCompactedSummaryChatMessage(alloc: Allocator, messages: *std.ArrayList(core_types.ChatMessage), summary: []const u8) !?KeptAfterBlock {
+    const text = try formatCompactedContinuationMessage(alloc, summary);
+    errdefer alloc.free(text);
+    if (std.mem.find(u8, summary, "\"provider\":{") != null) block: {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const block = (try compactor.providerBlock(scratch.allocator(), summary)) orelse break :block;
+        const provider = model_provider.parse(block.provider) orelse break :block;
+        const content = try alloc.dupe(u8, block.text);
+        errdefer alloc.free(content);
+        const model = try alloc.dupe(u8, block.model);
+        errdefer alloc.free(model);
+        const parts = try alloc.dupe(u8, block.parts_json);
+        errdefer alloc.free(parts);
+        try messages.append(alloc, .{
+            .role = .assistant,
+            .content = content,
+            .provider_replay = .{ .source = .{ .provider = provider, .model = model }, .parts_json = parts },
+            .replay_fallback = text,
+            .context_origin = .handoff,
+        });
+        return .{ .model = model, .left = block.kept_turns };
+    }
+    try messages.append(alloc, .{ .role = .user, .content = text, .context_origin = .handoff });
+    return null;
+}
+
 pub fn formatCompactedContinuationMessage(alloc: Allocator, summary: []const u8) ![]u8 {
     if (try compactor.modelText(alloc, summary)) |text| return text;
     return alloc.print(
         "{s}{s}\n\n{s}\n{s}",
         .{ compact_continuation_preamble, summary, compact_recent_messages_note, compact_direct_resume_instruction },
     );
-}
-
-pub fn formatExecutionFileContext(alloc: Allocator, files: []const core_types.FileEvidence) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-
-    out.writer.writeAll("Session file evidence from previous tool execution. Re-read stale paths before relying on exact contents:") catch return error.OutOfMemory;
-    for (files) |file| {
-        out.writer.print("\n- action={s} status={s} path={s}", .{ @tagName(file.action), @tagName(file.status), file.path }) catch return error.OutOfMemory;
-        if (file.new_path) |new_path| {
-            out.writer.print(" new_path={s}", .{new_path}) catch return error.OutOfMemory;
-        }
-        if (file.model_view_covers_full_file) {
-            out.writer.writeAll(" model_view=full") catch return error.OutOfMemory;
-        }
-        if (file.stale) {
-            out.writer.writeAll(" stale=true") catch return error.OutOfMemory;
-        }
-        out.writer.print(" tool={s}", .{file.tool_name}) catch return error.OutOfMemory;
-    }
-
-    return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
 pub fn formatInterruptedHistoryContext(alloc: Allocator, entry: InterruptedHistoryTurn) ![]u8 {
@@ -2900,27 +3034,6 @@ test "appendHistoryMessages frees owned projection text when append fails" {
     var compact_failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
     var compact_messages: std.ArrayList(message.Message) = .empty;
     try std.testing.expectError(error.OutOfMemory, appendHistoryMessages(compact_failing.allocator(), &compact_messages, &compact));
-}
-test "dupeImageAttachment frees path when media_type allocation fails" {
-    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 1 });
-    try std.testing.expectError(error.OutOfMemory, dupeImageAttachment(failing.allocator(), .{
-        .path = @constCast("/tmp/a.png"),
-        .media_type = @constCast("image/png"),
-    }));
-}
-test "dupeImageAttachment preserves stable image id" {
-    const alloc = std.testing.allocator;
-    const copy = try dupeImageAttachment(alloc, .{
-        .id = 41,
-        .path = @constCast("/tmp/a.png"),
-        .media_type = @constCast("image/png"),
-    });
-    defer {
-        alloc.free(copy.path);
-        alloc.free(copy.media_type);
-    }
-
-    try std.testing.expectEqual(@as(usize, 41), copy.id);
 }
 test "conversation-language inference matches script signals" {
     try std.testing.expectEqual(ConversationLanguage.literal("und-Latn"), inferConversationLanguage("puoi aprire la landing page", ConversationLanguage.default()));
@@ -3082,6 +3195,80 @@ test "resume history preserves steering between tool episodes" {
     try std.testing.expectEqualStrings("after second", messages.items[6].content.?.asText());
 }
 
+test "resume history keeps context notes between tool episodes and before steering (D93)" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var first_calls = [_]ToolCall{.{ .id = "call_first", .name = "read_file", .arguments_json = "{\"path\":\"first\"}" }};
+    var first_results = [_]PersistedToolResult{.{
+        .tool_call_id = @constCast("call_first"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("first result"),
+        .output_bytes = "first result".len,
+        .stored_output_bytes = "first result".len,
+    }};
+    var second_calls = [_]ToolCall{.{ .id = "call_second", .name = "read_file", .arguments_json = "{\"path\":\"second\"}" }};
+    var second_results = [_]PersistedToolResult{.{
+        .tool_call_id = @constCast("call_second"),
+        .tool_name = @constCast("read_file"),
+        .status = .success,
+        .output = @constCast("second result"),
+        .output_bytes = "second result".len,
+        .stored_output_bytes = "second result".len,
+    }};
+    var steps = [_]ToolExecutionStep{
+        .{ .tool_calls = &first_calls, .tool_results = &first_results },
+        .{ .tool_calls = &second_calls, .tool_results = &second_results },
+    };
+    var steering = [_]core_types.PersistedSteering{
+        .{ .text = @constCast("after first"), .after_tool_step_count = 1 },
+        .{ .text = @constCast("after second"), .after_tool_step_count = 2 },
+    };
+    var notes = [_]core_types.PersistedContextNote{
+        .{ .text = @constCast("note after first"), .after_tool_step_count = 1 },
+        .{ .text = @constCast("note after second"), .after_tool_step_count = 2 },
+    };
+    var files = [_]core_types.FileEvidence{.{
+        .path = @constCast("first"),
+        .tool_call_id = @constCast("call_first"),
+        .tool_name = @constCast("read_file"),
+        .action = .read,
+    }};
+    const history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("run both") },
+        .assistant = @constCast("finished"),
+        .execution = .{
+            .tool_steps = &steps,
+            .files = &files,
+            .steering = &steering,
+            .context_notes = &notes,
+        },
+    } }};
+
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendHistoryChatMessages(arena, &messages, &history);
+    const expected = [_]struct { core_types.ChatRole, ?[]const u8 }{
+        .{ .user, "run both" },
+        .{ .assistant, null },
+        .{ .tool, "first result" },
+        .{ .system, "note after first" },
+        .{ .user, "after first" },
+        .{ .assistant, null },
+        .{ .tool, "second result" },
+        .{ .system, "note after second" },
+        .{ .user, "after second" },
+        .{ .assistant, "finished" },
+    };
+    try std.testing.expectEqual(expected.len, messages.items.len);
+    for (expected, messages.items) |want, got| {
+        try std.testing.expectEqual(want[0], got.role);
+        try std.testing.expectEqual(want[0] == .system, got.context_note);
+        if (want[1]) |text| try std.testing.expectEqualStrings(text, got.content.?);
+    }
+}
+
 test "resume projection replays assistant tool execution memory before final answer" {
     const alloc = std.testing.allocator;
     var calls = [_]ToolCall{.{
@@ -3120,16 +3307,14 @@ test "resume projection replays assistant tool execution memory before final ans
     defer deinitMessages(alloc, &messages);
     try appendHistoryMessages(alloc, &messages, &history);
 
-    try std.testing.expectEqual(@as(usize, 5), messages.items.len);
+    try std.testing.expectEqual(@as(usize, 4), messages.items.len);
     try std.testing.expectEqual(.user, messages.items[0].role);
     try std.testing.expectEqual(.assistant, messages.items[1].role);
     try std.testing.expectEqualStrings("call_read", messages.items[1].tool_calls[0].id);
     try std.testing.expectEqual(.tool, messages.items[2].role);
     try std.testing.expectEqualStrings("file contents", messages.items[2].content.?.asText());
-    try std.testing.expectEqual(.user, messages.items[3].role);
-    try std.testing.expect(std.mem.find(u8, messages.items[3].content.?.asText(), "model_view=full") != null);
-    try std.testing.expectEqual(.assistant, messages.items[4].role);
-    try std.testing.expectEqualStrings("main wires the app", messages.items[4].content.?.asText());
+    try std.testing.expectEqual(.assistant, messages.items[3].role);
+    try std.testing.expectEqualStrings("main wires the app", messages.items[3].content.?.asText());
 }
 
 test "resume projections omit empty terminal assistant after completed execution" {
@@ -3446,8 +3631,6 @@ test "interrupted tool diagnostics remain complete for compaction" {
                 } }};
                 var messages: std.ArrayList(core_types.ChatMessage) = .empty;
                 try appendHistoryChatMessagesImpl(alloc, &messages, &history, projection);
-                // Compaction saves this diagnostic as the tool's output; it must
-                // say the tool did not complete.
                 const result = messages.items[2];
                 try std.testing.expectEqual(.failure, result.tool_result_status.?);
                 try std.testing.expectEqualStrings("cancelled-call", result.tool_call_id.?);
@@ -3819,6 +4002,15 @@ test "SessionRuntime restore and reset clear stale shell handle state" {
     runtime.has_stale_shell_handles = true;
     runtime.reset(alloc);
     try std.testing.expect(!runtime.has_stale_shell_handles);
+
+    runtime.has_stale_shell_handles = true;
+    try std.testing.expect(runtime.takeStaleShellHandles());
+    try std.testing.expect(!runtime.takeStaleShellHandles());
+    try std.testing.expect(!runtime.has_stale_shell_handles);
+
+    runtime.returnStaleShellHandles(7);
+    try std.testing.expect(runtime.takeStaleShellHandles());
+    try std.testing.expect(!runtime.has_stale_shell_handles);
 }
 
 test "SessionRuntime.restore may retain earlier restored turns after later append failure" {
@@ -3842,6 +4034,23 @@ test "SessionRuntime.restore may retain earlier restored turns after later appen
     try std.testing.expectEqual(ConversationLanguage.literal("fr"), runtime.languageSnapshot());
     try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
     try std.testing.expectEqualStrings("first", runtime.agent.history.items[0].assistant.user.text);
+}
+
+test "SessionRuntime history keeps a cut turn as the model sees it, without the whole turn only the log saves (D87)" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 0 };
+    defer runtime.deinit(alloc);
+    var kept = [_]core_types.ToolExecutionStep{.{ .assistant = @constCast("kept step") }};
+    var whole = [_]core_types.ToolExecutionStep{ .{ .assistant = @constCast("folded step") }, .{ .assistant = @constCast("kept step") } };
+    try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("two steps") },
+        .assistant = @constCast("done"),
+        .execution = .{ .tool_steps = &kept },
+        .saved_execution = .{ .tool_steps = &whole },
+    } });
+    const entry = runtime.agent.history.items[0].assistant;
+    try std.testing.expectEqual(@as(usize, 1), entry.execution.tool_steps.len);
+    try std.testing.expect(entry.saved_execution == null);
 }
 
 test "SessionRuntime.reset clears history and restores default language" {
@@ -3872,6 +4081,38 @@ test "SessionRuntime deduplicates context notices until facts change or the sess
     try std.testing.expect(try runtime.claimContextNotice(alloc, "observed=20 effective=10"));
 }
 
+test "SessionRuntime.restore marks the served-model notices its saved model calls showed" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
+    defer runtime.deinit(alloc);
+
+    var answered = [_]core_types.ModelCallRecord{.{ .at_ms = 1, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "llama3" }};
+    var interrupted = [_]core_types.ModelCallRecord{.{ .at_ms = 2, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "qwen3" }};
+    var cut_out = [_]core_types.ModelCallRecord{.{ .at_ms = 3, .elapsed_ms = 1, .provider = "local", .model = "gpt-4o", .served_model = "mistral" }};
+    const history = [_]HistoryTurn{
+        .{ .assistant = .{
+            .user = .{ .text = @constCast("first") },
+            .assistant = @constCast("answer"),
+            .execution = .{ .model_calls = &answered },
+            .saved_execution = .{ .model_calls = &cut_out },
+        } },
+        .{ .interrupted = .{
+            .user = .{ .text = @constCast("second") },
+            .execution = .{ .model_calls = &interrupted },
+        } },
+    };
+    try runtime.restore(alloc, ConversationLanguage.default(), &history);
+
+    for ([_][]const u8{ "llama3", "qwen3", "mistral" }) |served| {
+        const shown = try served_model.notice(alloc, "gpt-4o", served);
+        defer alloc.free(shown);
+        try std.testing.expect(!try runtime.claimContextNotice(alloc, shown));
+    }
+    const other = try served_model.notice(alloc, "gpt-4o", "phi4");
+    defer alloc.free(other);
+    try std.testing.expect(try runtime.claimContextNotice(alloc, other));
+}
+
 test "SessionRuntime.clearHistory empties owned turns and keeps runtime reusable" {
     const alloc = std.testing.allocator;
     var runtime: SessionRuntime = .{ .max_history_turns = 8 };
@@ -3885,7 +4126,10 @@ test "SessionRuntime.clearHistory empties owned turns and keeps runtime reusable
 
     try runtime.appendAssistantHistoryTurn(alloc, "third", "three");
     try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
-    try std.testing.expectEqualStrings("three", runtime.lastAssistantReply().?);
+    var buffer: [3][]const u8 = undefined;
+    const replies = runtime.copyReplies(&buffer);
+    try std.testing.expectEqual(@as(usize, 1), replies.len);
+    try std.testing.expectEqualStrings("three", replies[0]);
 }
 
 test "SessionRuntime appends every canonical history turn without compaction" {
@@ -3950,7 +4194,8 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqual(@as(usize, 5), runtime.historyLen());
     try std.testing.expectEqualStrings("one", runtime.agent.history.items[0].assistant.user.text);
     try std.testing.expectEqualStrings("five", runtime.agent.history.items[4].assistant.user.text);
-    try std.testing.expectEqualStrings("reply five", runtime.lastAssistantReply().?);
+    var buffer: [3][]const u8 = undefined;
+    try std.testing.expectEqualStrings("reply five", runtime.copyReplies(&buffer)[0]);
 
     const context = try runtime.snapshotContextHistory(alloc);
     defer freeHistoryTurnSlice(alloc, context);
@@ -3958,6 +4203,28 @@ test "SessionRuntime context snapshot preserves the active history exactly" {
     try std.testing.expectEqualStrings("one", context[0].assistant.user.text);
     try std.testing.expectEqualStrings("three", context[2].assistant.user.text);
     try std.testing.expectEqualStrings("five", context[4].assistant.user.text);
+}
+
+test "a committed compaction checkpoint finishes a pending /compact, and another entry leaves it pending" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 8 };
+    defer runtime.deinit(alloc);
+
+    try runtime.appendAssistantHistoryTurn(alloc, "first exact prompt", "first exact reply");
+    runtime.agent.compaction_requested = true;
+    try runtime.appendHistoryEntry(alloc, .{ .assistant = .{
+        .user = .{ .text = @constCast("second exact prompt") },
+        .assistant = @constCast("second exact reply"),
+    } });
+    try std.testing.expect(runtime.agent.compaction_requested);
+
+    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
+        .summary = @constCast("<context_handoff>\n# Objective\nContinue exact work.\n</context_handoff>"),
+        .removed_turn_count = 2,
+        .compaction_count = 1,
+    } });
+    try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
+    try std.testing.expect(!runtime.agent.compaction_requested);
 }
 
 test "accepted semantic checkpoint releases summarized model memory" {
@@ -4339,20 +4606,19 @@ fn checkPromptHistoryMessageProjectionAllocationFailures(
         return err;
     };
 
-    try std.testing.expect(messages.items.len >= 6);
+    try std.testing.expectEqual(@as(usize, 6), messages.items.len);
     try std.testing.expectEqualStrings(
         "latest user",
-        messages.items[messages.items.len - 5].content.?.asText(),
+        messages.items[messages.items.len - 4].content.?.asText(),
     );
     try std.testing.expectEqual(
         PersistedToolStatus.failure,
-        messages.items[messages.items.len - 3].tool_result_status.?,
+        messages.items[messages.items.len - 2].tool_result_status.?,
     );
-    try std.testing.expect(std.mem.find(
-        u8,
-        messages.items[messages.items.len - 2].content.?.asText(),
-        "src/latest.zig",
-    ) != null);
+    try std.testing.expectEqualStrings(
+        "latest assistant",
+        messages.items[messages.items.len - 1].content.?.asText(),
+    );
 }
 
 test "prompt history cleanup is independent after snapshot creation" {
@@ -4626,6 +4892,35 @@ test "active context and image catalog retain historical images" {
     try std.testing.expectEqualStrings("/tmp/historical.png", catalog[0].path);
 }
 
+test "the image catalog keeps each image's handle and bytes, so Vision can read a resumed one (D89)" {
+    const alloc = std.testing.allocator;
+    const digest = "abababababababababababababababababababababababababababababababab";
+    var resumed = [_]ImageAttachment{.{
+        .id = 1,
+        .path = @constCast("/Users/example/old.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_sha256 = @constCast(digest),
+        .blob_path = @constCast("/Users/example/.fx/sessions/v2/s/blobs/" ++ digest),
+    }};
+    const history = [_]HistoryTurn{.{ .assistant = .{
+        .user = .{ .text = @constCast("old image"), .images = &resumed },
+        .assistant = @constCast("old answer"),
+    } }};
+    var unsaved_bytes = "png".*;
+    const current = [_]ImageAttachment{.{
+        .id = 2,
+        .path = @constCast("/Users/example/new.png"),
+        .media_type = @constCast("image/png"),
+        .inline_data = &unsaved_bytes,
+        .source_ref = @constCast("host:new"),
+    }};
+    const catalog = try collect_image_catalog(alloc, &history, &current);
+    defer core_types.freeImageAttachmentSlice(alloc, catalog);
+    try std.testing.expectEqualStrings(resumed[0].blob_path.?, catalog[0].blob_path.?);
+    try std.testing.expectEqualStrings("png", catalog[1].inline_data.?);
+    try std.testing.expectEqualStrings("host:new", catalog[1].source_ref.?);
+}
+
 test "full image catalog merges canonical history and current images" {
     const alloc = std.testing.allocator;
     var historical_images = [_]ImageAttachment{.{
@@ -4760,12 +5055,40 @@ test "SessionRuntime.languageSnapshot reads restored language through mutex path
     try std.testing.expectEqual(ConversationLanguage.literal("und-Grek"), runtime.languageSnapshot());
 }
 
-test "SessionRuntime.lastAssistantReply and lastSummary return borrowed stored slices" {
+test "SessionRuntime.copyReplies borrows the latest three nonempty replies" {
     const alloc = std.testing.allocator;
     var runtime: SessionRuntime = .{ .max_history_turns = 0 };
     defer runtime.deinit(alloc);
+    var buffer: [3][]const u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 0), runtime.copyReplies(&buffer).len);
 
-    try std.testing.expect(runtime.lastAssistantReply() == null);
+    try runtime.appendAssistantHistoryTurn(alloc, "first", "one");
+    try runtime.appendAssistantHistoryTurn(alloc, "second", "two");
+    try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
+        .summary = @constCast("summary"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+    } });
+    try runtime.appendAssistantHistoryTurn(alloc, "third", "three");
+    try runtime.appendAssistantHistoryTurn(alloc, "empty", "");
+    try runtime.appendAssistantHistoryTurn(alloc, "fourth", "four");
+    try runtime.appendAssistantHistoryTurn(alloc, "empty", "");
+
+    const replies = runtime.copyReplies(&buffer);
+    try std.testing.expectEqual(@as(usize, 3), replies.len);
+    for (replies, [_][]const u8{ "four", "three", "two" }, [_]usize{ 5, 3, 1 }) |reply, expected, index| {
+        try std.testing.expectEqualStrings(expected, reply);
+        try std.testing.expect(reply.ptr == runtime.agent.history.items[index].assistant.assistant.ptr);
+    }
+}
+
+test "SessionRuntime.copyReplies and lastSummary return borrowed stored slices" {
+    const alloc = std.testing.allocator;
+    var runtime: SessionRuntime = .{ .max_history_turns = 0 };
+    defer runtime.deinit(alloc);
+    var buffer: [3][]const u8 = undefined;
+
+    try std.testing.expectEqual(@as(usize, 0), runtime.copyReplies(&buffer).len);
     try std.testing.expect(runtime.lastSummary() == null);
 
     try runtime.appendHistoryEntry(alloc, .{ .compacted_summary = .{
@@ -4782,7 +5105,7 @@ test "SessionRuntime.lastAssistantReply and lastSummary return borrowed stored s
     try runtime.appendAssistantHistoryTurn(alloc, "second", "two");
     try runtime.appendAssistantHistoryTurn(alloc, "execution only", "");
 
-    const reply = runtime.lastAssistantReply().?;
+    const reply = runtime.copyReplies(&buffer)[0];
     const summary = runtime.lastSummary().?;
     try std.testing.expectEqualStrings("two", reply);
     try std.testing.expectEqualStrings("second summary", summary);
@@ -4919,4 +5242,132 @@ test "image catalog merges a retained recovery image and rejects changed identit
     try std.testing.expectEqual(@as(usize, 7), merged[0].id);
     images[0].snapshot_sha256 = @constCast(text_utils.repeat("b", 64));
     try std.testing.expectError(error.StaleImageCatalog, merge_image_catalog_history_turn(alloc, catalog, turn));
+}
+
+test "a resumed request's note names a tool only when the stopped turn ran one" {
+    const prompt = @constCast("Name the capital.");
+    try std.testing.expectEqualStrings(resumed_request_note_no_tool, resumedRequestNote(&.{}));
+    const plain = [_]HistoryTurn{.{ .interrupted = .{ .user = .{ .text = prompt } } }};
+    try std.testing.expectEqualStrings(resumed_request_note_no_tool, resumedRequestNote(&plain));
+    var repaired = [_]core_types.ToolExecutionStep{.{}};
+    const running = [_]HistoryTurn{.{ .interrupted = .{ .user = .{ .text = prompt }, .execution = .{ .tool_steps = &repaired } } }};
+    try std.testing.expectEqualStrings(resumed_request_prompt, resumedRequestNote(&running));
+    var completed = [_][]u8{@constCast("read_file")};
+    const ran = [_]HistoryTurn{.{ .interrupted = .{ .user = .{ .text = prompt }, .completed_tool_names = &completed } }};
+    try std.testing.expectEqualStrings(resumed_request_prompt, resumedRequestNote(&ran));
+    const answered = [_]HistoryTurn{.{ .assistant = .{ .user = .{ .text = prompt }, .assistant = @constCast("Paris") } }};
+    try std.testing.expectEqualStrings(resumed_request_note_no_tool, resumedRequestNote(&answered));
+}
+
+test "resume turns that ran nothing are dropped, however many stacked up" {
+    const prompt = @constCast("List the planets.");
+    const resume_text = @constCast(resumed_request_prompt);
+    var history: [51]HistoryTurn = undefined;
+    history[0] = .{ .interrupted = .{ .user = .{ .text = prompt } } };
+    for (history[1..]) |*turn| turn.* = .{ .interrupted = .{ .user = .{ .text = resume_text } } };
+    const kept = withoutSupersededResumes(&history);
+    try std.testing.expectEqual(@as(usize, 1), kept.len);
+    try std.testing.expectEqualStrings("List the planets.", kept[0].interrupted.user.text);
+    try std.testing.expectEqual(@as(usize, 0), withoutSupersededResumes(history[1..]).len);
+
+    var repaired = [_]core_types.ToolExecutionStep{.{}};
+    var with_tool = history;
+    with_tool[25] = .{ .interrupted = .{ .user = .{ .text = resume_text }, .execution = .{ .tool_steps = &repaired } } };
+    try std.testing.expectEqual(@as(usize, 26), withoutSupersededResumes(&with_tool).len);
+    try std.testing.expectEqual(@as(usize, 1), withoutSupersededResumes(history[0..1]).len);
+}
+
+fn projectedTexts(arena: Allocator, history: []const HistoryTurn) ![]const []const u8 {
+    var messages: std.ArrayList(core_types.ChatMessage) = .empty;
+    try appendActiveContextHistoryChatMessages(arena, &messages, history, 0);
+    const texts = try arena.alloc([]const u8, messages.items.len);
+    for (messages.items, texts) |chat, *text| text.* = chat.content orelse "";
+    return texts;
+}
+
+test "every request after a resume projects the stopped turn as the resume request did" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const resume_text = @constCast(resumed_request_prompt);
+    const history = [_]HistoryTurn{
+        .{ .interrupted = .{ .user = .{ .text = @constCast("Name the capital.") } } },
+        .{ .assistant = .{ .user = .{ .text = resume_text }, .assistant = @constCast("Paris") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("Name the river.") }, .assistant = @constCast("Seine") } },
+    };
+    const texts = try projectedTexts(arena, &history);
+    try std.testing.expectEqual(@as(usize, 5), texts.len);
+    try std.testing.expectEqualStrings("Name the capital.", texts[0]);
+    try std.testing.expectEqualStrings(resumed_request_note_no_tool, texts[1]);
+    try std.testing.expectEqualStrings("Paris", texts[2]);
+    for (texts) |text| try std.testing.expect(std.mem.find(u8, text, "<turn_aborted>") == null);
+}
+
+test "a resume closed before it ran anything stays out of every later request" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const resume_text = @constCast(resumed_request_prompt);
+    var completed = [_][]u8{@constCast("read_file")};
+    const history = [_]HistoryTurn{
+        .{ .interrupted = .{ .user = .{ .text = @constCast("List the planets.") }, .completed_tool_names = &completed } },
+        .{ .interrupted = .{ .user = .{ .text = resume_text } } },
+        .{ .assistant = .{ .user = .{ .text = resume_text }, .assistant = @constCast("Mercury") } },
+    };
+    const texts = try projectedTexts(arena, &history);
+    var notes: usize = 0;
+    for (texts) |text| {
+        if (std.mem.startsWith(u8, text, "<session_resumed>")) notes += 1;
+        try std.testing.expect(std.mem.find(u8, text, "<turn_aborted>") == null);
+    }
+    try std.testing.expectEqual(@as(usize, 1), notes);
+    var found_caveat = false;
+    for (texts) |text| found_caveat = found_caveat or std.mem.eql(u8, text, resumed_request_prompt);
+    try std.testing.expect(found_caveat);
+}
+
+test "the newest turn can be taken out and given back" {
+    const alloc = std.testing.allocator;
+    var runtime = SessionRuntime.init(8);
+    defer runtime.deinit(alloc);
+    try runtime.appendAssistantHistoryTurn(alloc, "first", "one");
+    try runtime.appendAssistantHistoryTurn(alloc, "second", "two");
+    runtime.unversioned_history_len = 2;
+
+    const taken = runtime.takeNewestTurn().?;
+    try std.testing.expectEqual(@as(usize, 1), runtime.historyLen());
+    try std.testing.expect(taken.unversioned);
+    try std.testing.expectEqual(@as(usize, 1), runtime.unversionedHistoryEnd());
+    try std.testing.expectEqualStrings("second", taken.turn.assistant.user.text);
+
+    runtime.returnNewestTurn(taken);
+    try std.testing.expectEqual(@as(usize, 2), runtime.historyLen());
+    try std.testing.expectEqual(@as(usize, 2), runtime.unversionedHistoryEnd());
+
+    const again = runtime.takeNewestTurn().?;
+    freeHistoryTurn(alloc, again.turn);
+    const first = runtime.takeNewestTurn().?;
+    freeHistoryTurn(alloc, first.turn);
+    try std.testing.expect(runtime.takeNewestTurn() == null);
+}
+
+test "a taken turn goes back after a compaction replaced the history with no room left" {
+    const alloc = std.testing.allocator;
+    var runtime = SessionRuntime.init(8);
+    defer runtime.deinit(alloc);
+    try runtime.appendAssistantHistoryTurn(alloc, "first", "one");
+    try runtime.appendAssistantHistoryTurn(alloc, "stopped", "two");
+    runtime.unversioned_history_len = 2;
+    const taken = runtime.takeNewestTurn().?;
+
+    const compacted = try alloc.alloc(HistoryTurn, 1);
+    compacted[0] = .{ .compacted_summary = .{ .summary = try alloc.dupe(u8, "summary"), .removed_turn_count = 1, .compaction_count = 1 } };
+    runtime.commitCompactedHistory(alloc, compacted);
+    try std.testing.expectEqual(runtime.agent.history.items.len, runtime.agent.history.capacity);
+
+    try runtime.restoreTakenTurn(alloc, taken);
+    try std.testing.expectEqual(@as(usize, 2), runtime.historyLen());
+    try std.testing.expect(runtime.agent.history.items[0] == .compacted_summary);
+    try std.testing.expectEqualStrings("stopped", runtime.agent.history.items[1].assistant.user.text);
+    try std.testing.expectEqual(@as(usize, 2), runtime.unversionedHistoryEnd());
 }

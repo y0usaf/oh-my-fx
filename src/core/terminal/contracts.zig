@@ -1,7 +1,7 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const session_layout = @import("../session/session_layout.zig");
-const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -105,8 +105,6 @@ pub const AttentionState = struct {
     }
 };
 
-/// Cancels only the caller's attention or write lease. It never changes the
-/// terminal lifecycle.
 pub fn cancel_attention(state: AttentionState, actor: ActorRole) AttentionState {
     var next = state;
     switch (actor) {
@@ -295,6 +293,7 @@ pub const StartRequest = struct {
     timeout_ms: ?u64 = null,
     dimensions: ?Dimensions = null,
     persistence: ?StartPersistence = null,
+    retain_in_flight: bool = false,
 };
 
 pub const StartPersistence = struct {
@@ -538,8 +537,6 @@ fn validate_optional_authority_claim(claim: ?AuthorityClaim) error{
     if (claim) |value| try value.validate();
 }
 
-/// Owned semantic request. The caller frees every copied external value with
-/// `deinit` using the allocator passed to `init`.
 pub const OwnedActionRequest = struct {
     value: ActionRequest,
 
@@ -700,6 +697,7 @@ fn clone_start_request(alloc: Allocator, request: StartRequest) Allocator.Error!
         .timeout_ms = request.timeout_ms,
         .dimensions = request.dimensions,
         .persistence = persistence,
+        .retain_in_flight = request.retain_in_flight,
     };
 }
 
@@ -1114,8 +1112,6 @@ pub const RenderCell = struct {
 pub const max_render_cells: usize =
     max_render_snapshot_bytes / @sizeOf(RenderCell);
 
-/// Immutable row-major cell-grid projection. The producer retains ownership
-/// of `cells` and each cell's UTF-8 `text`.
 pub const RenderSnapshot = struct {
     dimensions: Dimensions,
     cursor: RenderCursor,
@@ -1197,8 +1193,6 @@ pub const RenderSnapshot = struct {
     }
 };
 
-/// Owned immutable snapshot copy. The caller frees it with `deinit` using the
-/// allocator passed to `init`.
 pub const OwnedRenderSnapshot = struct {
     dimensions: Dimensions,
     cursor: RenderCursor,
@@ -1766,6 +1760,10 @@ pub const StructuredError = struct {
     pub fn validate(self: StructuredError) error{InvalidSessionId}!void {
         if (self.session_id) |session_id| try validate_session_id(session_id);
     }
+
+    pub fn isBusyRefusal(self: StructuredError) bool {
+        return self.code == .capacity_exceeded and self.retryable;
+    }
 };
 
 pub const SessionFacts = struct {
@@ -2058,8 +2056,6 @@ pub const OwnedSuccessResult = union(enum) {
     }
 };
 
-/// Owned semantic result. The caller frees every copied external value with
-/// `deinit` using the allocator passed to `init`.
 pub const OwnedResult = union(enum) {
     success: OwnedSuccessResult,
     failure: StructuredError,
@@ -2243,6 +2239,13 @@ fn deinit_success_result(alloc: Allocator, result: *OwnedSuccessResult) void {
         .close => |value| deinit_session_facts(alloc, value.session),
     }
     result.* = undefined;
+}
+
+test "only a retryable capacity failure is a busy refusal" {
+    try std.testing.expect((StructuredError{ .action = .signal, .code = .capacity_exceeded, .retryable = true }).isBusyRefusal());
+    try std.testing.expect(!(StructuredError{ .action = .wait, .code = .capacity_exceeded }).isBusyRefusal());
+    try std.testing.expect(!(StructuredError{ .action = .wait, .code = .session_lost, .retryable = true }).isBusyRefusal());
+    try std.testing.expect(!(StructuredError{ .action = .close, .code = .session_not_found }).isBusyRefusal());
 }
 
 test "action requests own every accepted action input" {
@@ -2791,7 +2794,7 @@ test "authority wire encoding excludes host-authenticated process ownership" {
     };
     var output: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer output.deinit();
-    try std.json.Stringify.value(claim, .{}, &output.writer);
+    try text_utils.writeJsonCompact(claim, &output.writer);
     try std.testing.expect(std.mem.find(
         u8,
         output.written(),

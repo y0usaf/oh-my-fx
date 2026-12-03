@@ -28,9 +28,6 @@ pub const UrlOpener = struct {
         []const u8,
     ) UrlOpenError!bool,
 
-    /// Borrows `url` for this call. The caller retains ownership. Returns
-    /// `false` when the host cannot launch the URL so callers can keep a
-    /// manual fallback available.
     pub fn open(
         self: UrlOpener,
         alloc: std.mem.Allocator,
@@ -57,9 +54,6 @@ pub const TerminalTitle = struct {
     set_fn: *const fn (?*anyopaque, []const u8) void,
     clear_fn: *const fn (?*anyopaque) void,
 
-    /// Borrows `label` for this call. Callers resolve what the label says; the
-    /// provider only renders it. Terminal write failures are intentionally
-    /// non-fatal because the title is presentation metadata.
     pub fn set(self: TerminalTitle, label: []const u8) void {
         self.set_fn(self.context, label);
     }
@@ -115,14 +109,10 @@ pub const SecretStore = struct {
         return self.is_disabled_fn(self.context);
     }
 
-    /// Reports only whether a secret exists. No secret bytes are returned or
-    /// transferred across this host boundary.
     pub fn presence(self: SecretStore) SecretStorePresence {
         return self.presence_fn(self.context);
     }
 
-    /// Returns an owned secret, or null when none is stored. The caller must
-    /// zero and free a returned secret with the allocator passed to this call.
     pub fn load(
         self: SecretStore,
         alloc: std.mem.Allocator,
@@ -130,7 +120,6 @@ pub const SecretStore = struct {
         return self.load_fn(self.context, alloc);
     }
 
-    /// Borrows `value` for this call. The caller retains ownership.
     pub fn store(
         self: SecretStore,
         alloc: std.mem.Allocator,
@@ -139,8 +128,6 @@ pub const SecretStore = struct {
         return self.store_fn(self.context, alloc, value);
     }
 
-    /// Lets the host collect and store a secret without exposing its bytes to
-    /// Core. Returns false when the host has no interactive secret prompt.
     pub fn storeInteractive(
         self: SecretStore,
     ) SecretStoreWriteError!bool {
@@ -190,7 +177,13 @@ fn unavailableSecretStoreInteractiveWrite(
     return false;
 }
 
-pub const ClipboardError = error{CopyFailed};
+pub const ClipboardError = error{
+    CopyFailed,
+    ReadFailed,
+    ReadTimedOut,
+    ReadTooLarge,
+    OutOfMemory,
+};
 
 pub const unavailable_clipboard = Clipboard{
     .copy_fn = copyUnavailable,
@@ -204,6 +197,10 @@ fn copy_file_unavailable(_: ?*anyopaque, _: std.mem.Allocator, _: []const u8) Cl
     return false;
 }
 
+fn read_text_unavailable(_: ?*anyopaque, _: std.mem.Allocator) ClipboardError!?[]u8 {
+    return null;
+}
+
 pub const Clipboard = struct {
     context: ?*anyopaque = null,
     copy_fn: *const fn (
@@ -215,9 +212,11 @@ pub const Clipboard = struct {
         std.mem.Allocator,
         []const u8,
     ) ClipboardError!bool = copy_file_unavailable,
+    read_text_fn: *const fn (
+        ?*anyopaque,
+        std.mem.Allocator,
+    ) ClipboardError!?[]u8 = read_text_unavailable,
 
-    /// Borrows `text` for this call. The caller retains ownership. Returns
-    /// `false` when the host has no clipboard implementation.
     pub fn copy(
         self: Clipboard,
         text: []const u8,
@@ -225,14 +224,19 @@ pub const Clipboard = struct {
         return self.copy_fn(self.context, text);
     }
 
-    /// Borrows `path` for this call. The caller retains ownership. Returns
-    /// `false` when the host cannot publish file references to its clipboard.
     pub fn copy_file(
         self: Clipboard,
         alloc: std.mem.Allocator,
         path: []const u8,
     ) ClipboardError!bool {
         return self.copy_file_fn(self.context, alloc, path);
+    }
+
+    pub fn readText(
+        self: Clipboard,
+        alloc: std.mem.Allocator,
+    ) ClipboardError!?[]u8 {
+        return self.read_text_fn(self.context, alloc);
     }
 };
 
@@ -271,8 +275,6 @@ pub fn nativeForOs(os_tag: std.Target.Os.Tag) Capabilities {
     };
 }
 
-/// Returns an owned description of the current operating system. The caller
-/// owns the returned slice and must free it with `alloc`.
 pub fn operatingSystemText(alloc: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
     if (comptime wasm.isTarget(builtin.target.cpu.arch)) {
         return wasm.operatingSystemText(alloc, builtin.target.os.tag);

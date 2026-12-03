@@ -1,7 +1,5 @@
 const std = @import("std");
 
-/// Incrementally estimates raw model or request text without making the result
-/// depend on transport chunk boundaries.
 pub const StreamingEstimator = struct {
     settled_tokens: u64 = 0,
     span_bytes: u64 = 0,
@@ -30,7 +28,6 @@ pub const StreamingEstimator = struct {
     }
 };
 
-/// Estimated tokens of one complete text.
 pub fn textTokens(text: []const u8) usize {
     var estimator = StreamingEstimator{};
     estimator.consume(text);

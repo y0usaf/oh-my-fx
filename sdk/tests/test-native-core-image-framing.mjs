@@ -51,6 +51,16 @@ try {
         { type: "tool-call", toolCallId: "images1", toolName: "screenshots", input: {} },
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       );
+      if (requests === 3) {
+        assert.ok(init.body.length <= 8 * 1024 * 1024 - 144 * 1024);
+        const body = Buffer.from(init.body).toString("utf8");
+        assert.equal(body.split(data).length - 1, 1, "only the newer image stays");
+        assert.match(body, /not sent to keep the request under the provider's size limit/);
+        return sse(
+          { type: "text-delta", delta: "read the text" },
+          { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+        );
+      }
       assert.equal(requests, 2);
       assert.ok(init.body.length < 8 * 1024 * 1024);
       assert.ok(Buffer.from(init.body).toString("base64").length > 8 * 1024 * 1024);
@@ -76,10 +86,11 @@ try {
   assert.equal(toolCalls, 1);
   assert.equal(requests, 2);
 
-  // The retained images plus this prompt exceed the unchanged raw request budget.
-  await assert.rejects(agent.prompt("x".repeat(2 * 1024 * 1024)).result, /HostStreamBackpressure/);
-  assert.equal(requests, 2, "an oversized raw request must not reach host fetch");
-  console.log("native image framing passed: accepted images survive base64 framing; oversized raw requests stay bounded");
+  assert.equal((await agent.prompt("x".repeat(2 * 1024 * 1024)).result).stopReason, "end_turn");
+  assert.equal(requests, 3);
+  await assert.rejects(agent.prompt("z".repeat(6.5 * 1024 * 1024)).result, /HostStreamBackpressure/);
+  assert.equal(requests, 3, "an oversized request must not reach host fetch");
+  console.log("native image framing passed: accepted images survive base64 framing; requests past the bridge leave out their oldest images");
 } finally {
   clearTimeout(timer);
   await agent?.close();

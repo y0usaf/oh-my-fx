@@ -1,8 +1,3 @@
-// U05 tool catalog, step 6: the catalog core (src/mcp/core/catalog.zig) and
-// the tool store (src/mcp/protocol/tools.zig), driven by
-// tests/tla/drivers/mcp/labs/stdio_lab.zig against the scripted fake server after real era
-// detection. Every scenario checks the catalog, era, stdio, and request
-// traces against their models, and the requests the server actually received.
 
 import type { Rule } from "../fakes/stdio";
 import { expectFinal, labScenario, type LabCase, type Seen } from "../lab";
@@ -18,7 +13,6 @@ const tool = (name: string) => ({ name, inputSchema: { type: "object" } });
 const page = (names: string[], extra: Record<string, unknown> = {}) => ({ tools: names.map(tool), ...extra });
 const ping = (before: unknown[] = []): Rule => ({ method: "ping", before, result: {} });
 
-// What the server received: each request's method, with the cursor of tools/list requests.
 function received(log: { dir: string; line: string }[]): string[] {
   return log
     .filter((l) => l.dir === "in")
@@ -35,7 +29,6 @@ function same(got: unknown, want: unknown, what: string): string | null {
   return JSON.stringify(got) === JSON.stringify(want) ? null : `${what} were ${JSON.stringify(got)}, expected ${JSON.stringify(want)}`;
 }
 
-// Detection, then the catalog, on one preferred modern version.
 function catalogScenario(c: Omit<LabCase, "unit" | "requestTrace" | "era" | "catalog"> & { maxPages?: number; modelPages?: number; catalogVerdict?: "ACCEPTED" | "REJECTED" }): Scenario {
   const maxPages = c.maxPages ?? 100;
   return labScenario({
@@ -141,6 +134,58 @@ export const scenarios: Scenario[] = [
     rules: [discover, { method: "tools/list", error: { code: -32603, message: "Internal error" } }],
     script: [...START, "tools", "expect catalog-idle", "tools", "expect catalog-idle", ...STOP],
     check: (lines, _, log) => same(events(lines), ["fail", "fail"], "catalog results") ?? same(received(log), ["server/discover", "tools/list", "tools/list"], "requests"),
+  }),
+  catalogScenario({
+    name: "u05-refusal-survives-an-unanswered-listing-and-ends-with-a-new-process",
+    description: "A page the server answered with an error is a refusal; a listing it never answers (it dies) leaves that as it was; a new process clears it, and its first page is refused again (the fake's rules start over with each process). Each step's `refused` is matched against the model (RefusedIffLastAnswerRefused)",
+    rules: [
+      discover,
+      { method: "tools/list", times: 1, error: { code: -32603, message: "Internal error" } },
+      { method: "tools/list", times: 1, noReply: true, then: "crash" },
+    ],
+    labFlags: ["--backoff-ms", "20"],
+    script: [...START, "tools", "expect catalog-idle", "tools", "expect catalog-idle", "expect idle", "start", "expect era-modern", "tools", "expect catalog-idle", ...STOP],
+    check: (lines, final, log) =>
+      same(events(lines), ["fail", "fail", "fail"], "catalog results") ??
+      same(received(log), ["server/discover", "tools/list", "tools/list", "server/discover", "tools/list"], "requests") ??
+      expectFinal(final, { catalog: "none", tools: 0 }),
+  }),
+  catalogScenario({
+    name: "u05-refusal-ends-with-a-list",
+    description: "A refused page, then a page the server answers well: the published list ends the refusal. Each step's `refused` is matched against the model (RefusedIffLastAnswerRefused)",
+    rules: [discover, { method: "tools/list", times: 1, error: { code: -32603, message: "Internal error" } }, { method: "tools/list", result: page(["a"], { ttlMs: 60000 }) }],
+    script: [...START, "tools", "expect catalog-idle", "tools", "expect catalog-fresh", ...STOP],
+    check: (lines, final, log) =>
+      same(events(lines), ["fail", "publish a"], "catalog results") ??
+      same(received(log), ["server/discover", "tools/list", "tools/list"], "requests") ??
+      expectFinal(final, { catalog: "fresh", tools: 1 }),
+  }),
+  catalogScenario({
+    name: "u05-page-expires-during-listing",
+    description: "A page whose TTL runs out before the listing ends leaves the list stale at once: each page is fresh for its own TTL from its own arrival",
+    rules: [
+      discover,
+      { method: "tools/list", cursor: null, result: page(["a"], { nextCursor: "p2", ttlMs: 100 }) },
+      { method: "tools/list", cursor: "p2", delayMs: 300, result: page(["b"], { ttlMs: 60000 }) },
+    ],
+    script: [...START, "tools", "expect catalog-stale 3000", "tools", "expect catalog-stale 3000", ...STOP],
+    check: (lines, _, log) =>
+      same(events(lines), ["publish (not cached) a,b", "publish (not cached) a,b"], "catalog results") ??
+      same(received(log).filter((m) => m.startsWith("tools/list")).length, 4, "tools/list requests"),
+  }),
+  catalogScenario({
+    name: "u05-failed-refresh-keeps-last",
+    description: "A re-list that fails after list_changed hands the waiters the last list, still stale, and every next need lists again",
+    rules: [
+      discover,
+      { method: "tools/list", times: 1, result: page(["a"], { ttlMs: 60000 }) },
+      ping([LIST_CHANGED]),
+      { method: "tools/list", error: { code: -32603, message: "Internal error" } },
+    ],
+    script: [...START, "tools", "expect catalog-fresh", "request ping", "outcome 3 result", "expect catalog-stale", "tools", "expect catalog-stale", "tools", "expect catalog-stale", ...STOP],
+    check: (lines, _, log) =>
+      same(events(lines), ["publish a", "serve_last (not cached) a", "serve_last (not cached) a"], "catalog results") ??
+      same(received(log), ["server/discover", "tools/list", "ping", "tools/list", "tools/list"], "requests"),
   }),
   catalogScenario({
     name: "u05-needs-join",

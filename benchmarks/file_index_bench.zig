@@ -1,10 +1,3 @@
-//! Shipping latency gate for typed `FileIndex` fuzzy search.
-//!
-//! The benchmark builds a deterministic mixed file/directory inventory
-//! through the production synthetic builder, then measures the complete
-//! typed-result path, including final match-span reconstruction.
-//!
-//!     zig build run-bench-file-index -Doptimize=ReleaseFast -- 100000 500
 
 const std = @import("std");
 const file_index = @import("file_index");

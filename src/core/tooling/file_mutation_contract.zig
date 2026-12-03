@@ -64,8 +64,6 @@ pub const ResolvedPermissionTarget = struct {
     expected_identity: ?FileIdentity,
 };
 
-/// Owns the policy-neutral canonical target and filesystem identity proof for
-/// one decoded write_file or edit_file call.
 pub const ResolvedFileMutationTargets = struct {
     canonical_target_path: []const u8,
     anchor: VerifiedTraversalAnchor,
@@ -462,6 +460,7 @@ pub const FileTargetResolutionFailure = enum {
     path_state_changed,
     unsupported_path_operation,
     filesystem_unavailable,
+    hooks_trust_file,
 };
 
 pub const Kind = enum {
@@ -607,13 +606,18 @@ pub const PrepareResult = union(enum) {
     semantic_failure: []const u8,
 };
 
+pub const EditFailureDetail = enum { plain, file_lines };
+
 pub const FileExecutionAuthorization = struct {
     input: FileMutationInput,
     policy_targets: PolicyEvaluatedFileTargets,
     prepared: ?PreparedFileMutation = null,
     grant_offer: ?FileGrantOffer = null,
+    approved_once_grants: []const types.PermissionGrant = &.{},
+    approved_always_read_grants: []const types.PermissionGrant = &.{},
     approval_intent: ?FileApprovalIntent = null,
     read_disclosure_required: bool = false,
+    edit_failure_detail: EditFailureDetail = .plain,
 };
 
 fn sliceEql(comptime T: type, a: []const T, b: []const T) bool {

@@ -20,9 +20,6 @@ pub const Registry = struct {
         return null;
     }
 
-    /// The registered mode that applies `permission_mode`: the default mode
-    /// when it does, otherwise the first that does, or null when none does.
-    /// Sessions use it to start in the saved permission mode.
     pub fn forPermission(self: Registry, permission_mode: PermissionMode) ?*const ModeSpec {
         if (self.lookup(self.default_mode_id)) |mode| {
             if (mode.permission_mode == permission_mode) return mode;
@@ -33,8 +30,6 @@ pub const Registry = struct {
         return null;
     }
 
-    /// The mode a new session starts in under `permission_mode`: the mode
-    /// that applies it, or the default mode when none does.
     pub fn startingModeId(self: Registry, permission_mode: PermissionMode) []const u8 {
         const mode = self.forPermission(permission_mode) orelse return self.default_mode_id;
         return mode.id;

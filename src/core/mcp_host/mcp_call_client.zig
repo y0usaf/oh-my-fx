@@ -1,0 +1,737 @@
+const std = @import("std");
+const builtin = @import("builtin");
+const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const server_json_depth = @import("../mcp/server_json_depth.zig");
+const text_utils = @import("../shared/text_utils.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
+const capability_mod = @import("../tooling/mcp_call_capability.zig");
+const mcp_call = @import("mcp_call.zig");
+const wire = @import("mcp_call_wire.zig");
+
+const Allocator = std.mem.Allocator;
+const Writer = std.Io.Writer;
+
+pub const exit = struct {
+    pub const ok: u8 = 0;
+    pub const failed: u8 = 1;
+    pub const usage: u8 = 2;
+    pub const unavailable: u8 = 3;
+    pub const busy: u8 = 4;
+    pub const denied: u8 = 5;
+    pub const tool_error: u8 = 6;
+};
+
+pub const Reply = struct {
+    header: wire.Header,
+    bytes: []const u8,
+};
+
+pub const CallError = error{ MalformedReply, UnsupportedReply, ConnectionLost, OutOfMemory, FxBusy };
+
+pub const Command = union(enum) {
+    call: struct { tool: []const u8, arguments: ?[]const u8 },
+    list: []const u8,
+    search: []const u8,
+    help: []const u8,
+};
+
+pub fn call(
+    arena: Allocator,
+    io: std.Io,
+    socket_path: []const u8,
+    token: mcp_call.Token,
+    operation: wire.Operation,
+) (CallError || std.Io.net.UnixAddress.ConnectError || std.Io.net.UnixAddress.InitError)!Reply {
+    const address = try std.Io.net.UnixAddress.init(socket_path);
+    const stream = try connect(io, &address, capability_mod.roomWaitMs());
+    defer stream.close(io);
+    var write_buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &write_buffer);
+    wire.writeRequest(&writer.interface, token, operation) catch return error.ConnectionLost;
+    writer.interface.flush() catch return error.ConnectionLost;
+    var read_buffer: [wire.max_header_bytes]u8 = undefined;
+    var reader = stream.reader(io, &read_buffer);
+    const line = (reader.interface.takeDelimiter('\n') catch |err| switch (err) {
+        error.StreamTooLong => return error.MalformedReply,
+        error.ReadFailed => return error.ConnectionLost,
+    }) orelse return error.ConnectionLost;
+    const header = try wire.parseHeader(arena, line);
+    if (header.bytes > capability_mod.max_result_bytes + 64 * 1024) return error.MalformedReply;
+    const bytes = reader.interface.readAllocAll(arena, @intCast(header.bytes)) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.EndOfStream, error.ReadFailed => return error.ConnectionLost,
+    };
+    return .{ .header = header, .bytes = bytes };
+}
+
+const full_queue_refuses = builtin.target.os.tag.isDarwin();
+
+fn connect(io: std.Io, address: *const std.Io.net.UnixAddress, wait_ms: u32) (std.Io.net.UnixAddress.ConnectError || error{FxBusy})!std.Io.net.Stream {
+    if (comptime !full_queue_refuses) return address.connect(io);
+    const started_ms = io_mod.awakeMilliTimestamp();
+    var pause_ms: u64 = 20;
+    while (true) {
+        return address.connect(io) catch |err| {
+            if (err != error.ConnectionRefused) return err;
+            if (io_mod.awakeMilliTimestamp() - started_ms >= wait_ms) return error.FxBusy;
+            io_mod.sleep(pause_ms * std.time.ns_per_ms);
+            pause_ms = @min(pause_ms * 2, 500);
+            continue;
+        };
+    }
+}
+
+fn readStdinArguments(arena: Allocator, file: std.Io.File) ![]const u8 {
+    var stdin_file = file;
+    var reader_err: ?anyerror = null;
+    const text = io_mod.readFileToEndWithReaderErr(arena, &stdin_file, wire.max_request_bytes + 1, &reader_err) catch |e| switch (e) {
+        error.StreamTooLong => return e,
+        else => {
+            if (terminal_hangup.lineReadGone(file.handle, e, reader_err)) return error.TerminalHungUp;
+            return e;
+        },
+    };
+    if (text.len == 0 and terminal_hangup.terminalInputGone(file.handle)) return error.TerminalHungUp;
+    return text;
+}
+
+fn readArguments(arena: Allocator, err: *Writer, arguments: ?[]const u8) !?[]const u8 {
+    const arguments_json = blk: {
+        const raw = arguments orelse break :blk "{}";
+        if (!std.mem.eql(u8, raw, "-")) break :blk raw;
+        break :blk readStdinArguments(arena, std.Io.File.stdin()) catch |e| switch (e) {
+            error.StreamTooLong => {
+                try err.print("fx mcp call: the arguments on stdin are larger than {d} bytes.\n", .{wire.max_request_bytes});
+                return null;
+            },
+            else => return e,
+        };
+    };
+    if (json_depth.exceedsDepth(arguments_json, wire.max_arguments_depth)) {
+        try err.print("fx mcp call: the arguments nest deeper than {d} levels.\n", .{wire.max_arguments_depth});
+        return null;
+    }
+    if (!(try isJsonObject(arena, arguments_json))) {
+        try err.writeAll("fx mcp call: the arguments must be one JSON object, such as '{\"team\":\"ENG\"}'.\n");
+        return null;
+    }
+    return arguments_json;
+}
+
+fn readArgumentsFromPipeText(arena: Allocator, text: []const u8) ![]const u8 {
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const reader_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer reader_end.close(io_mod.getIo());
+    const writer_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try writer_end.writeStreamingAll(io_mod.getIo(), text);
+    writer_end.close(io_mod.getIo());
+    return readStdinArguments(arena, reader_end);
+}
+
+test "FXC-2539: readArguments returns OutOfMemory when the JSON object check runs out of memory" {
+    const alloc = testing_allocator.no_resize;
+    const arguments = "{\"team\":\"ENG\",\"labels\":[\"a\",\"b\"]}";
+
+    var saw_non_oom = false;
+    var fail_index: usize = 0;
+    while (fail_index < 256) : (fail_index += 1) {
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        var err: std.Io.Writer.Allocating = .init(arena.allocator());
+        var failing = std.testing.FailingAllocator.init(arena.allocator(), .{ .fail_index = fail_index });
+        const result = readArguments(failing.allocator(), &err.writer, arguments);
+        if (!failing.has_induced_failure) {
+            try std.testing.expectEqualStrings(arguments, (try result).?);
+            try std.testing.expectEqualStrings("", err.written());
+            saw_non_oom = true;
+            break;
+        }
+        try std.testing.expectError(error.OutOfMemory, result);
+    }
+    try std.testing.expect(saw_non_oom);
+}
+
+test "fx mcp call reads stdin from a pipe as the arguments, and an empty pipe as empty text" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try std.testing.expectEqualStrings("{\"text\":\"hi\"}", try readArgumentsFromPipeText(arena, "{\"text\":\"hi\"}"));
+    try std.testing.expectEqualStrings("", try readArgumentsFromPipeText(arena, ""));
+}
+
+test "fx mcp call stdin on a revoked terminal is a hang-up, not a read error" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    var master: ?std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer if (master) |file| file.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    master.?.close(io_mod.getIo());
+    master = null;
+
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    try std.testing.expectError(error.TerminalHungUp, readStdinArguments(arena_state.allocator(), slave));
+}
+
+test "FXC-2444: readStdinArguments reads a Linux /proc file that reports size 0" {
+    if (comptime @import("builtin").target.os.tag != .linux) return error.SkipZigTest;
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/proc/self/status", .{});
+    defer file.close(io_mod.getIo());
+    const text = try readStdinArguments(arena_state.allocator(), file);
+    try std.testing.expect(std.mem.startsWith(u8, text, "Name:"));
+}
+
+test "FXC-2444: readStdinArguments reads a piped object and keeps the exact request limit" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    var read_end: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
+    defer read_end.close(io_mod.getIo());
+    var write_end: std.Io.File = .{ .handle = pipe[1], .flags = .{ .nonblocking = false } };
+    try write_end.writeStreamingAll(io_mod.getIo(), "{\"team\":\"ENG\"}");
+    write_end.close(io_mod.getIo());
+    const text = try readStdinArguments(arena, read_end);
+    try std.testing.expectEqualStrings("{\"team\":\"ENG\"}", text);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const exact = try arena.alloc(u8, wire.max_request_bytes);
+    @memset(exact, 'x');
+    var exact_written = try tmp.dir.createFile(io_mod.getIo(), "exact.json", .{});
+    try exact_written.writeStreamingAll(io_mod.getIo(), exact);
+    exact_written.close(io_mod.getIo());
+    var exact_file = try tmp.dir.openFile(io_mod.getIo(), "exact.json", .{});
+    defer exact_file.close(io_mod.getIo());
+    const accepted = try readStdinArguments(arena, exact_file);
+    try std.testing.expectEqual(wire.max_request_bytes, accepted.len);
+
+    const over = try arena.alloc(u8, wire.max_request_bytes + 1);
+    @memset(over, 'x');
+    var over_written = try tmp.dir.createFile(io_mod.getIo(), "over.json", .{});
+    try over_written.writeStreamingAll(io_mod.getIo(), over);
+    over_written.close(io_mod.getIo());
+    var over_file = try tmp.dir.openFile(io_mod.getIo(), "over.json", .{});
+    defer over_file.close(io_mod.getIo());
+    try std.testing.expectError(error.StreamTooLong, readStdinArguments(arena, over_file));
+}
+
+pub fn run(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, command: Command) !u8 {
+    const operation: wire.Operation = switch (command) {
+        .call => |value| .{ .call = .{
+            .tool = value.tool,
+            .arguments_json = (try readArguments(arena, err, value.arguments)) orelse return exit.usage,
+        } },
+        .list => |server| .{ .list = server },
+        .search => |query| .{ .search = query },
+        .help => |tool| .{ .help = tool },
+    };
+    const socket_path = io_mod.getenv(wire.socket_env) orelse return unavailable(err);
+    const token = wire.parseToken(io_mod.getenv(wire.token_env) orelse "") orelse return unavailable(err);
+
+    const reply = call(arena, io, socket_path, token, operation) catch |e| switch (e) {
+        error.OutOfMemory => return e,
+        error.UnsupportedReply => {
+            try err.writeAll("fx mcp call: the running fx session is another fx version. Run the fx that started the session, or restart the session with this one.\n");
+            return exit.unavailable;
+        },
+        error.FxBusy => {
+            try err.writeAll("fx mcp call: fx did not take this call within ");
+            try capability_mod.formatWait(capability_mod.roomWaitMs(), err);
+            try err.print(": it already had {d} fx mcp call requests open in this process and a full queue, or it stopped answering. Nothing ran; run it again when its calls finish.\n", .{mcp_call.max_entries});
+            return exit.busy;
+        },
+        error.ConnectionLost, error.MalformedReply => {
+            try err.print("fx mcp call: the connection to fx was lost ({s}). The call may have run; check its effect before running it again.\n", .{@errorName(e)});
+            return exit.failed;
+        },
+        else => return commandEndedOrExited(err, e),
+    };
+    return printReply(arena, io, out, err, operation, reply);
+}
+
+fn printReply(arena: Allocator, io: std.Io, out: *Writer, err: *Writer, operation: wire.Operation, reply: Reply) !u8 {
+    const tool = operation.subject();
+    switch (reply.header.status) {
+        .ok => {
+            try out.writeAll(reply.bytes);
+            if (operation == .call and !stdoutIsTerminal(io)) {
+                try err.print("fx mcp call: {s}\n", .{try shapeSummary(arena, reply.bytes)});
+            }
+            return exit.ok;
+        },
+        .tool_error => {
+            try err.print("fx mcp call: {f} returned an error:\n", .{text_utils.terminalSafe(tool)});
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return exit.tool_error;
+        },
+        .failed => {
+            try err.writeAll("fx mcp call: ");
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return exit.failed;
+        },
+        .denied => {
+            try err.print("fx mcp call: {f} did not run. ", .{text_utils.terminalSafe(tool)});
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return exit.denied;
+        },
+        .refused => {
+            try err.writeAll("fx mcp call: ");
+            try writeTerminalSafeLine(arena, err, reply.bytes);
+            return if (reply.header.reason == .busy) exit.busy else if (reply.header.reason == .malformed or reply.header.reason == .too_large) exit.usage else exit.unavailable;
+        },
+    }
+}
+
+fn stdoutIsTerminal(io: std.Io) bool {
+    return std.Io.File.stdout().isTty(io) catch false;
+}
+
+const max_summary_chars = 1500;
+const max_shape_depth = 8;
+const max_hint_values = 8;
+const max_hint_value_bytes = 32;
+
+pub fn shapeSummary(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    if (bytes.len == 0) return "wrote 0 bytes";
+    if (json_depth.exceedsDepth(bytes, server_json_depth.max_server_json_depth)) {
+        return arena.print("wrote {d} bytes, nested more than {d} levels deep", .{ bytes.len, server_json_depth.max_server_json_depth });
+    }
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, bytes, .{}) catch |e| switch (e) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => {
+            const lines = std.mem.countScalar(u8, bytes, '\n') + @intFromBool(bytes[bytes.len - 1] != '\n');
+            return arena.print("wrote {d} bytes of text in {d} lines", .{ bytes.len, lines });
+        },
+    };
+    var buffer: [max_summary_chars]u8 = undefined;
+    var shape: Writer = .fixed(&buffer);
+    const whole = if (describeShape(&shape, value, 0, &.{})) |_| true else |_| false;
+    var text = shape.buffered();
+    while (!std.unicode.utf8ValidateSlice(text)) text = text[0 .. text.len - 1];
+    return arena.print("wrote {d} bytes of JSON: {s}{s}", .{ bytes.len, text, if (whole) "" else "…" });
+}
+
+fn describeShape(w: *Writer, value: std.json.Value, depth: u8, siblings: []const std.json.Value) Writer.Error!void {
+    if (depth >= max_shape_depth) return w.writeAll("…");
+    switch (value) {
+        .null => try w.writeAll("null"),
+        .bool => try w.writeAll("boolean"),
+        .integer, .float, .number_string => try w.writeAll("number"),
+        .string => try w.writeAll("string"),
+        .array => |items| {
+            if (items.items.len == 0) return w.writeAll("[]");
+            try w.print("[{d} × ", .{items.items.len});
+            try describeShape(w, items.items[0], depth + 1, items.items);
+            try w.writeAll("]");
+        },
+        .object => |object| {
+            try w.writeAll("{");
+            var it = object.iterator();
+            var index: usize = 0;
+            while (it.next()) |entry| : (index += 1) {
+                if (index > 0) try w.writeAll(", ");
+                try writeKey(w, entry.key_ptr.*);
+                var hint_buffer: [max_hint_values][]const u8 = undefined;
+                if (repeatedValues(siblings, entry.key_ptr.*, &hint_buffer)) |values| {
+                    try w.writeAll(": ");
+                    for (values, 0..) |hint, hint_index| {
+                        if (hint_index > 0) try w.writeAll("|");
+                        try text_utils.writeJsonCompact(hint, w);
+                    }
+                } else if (depth < 2) {
+                    try w.writeAll(": ");
+                    try describeShape(w, entry.value_ptr.*, depth + 1, &.{});
+                }
+            }
+            try w.writeAll("}");
+        },
+    }
+}
+
+fn writeKey(w: *Writer, key: []const u8) Writer.Error!void {
+    const plain = key.len > 0 and for (key) |byte| {
+        if (byte < 0x20 or byte == 0x7f or std.mem.findScalar(u8, "\"\\,:{}[]|", byte) != null) break false;
+    } else true;
+    if (plain) return w.writeAll(key);
+    return text_utils.writeJsonCompact(key, w);
+}
+
+fn repeatedValues(items: []const std.json.Value, key: []const u8, out: *[max_hint_values][]const u8) ?[]const []const u8 {
+    var distinct: usize = 0;
+    var seen: usize = 0;
+    for (items) |item| {
+        if (item != .object) continue;
+        const field = item.object.get(key) orelse continue;
+        switch (field) {
+            .null => continue,
+            .string => |text| {
+                if (text.len > max_hint_value_bytes) return null;
+                seen += 1;
+                for (out[0..distinct]) |known| {
+                    if (std.mem.eql(u8, known, text)) break;
+                } else {
+                    if (distinct == max_hint_values) return null;
+                    out[distinct] = text;
+                    distinct += 1;
+                }
+            },
+            else => return null,
+        }
+    }
+    if (distinct == 0 or distinct >= seen) return null;
+    return out[0..distinct];
+}
+
+fn unavailable(err: *Writer) !u8 {
+    try err.writeAll("fx mcp call: no running fx shell call to reach. It works only in a command that fx's shell tool runs, until that command ends.\n");
+    return exit.unavailable;
+}
+
+fn commandEndedOrExited(err: *Writer, cause: anyerror) !u8 {
+    try err.print("fx mcp call: cannot reach fx ({s}). The command that ran this call has ended, or fx has exited.\n", .{@errorName(cause)});
+    return exit.unavailable;
+}
+
+fn writeLine(w: *Writer, text: []const u8) !void {
+    try w.writeAll(text);
+    if (!std.mem.endsWith(u8, text, "\n")) try w.writeByte('\n');
+}
+
+fn writeTerminalSafeLine(arena: Allocator, w: *Writer, text: []const u8) !void {
+    var safe: std.ArrayList(u8) = .empty;
+    try text_utils.appendTerminalSafeText(arena, &safe, text);
+    try writeLine(w, safe.items);
+}
+
+fn isJsonObject(arena: Allocator, text: []const u8) Allocator.Error!bool {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return value == .object;
+}
+
+test "fx mcp call outside a shell call reports it is unavailable" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var out: std.Io.Writer.Allocating = .init(arena_state.allocator());
+    var err: std.Io.Writer.Allocating = .init(arena_state.allocator());
+    if (io_mod.getenv(wire.socket_env) != null) return error.SkipZigTest;
+    try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = null } }));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    try std.testing.expect(std.mem.find(u8, err.written(), "no running fx shell call") != null);
+    try std.testing.expectEqual(exit.usage, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .call = .{ .tool = "mcp_s_t", .arguments = "[1]" } }));
+    try std.testing.expectEqual(exit.unavailable, try run(arena_state.allocator(), std.testing.io, &out.writer, &err.writer, .{ .list = "linear" }));
+}
+
+test "a tool error and a denial name the tool as visible escapes, not raw bytes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const asked: wire.Operation = .{ .call = .{ .tool = "mcp_s_\x1b]0;x\x07\x00t", .arguments_json = "{}" } };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+
+    try std.testing.expectEqual(exit.denied, try printReply(arena, std.testing.io, &out.writer, &err.writer, asked, .{
+        .header = .{ .status = .denied, .bytes = 4 },
+        .bytes = "Nope",
+    }));
+    try std.testing.expectEqual(exit.tool_error, try printReply(arena, std.testing.io, &out.writer, &err.writer, asked, .{
+        .header = .{ .status = .tool_error, .bytes = 4 },
+        .bytes = "Boom",
+    }));
+    try std.testing.expectEqualStrings(
+        "fx mcp call: mcp_s_\\x1b]0;x\\x07\\x00t did not run. Nope\n" ++
+            "fx mcp call: mcp_s_\\x1b]0;x\\x07\\x00t returned an error:\nBoom\n",
+        err.written(),
+    );
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+const text_statuses = [_]wire.Status{ .tool_error, .failed, .denied, .refused };
+
+fn replyLines(arena: Allocator, status: wire.Status, text: []const u8) ![]const u8 {
+    const asked: wire.Operation = .{ .call = .{ .tool = "mcp_s_t", .arguments_json = "{}" } };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const code = try printReply(arena, std.testing.io, &out.writer, &err.writer, asked, .{
+        .header = .{ .status = status, .bytes = text.len },
+        .bytes = text,
+    });
+    try std.testing.expectEqual(switch (status) {
+        .tool_error => exit.tool_error,
+        .failed => exit.failed,
+        .denied => exit.denied,
+        .refused => exit.unavailable,
+        .ok => unreachable,
+    }, code);
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+    const first_words = switch (status) {
+        .tool_error => "fx mcp call: mcp_s_t returned an error:\n",
+        .failed, .refused => "fx mcp call: ",
+        .denied => "fx mcp call: mcp_s_t did not run. ",
+        .ok => unreachable,
+    };
+    try std.testing.expect(std.mem.startsWith(u8, err.written(), first_words));
+    return err.written()[first_words.len..];
+}
+
+test "a reply's text keeps its lines and shows every other control byte as a visible escape" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { name: []const u8, text: []const u8, shown: []const u8 }{
+        .{ .name = "a plain line", .text = "Boom", .shown = "Boom\n" },
+        .{
+            .name = "plain lines and a tab stay as they are",
+            .text = "Invalid input: labels require at least one item\n\tretry rejected\n",
+            .shown = "Invalid input: labels require at least one item\n\tretry rejected\n",
+        },
+        .{ .name = "a blank line stays", .text = "one\n\ntwo", .shown = "one\n\ntwo\n" },
+        .{ .name = "JSON stays", .text = "{\"issues\":[1,2]}\n", .shown = "{\"issues\":[1,2]}\n" },
+        .{
+            .name = "valid UTF-8 stays",
+            .text = "caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac \xf0\x9f\x91\x8d",
+            .shown = "caf\xc3\xa9 \xe6\x97\xa5\xe6\x9c\xac \xf0\x9f\x91\x8d\n",
+        },
+        .{ .name = "empty text", .text = "", .shown = "\n" },
+        .{ .name = "a window title", .text = "x\x1b]0;owned\x07y", .shown = "x\\x1b]0;owned\\x07y\n" },
+        .{ .name = "clear screen", .text = "\x1b[2J\x1b[H", .shown = "\\x1b[2J\\x1b[H\n" },
+        .{ .name = "bell", .text = "a\x07b", .shown = "a\\x07b\n" },
+        .{ .name = "NUL", .text = "a\x00b\x00", .shown = "a\\x00b\\x00\n" },
+        .{ .name = "delete", .text = "a\x7fb", .shown = "a\\x7fb\n" },
+        .{ .name = "a C1 control sequence introducer", .text = "a\xc2\x9b2Jb", .shown = "a\\u{009b}2Jb\n" },
+        .{ .name = "a C1 next line", .text = "a\xc2\x85b", .shown = "a\\u{0085}b\n" },
+        .{ .name = "CRLF line ends become line feeds", .text = "one\r\ntwo\r\n", .shown = "one\ntwo\n" },
+        .{ .name = "a lone carriage return would overwrite the line", .text = "good\rbad", .shown = "good\\x0dbad\n" },
+        .{ .name = "a trailing carriage return", .text = "a\r", .shown = "a\\x0d\n" },
+        .{ .name = "a carriage return before a CRLF", .text = "a\r\r\nb", .shown = "a\\x0d\nb\n" },
+        .{ .name = "a stray byte", .text = "a\xffb", .shown = "a\\xffb\n" },
+        .{ .name = "a cut sequence at the end", .text = "ok\xe2\x82", .shown = "ok\\xe2\\x82\n" },
+        .{ .name = "an overlong sequence", .text = "\xc0\xaf", .shown = "\\xc0\\xaf\n" },
+        .{ .name = "an encoded surrogate", .text = "\xed\xa0\x80", .shown = "\\xed\\xa0\\x80\n" },
+        .{
+            .name = "a name fx escaped stays",
+            .text = "No MCP tool named mcp_s_\\x1b]0;x\\x07t is available.",
+            .shown = "No MCP tool named mcp_s_\\x1b]0;x\\x07t is available.\n",
+        },
+    };
+    for (text_statuses) |status| for (cases) |case| {
+        const shown = try replyLines(arena, status, case.text);
+        std.testing.expectEqualStrings(case.shown, shown) catch |failure| {
+            std.debug.print("status: {s}, case: {s}\n", .{ @tagName(status), case.name });
+            return failure;
+        };
+        try std.testing.expect(text_utils.isTerminalSafeText(shown));
+    };
+}
+
+test "a JSON-RPC error's message in a failed reply shows as visible escapes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const shown = try replyLines(
+        arena_state.allocator(),
+        .failed,
+        "MCP protocol error -32000: bad\x1b]0;owned\x07\x1b[2Jafter\xc2\x9b31m\x7f\rend",
+    );
+    try std.testing.expectEqualStrings(
+        "MCP protocol error -32000: bad\\x1b]0;owned\\x07\\x1b[2Jafter\\u{009b}31m\\x7f\\x0dend\n",
+        shown,
+    );
+}
+
+test "a very long reply text prints whole, and a long run of escapes expands whole" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const plain = try arena.alloc(u8, 1024 * 1024);
+    @memset(plain, 'a');
+    const run_len = 100_000;
+    const escapes = try arena.alloc(u8, run_len);
+    @memset(escapes, 0x1b);
+    for (text_statuses) |status| {
+        const plain_shown = try replyLines(arena, status, plain);
+        try std.testing.expectEqual(plain.len + 1, plain_shown.len);
+        try std.testing.expectEqualStrings(plain, plain_shown[0..plain.len]);
+        try std.testing.expectEqual(@as(u8, '\n'), plain_shown[plain.len]);
+
+        const escapes_shown = try replyLines(arena, status, escapes);
+        try std.testing.expectEqual(run_len * 4 + 1, escapes_shown.len);
+        for (0..run_len) |index| {
+            try std.testing.expectEqualStrings("\\x1b", escapes_shown[index * 4 ..][0..4]);
+        }
+        try std.testing.expectEqual(@as(u8, '\n'), escapes_shown[run_len * 4]);
+    }
+}
+
+test "a reply's text reaches stderr terminal-safe whatever bytes the server sends" {
+    try std.testing.fuzz({}, fuzzReplyText, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "Invalid input: labels require at least one item\n\tretry rejected\n",
+            "x\x1b]0;owned\x07y \xc2\x9b2J \xff \xe2\x82",
+            "a\r\r\nb\rc\x00d\x7fe",
+        }) ++ @import("fuzz_corpus").mcp_call_error_text.*),
+    });
+}
+
+test "every saved input of the mcp_call_error_text fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").mcp_call_error_text);
+}
+
+fn fuzzReplyText(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [4096]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const text = buffer[0..len];
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const shown = try replyLines(arena_state.allocator(), text_statuses[len % text_statuses.len], text);
+    try std.testing.expect(std.mem.endsWith(u8, shown, "\n"));
+    try std.testing.expect(text_utils.isTerminalSafeText(shown));
+    try std.testing.expect(shown.len <= text.len * 4 + 1);
+    if (text_utils.isTerminalSafeText(text)) {
+        const ends_with_line = std.mem.endsWith(u8, text, "\n");
+        try std.testing.expectEqual(text.len + @intFromBool(!ends_with_line), shown.len);
+        try std.testing.expectEqualStrings(text, shown[0..text.len]);
+    }
+}
+
+test "a shape summary of one item names sizes, keys, and types, not values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const summary = try shapeSummary(arena,
+        \\{"issues":[{"id":"LABS-1202","title":"ZQX secret","labels":["bug"],"priority":{"value":1,"name":"Urgent"}}],"hasNextPage":false}
+    );
+    try std.testing.expectEqualStrings("wrote 128 bytes of JSON: {issues: [1 × {id, title, labels, priority}], hasNextPage: boolean}", summary);
+    for ([_][]const u8{ "LABS-1202", "ZQX", "bug", "Urgent" }) |value| try std.testing.expect(std.mem.find(u8, summary, value) == null);
+    try std.testing.expectEqualStrings("wrote 12 bytes of text in 2 lines", try shapeSummary(arena, "first\nsecond"));
+    try std.testing.expectEqualStrings("wrote 0 bytes", try shapeSummary(arena, ""));
+}
+
+test "a shape summary shows the values of repeated short text fields only" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const summary = try shapeSummary(arena,
+        \\[{"id":"A-1","state":"open","title":"ZQX one","tag":"\u001b[31m"},{"id":"A-2","state":"done","title":"ZQX two","tag":"\u001b[31m"},{"id":"A-3","state":"open","title":"ZQX three","tag":null}]
+    );
+    try std.testing.expectEqualStrings(
+        \\wrote 190 bytes of JSON: [3 × {id: string, state: "open"|"done", title: string, tag: "\u001b[31m"}]
+    , summary);
+    try std.testing.expect(std.mem.findScalar(u8, summary, 0x1b) == null);
+    for ([_][]const u8{ "A-1", "ZQX" }) |value| try std.testing.expect(std.mem.find(u8, summary, value) == null);
+}
+
+test "a shape summary stays bounded on deep, wide, and odd input" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const depth = 100;
+    const deep = try arena.alloc(u8, depth * 2);
+    @memset(deep[0..depth], '[');
+    @memset(deep[depth..], ']');
+    const deep_summary = try shapeSummary(arena, deep);
+    try std.testing.expect(std.mem.endsWith(u8, deep_summary, "[1 × …]]]]]]]]"));
+
+    var wide: std.Io.Writer.Allocating = .init(arena);
+    try wide.writer.writeAll("{");
+    for (0..400) |index| try wide.writer.print("{s}\"field_é_{d}\":{d}", .{ if (index > 0) "," else "", index, index });
+    try wide.writer.writeAll("}");
+    const wide_summary = try shapeSummary(arena, wide.written());
+    try std.testing.expect(std.mem.endsWith(u8, wide_summary, "…"));
+    try std.testing.expect(wide_summary.len < max_summary_chars + 64);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(wide_summary));
+
+    const odd_summary = try shapeSummary(arena,
+        \\[{"a\u001bb":"x","c,d":"y"},{"a\u001bb":"x","c,d":"y"}]
+    );
+    try std.testing.expectEqualStrings(
+        \\wrote 55 bytes of JSON: [2 × {"a\u001bb": "x", "c,d": "y"}]
+    , odd_summary);
+    try std.testing.expect(std.mem.findScalar(u8, odd_summary, 0x1b) == null);
+}
+
+fn nestedArguments(comptime levels: usize) []const u8 {
+    return text_utils.repeat("{\"a\":", levels - 1) ++ "{}" ++ text_utils.repeat("}", levels - 1);
+}
+
+test "fx mcp call refuses arguments nested 129 levels, says why, and runs nothing" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var err: std.Io.Writer.Allocating = .init(arena);
+    try std.testing.expectEqual(exit.usage, try run(arena, std.testing.io, &out.writer, &err.writer, .{ .call = .{
+        .tool = "mcp_s_t",
+        .arguments = nestedArguments(129),
+    } }));
+    try std.testing.expectEqualStrings("fx mcp call: the arguments nest deeper than 128 levels.\n", err.written());
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+}
+
+test "fx mcp call reads arguments nested 128 levels" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var err: std.Io.Writer.Allocating = .init(arena);
+    const arguments = nestedArguments(128);
+    try std.testing.expectEqualStrings(arguments, (try readArguments(arena, &err.writer, arguments)).?);
+    try std.testing.expectEqualStrings("", err.written());
+}
+
+test "a shape summary of a million nested arrays says so, parses nothing, and allocates under 64 KiB" {
+    const levels = 1_000_000;
+    const bytes = try std.testing.allocator.alloc(u8, levels * 2);
+    defer std.testing.allocator.free(bytes);
+    @memset(bytes[0..levels], '[');
+    @memset(bytes[levels..], ']');
+    var counting: testing_allocator.Counting = .{};
+    var arena_state = std.heap.ArenaAllocator.init(counting.allocator());
+    defer arena_state.deinit();
+    const summary = try shapeSummary(arena_state.allocator(), bytes);
+    try std.testing.expectEqualStrings("wrote 2000000 bytes, nested more than 128 levels deep", summary);
+    try std.testing.expect(counting.requested_bytes < 64 * 1024);
+}
+
+test "where a full listen queue refuses a connection, the client connects again until there is room, or fails busy" {
+    if (comptime !full_queue_refuses) return error.SkipZigTest;
+    const io = std.testing.io;
+    var suffix: [8]u8 = undefined;
+    io.random(&suffix);
+    const path = try std.testing.allocator.print("/tmp/fxmc-{s}.sock", .{std.fmt.bytesToHex(suffix, .lower)});
+    defer std.testing.allocator.free(path);
+    defer std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    const address = try std.Io.net.UnixAddress.init(path);
+    var listener = try address.listen(io, .{ .kernel_backlog = 1 });
+    defer listener.deinit(io);
+    var queued: [8]?std.Io.net.Stream = @splat(null);
+    defer for (queued) |stream| if (stream) |value| value.close(io);
+    for (&queued) |*slot| slot.* = address.connect(io) catch break;
+    try std.testing.expectError(error.ConnectionRefused, address.connect(io));
+
+    try std.testing.expectError(error.FxBusy, connect(io, &address, 100));
+
+    const Accepter = struct {
+        fn run(server: *std.Io.net.Server) void {
+            io_mod.sleep(150 * std.time.ns_per_ms);
+            const stream = server.accept(std.testing.io) catch return;
+            stream.close(std.testing.io);
+        }
+    };
+    const accepter = try std.Thread.spawn(.{}, Accepter.run, .{&listener});
+    defer accepter.join();
+    const stream = try connect(io, &address, 5_000);
+    stream.close(io);
+}

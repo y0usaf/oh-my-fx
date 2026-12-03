@@ -1,13 +1,3 @@
-//! Unicode 17.0 simple case folding.
-//!
-//! Generated from the C + S mappings in:
-//! https://www.unicode.org/Public/17.0.0/ucd/CaseFolding.txt
-//! Source SHA-256: ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183
-//!
-//! Unicode data is used under https://www.unicode.org/license.txt.
-//! Full multi-codepoint mappings, Turkic mappings, and normalization are
-//! intentionally outside this module's contract.
-
 const std = @import("std");
 
 const Mapping = struct {

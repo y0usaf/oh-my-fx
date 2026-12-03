@@ -1,16 +1,8 @@
-// Shared runtime bridge for the permission-mode bundle: an ACP stdio client
-// that declines permission requests, an isolated fx home and fake Gateway,
-// the client-visible projection of the mode option, the profile's saved
-// mode, and a prompt probe that shows how fx enforced the current mode.
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fxChildEnv } from "../../../../evals/eval-helpers";
 
-// ------------------------------------------------------------ observation --
-
-/// What a client sees of the mode setting in one response. `legacy` and
-/// `legacyListed` come from the older `modes` field; responses without it
-/// (set_config_option) report "n/a".
 export type View = {
   current: string;
   legacy: string;
@@ -33,7 +25,6 @@ export type Observation = {
 
 export const NO_VIEW: View = { current: "", legacy: "", listed: "", legacyListed: "", names: "", schemaOk: true };
 
-// The ACP schema's fields for a select value (session config options).
 const VALUE_KEYS = new Set(["value", "name", "description", "_meta"]);
 
 function flatValues(options: unknown): any[] {
@@ -61,7 +52,6 @@ export function viewOf(result: any): View | null {
   };
 }
 
-/// The profile's saved permission mode, in the CLI's names.
 export function storedMode(home: string): string {
   const path = join(home, ".fx", "settings.json");
   if (!existsSync(path)) return "unset";
@@ -77,8 +67,6 @@ export function storedMode(home: string): string {
   if (value === "yolo" || value === "full-access" || value === "full access") return "full-access";
   return `raw:${value}`;
 }
-
-// -------------------------------------------------------------- ACP client --
 
 export class Acp {
   private buffer = "";
@@ -144,8 +132,6 @@ export class Acp {
     while (true) {
       const message = await this.readLine();
       if ("method" in message && "id" in message) {
-        // Agent-to-client request. Permission requests are declined with the
-        // reject option fx offers, so an "ask" turn never runs the tool.
         if (message.method === "session/request_permission") {
           this.permissionRequests += 1;
           const options: any[] = message.params?.options ?? [];
@@ -178,8 +164,6 @@ export class Acp {
   }
 }
 
-// -------------------------------------------------------------- fx fixture --
-
 type Helpers = {
   startDynamicFakeGateway: (respond: (body: string) => Response, options: object) => any;
   fakeGatewayFinalText: (text: string) => Response;
@@ -190,14 +174,11 @@ export async function loadHelpers(worktree: string): Promise<Helpers> {
   return (await import(join(worktree, "tests", "e2e", "tmux-helpers.ts"))) as Helpers;
 }
 
-// Process overrides that would mask what the profile and ACP decide.
 const STRIPPED_ENV = [
   "VERCEL_OIDC_TOKEN", "FX_PROVIDER", "FX_MODEL", "FX_FAST", "FX_ULTRAFAST",
-  "FX_PERMISSION_MODE", "FX_DEBUG_RECORD", "FX_SESSIONS_V2",
+  "FX_PERMISSION_MODE", "FX_DEBUG_RECORD",
 ];
 
-/// An isolated fx home, workspace and fake Gateway for one run. `profile` is
-/// the saved permission_mode the run starts from ("unset" leaves it out).
 export class Fixture {
   readonly root: string;
   readonly home: string;
@@ -234,21 +215,20 @@ export class Fixture {
 
   env(): Record<string, string> {
     const env: Record<string, string> = {};
-    for (const [key, value] of Object.entries({
-      ...process.env,
+    for (const [key, value] of Object.entries(fxChildEnv({
       NO_COLOR: "1",
       HOME: this.home,
       AI_GATEWAY_API_KEY: "acp-modes-fake-key",
       FX_DISABLE_KEYCHAIN: "1",
-      FX_SKIP_ONBOARDING: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
       FX_AUTO_UPGRADE: "0",
       FX_SOUND: "0",
       FX_GATEWAY_BASE_URL: this.gateway.baseUrl,
       FX_GATEWAY_CHAT_URL: this.gateway.chatUrl,
-      FX_E2E_GATEWAY_MODELS_URL: `${this.gateway.baseUrl}/coding-agent/v1/models`,
-      FX_E2E_GATEWAY_CHAT_URL: this.gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${this.gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CHAT_URL: this.gateway.chatUrl,
       ...(this.traceLog ? { FX_TRACE_LOG: this.traceLog, FX_TRACE_SCOPES: "acp,permission,host_config" } : {}),
-    })) {
+    }))) {
       if (value === undefined || STRIPPED_ENV.includes(key)) continue;
       env[key] = value;
     }
@@ -271,10 +251,6 @@ export class Fixture {
     return this.start();
   }
 
-  /// Runs one turn whose model asks to write a marker file with the shell
-  /// tool, and reports how fx handled it: "asked" (a permission request
-  /// reached the client), "reviewed" (fx's automatic reviewer was called),
-  /// or "direct", plus whether the command ran.
   async probePrompt(sessionId: string): Promise<{ ok: boolean; enforce: string; detail: object }> {
     const acp = this.acp!;
     this.probeCount += 1;
@@ -300,8 +276,6 @@ export class Fixture {
     return storedMode(this.home);
   }
 
-  /// Runs `fx status --json` in the workspace and projects its modes the way
-  /// a client would read them before a session exists.
   status(): { ok: boolean; view: View | null; detail: object } {
     const fxBin = join(this.worktree, "zig-out", "bin", "fx");
     const run = Bun.spawnSync([fxBin, "status", "--json"], { cwd: this.workspace, env: this.env(), stdout: "pipe", stderr: "pipe" });
@@ -322,8 +296,6 @@ export class Fixture {
     return { ok, view, detail: { exit: run.exitCode, stderr: new TextDecoder().decode(run.stderr).slice(0, 300), permission_mode: parsed?.permission_mode ?? null } };
   }
 
-  /// Saves a mode the way another fx process would (the CLI's /permissions
-  /// or another ACP process): fx persists full access as "yolo".
   saveFromOtherProcess(mode: string) {
     const path = join(this.home, ".fx", "settings.json");
     const settings = JSON.parse(readFileSync(path, "utf8"));

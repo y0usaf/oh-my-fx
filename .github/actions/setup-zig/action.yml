@@ -31,8 +31,6 @@ runs:
         version: ${{ inputs.version }}
         use-cache: false
 
-    # mlugg/setup-zig points both Zig cache directories at the workspace's
-    # .zig-cache, which the cache steps below save and restore.
     - name: Compute Zig cache key
       id: key
       shell: bash
@@ -49,8 +47,6 @@ runs:
         printf 'prefix=%s\n' "$PREFIX" >> "$GITHUB_OUTPUT"
         printf 'key=%s%s\n' "$PREFIX" "$BUILD_HASH" >> "$GITHUB_OUTPUT"
 
-    # Main starts from an empty cache when the key misses, so each saved
-    # snapshot holds one build instead of growing with every build change.
     - name: Restore Zig cache
       id: restore
       uses: actions/cache/restore@v4

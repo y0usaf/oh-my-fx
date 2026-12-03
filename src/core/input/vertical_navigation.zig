@@ -24,8 +24,6 @@ fn decideTarget(
     } };
 }
 
-/// Owns the sticky display-column intent for composer vertical navigation.
-/// Terminal layout adapters provide target offsets and measured columns.
 pub const State = struct {
     preferred_column: ?usize = null,
 

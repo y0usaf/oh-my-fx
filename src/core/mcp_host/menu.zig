@@ -1,13 +1,8 @@
-//! The `/mcp` menu's logic: fx's picker
-//! showing servers. A server's actions are choices that run the `/mcp`
-//! verbs, so the menu adds nothing of its own. Pure: the shell's state owns
-//! one, and the footer draws it.
-//!
-//! TLA+ model: `tests/tla/mcp_host/HostLifecycle.tla`.
-
 const std = @import("std");
+const fuzzy_match = @import("../shared/fuzzy_match.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const runtime = @import("runtime.zig");
+const login_words = @import("login_words.zig");
 
 pub const Screen = enum { list, server, confirm };
 
@@ -28,30 +23,29 @@ pub const Choice = enum {
         };
     }
 
-    /// The `/mcp` verb it runs.
     pub fn verb(c: Choice) []const u8 {
         return @tagName(c);
     }
 
-    /// Remove, approve, and reject ask first; login and logout are quick to undo.
     pub fn asks(c: Choice) bool {
         return switch (c) {
             .remove, .approve, .reject => true,
             .login, .logout => false,
         };
     }
+
+    pub fn asksOnRow(c: Choice) bool {
+        return c == .remove or c == .reject;
+    }
 };
 
-/// One server as the menu shows it; borrowed from the host's snapshot.
 pub const Row = struct {
     status: runtime.Status,
-    /// What it connects to or runs: what an approval trusts.
     target: ?[]const u8 = null,
 };
 
 pub const max_choices = 4;
 
-/// The choices a server offers: its next step first, Remove last.
 pub fn choices(row: Row, out: *[max_choices]Choice) []const Choice {
     const s = row.status;
     const project = s.source == .workspace;
@@ -71,17 +65,22 @@ pub fn choices(row: Row, out: *[max_choices]Choice) []const Choice {
         out[n] = .reject;
         n += 1;
     }
-    out[n] = .remove;
-    n += 1;
+    if (s.source != .mod) {
+        out[n] = .remove;
+        n += 1;
+    }
     return out[0..n];
 }
 
-/// Case-insensitive, like fx's other pickers; an empty filter keeps everything.
-pub fn matches(name: []const u8, filter: []const u8) bool {
-    return filter.len == 0 or std.ascii.findIgnoreCase(name, filter) != null;
-}
+const ServerMatches = struct {
+    rows: []const Row,
+    filter: []const u8,
 
-/// What the menu knows of the open server's tools.
+    pub fn matchAt(self: ServerMatches, position: usize) ?fuzzy_match.Match {
+        return fuzzy_match.match(self.filter, &.{.{ .text = self.rows[position].status.name }});
+    }
+};
+
 pub const Tools = union(enum) {
     loading,
     needs_login,
@@ -92,46 +91,38 @@ pub const Tools = union(enum) {
 
 pub const Tool = struct { name: []const u8, description: []const u8 };
 
-/// A tool matches by its name or by what it says it does, so a terse name is
-/// still found.
-pub fn toolMatches(t: Tool, filter: []const u8) bool {
-    return matches(t.name, filter) or matches(t.description, filter);
+const ToolMatches = struct {
+    tools: []const Tool,
+    filter: []const u8,
+
+    pub fn matchAt(self: ToolMatches, position: usize) ?fuzzy_match.Match {
+        const t = self.tools[position];
+        return fuzzy_match.match(self.filter, &.{ .{ .text = t.name }, .{ .text = t.description, .kind = .text } });
+    }
+};
+
+fn toolFilter(tools: []const Tool, filter: []const u8) fuzzy_match.Filter(ToolMatches) {
+    return .init(.{ .tools = tools, .filter = filter }, tools.len);
 }
 
-/// How many tools `filter` keeps.
 pub fn toolCount(tools: Tools, filter: []const u8) usize {
     const all = switch (tools) {
         .ready => |t| t,
         else => return 0,
     };
-    var n: usize = 0;
-    for (all) |t| n += @intFromBool(toolMatches(t, filter));
-    return n;
+    return toolFilter(all, filter).count();
 }
 
-/// The `n`th tool `filter` keeps.
 pub fn nthTool(tools: []const Tool, filter: []const u8, n: usize) ?Tool {
-    var seen: usize = 0;
-    for (tools) |t| {
-        if (!toolMatches(t, filter)) continue;
-        if (seen == n) return t;
-        seen += 1;
-    }
-    return null;
+    return tools[toolFilter(tools, filter).at(n) orelse return null];
 }
 
-/// A server's screen below its title: its facts and a blank, its choices,
-/// then a blank and either the tools' heading and the tools, or one line
-/// saying why there are none.
 pub const Layout = struct {
     lead: usize,
     choices: usize,
     gap: usize,
     tools: usize,
-    /// Lines the screen shows below its title.
     window: usize,
-    /// While a sign-in waits for the browser: its address, wrapped, after
-    /// the heading. Nothing there is selectable.
     waiting: usize = 0,
 
     pub fn lines(l: Layout) usize {
@@ -142,41 +133,30 @@ pub const Layout = struct {
         return l.choices + l.tools;
     }
 
-    /// The line the `cursor`th selectable item is on.
     pub fn line(l: Layout, cursor: usize) usize {
         return if (cursor < l.choices) l.lead + cursor else l.lead + l.choices + l.gap + l.waiting + (cursor - l.choices);
     }
 
-    /// Content lines shown; when everything doesn't fit, two rows go to the
-    /// counts of what's above and below.
     pub fn shown(l: Layout) usize {
-        return if (l.lines() <= l.window) l.lines() else @max(l.window -| 2, 1);
+        return if (l.lines() <= l.window) l.lines() else @max(l.window -| 1, 1);
     }
 };
 
-/// Whether a server's screen shows its last error; a login it needs is
-/// already its status.
 pub fn showsError(row: Row) bool {
     return row.status.last_error != null and !row.status.needs_login;
 }
 
-/// The tools as the screen tells them: a server that needs a login or an
-/// approval says so, rather than as a failure, even while a load is still on
-/// its way.
 pub fn toolsFor(row: Row, tools: Tools) Tools {
     if (tools == .ready) return tools;
     if (row.status.state == .waiting_for_approval) return .needs_approval;
     return if (row.status.needs_login) .needs_login else tools;
 }
 
-/// A server's screen with `filter` typed, which narrows its tools.
 pub fn serverLayout(row: Row, tools: Tools, filter: []const u8, window: usize) Layout {
     var buf: [max_choices]Choice = undefined;
     return .{
-        // http or runs, file, and error when there is one; then a blank.
-        .lead = 2 + @as(usize, @intFromBool(showsError(row))) + 1,
+        .lead = 3 + @as(usize, @intFromBool(row.status.version != null)) + @intFromBool(row.status.dropped.total() > 0) + @intFromBool(showsError(row)) + 1,
         .choices = choices(row, &buf).len,
-        // A blank, then the heading or the reason there are no tools.
         .gap = 2,
         .tools = toolCount(tools, filter),
         .window = window,
@@ -190,16 +170,13 @@ pub const State = struct {
     screen: Screen = .list,
     selected_len: usize = 0,
     selected_buf: [name_capacity]u8 = undefined,
-    /// On a server's screen: the selected item (its choices, then its
-    /// tools), and the first line shown.
     cursor: usize = 0,
     top: usize = 0,
     confirm: ?Choice = null,
-    /// The list's filter, kept while a server's screen filters its tools.
+    answer_no: bool = false,
     list_filter_len: usize = 0,
     list_filter_buf: [name_capacity]u8 = undefined,
 
-    /// The selected server, kept by name so a reload doesn't move it.
     pub fn selectedName(s: *const State) []const u8 {
         return s.selected_buf[0..s.selected_len];
     }
@@ -208,8 +185,6 @@ pub const State = struct {
         return s.list_filter_buf[0..s.list_filter_len];
     }
 
-    /// Keeps the list's filter, up to `name_capacity` bytes and never
-    /// inside a character.
     pub fn keepListFilter(s: *State, filter: []const u8) void {
         var n = @min(filter.len, name_capacity);
         while (n > 0 and n < filter.len and filter[n] & 0xC0 == 0x80) n -= 1;
@@ -222,7 +197,6 @@ pub const State = struct {
         @memcpy(s.selected_buf[0..s.selected_len], name[0..s.selected_len]);
     }
 
-    /// Where the selection is in `rows`; the first row when it isn't there.
     pub fn selectedIndex(s: *const State, rows: []const Row) ?usize {
         if (rows.len == 0) return null;
         for (rows, 0..) |r, i| if (std.mem.eql(u8, r.status.name, s.selectedName())) return i;
@@ -230,50 +204,51 @@ pub const State = struct {
     }
 };
 
-pub const Key = enum { up, down, enter, escape };
+pub const Key = enum { up, down, left, right, enter, escape };
 
 pub const Effect = union(enum) {
     none,
     close,
-    /// A server opened: load its tools.
     open: []const u8,
-    /// Back to the list: its tools aren't needed any more.
     back,
     run: struct { choice: Choice, server: []const u8 },
 };
 
 pub const View = struct {
-    /// The servers the list shows, after the filter.
     rows: []const Row,
-    /// The open server, found by name among all servers; null once it's gone.
+    attention_start: ?usize = null,
     open: ?Row = null,
     layout: Layout = .{ .lead = 0, .choices = 0, .gap = 0, .tools = 0, .window = 1 },
 };
 
-/// The lines a server's screen has below its title: the inline panel's 12
-/// rows less the title. A shorter panel moves its own view to keep the
-/// selection.
-pub const server_window: usize = 11;
+pub const server_window: usize = 12;
 
-/// What `s` shows of `rows` with `filter` typed, the list's rows going into
-/// `buf`. On a server's screen `filter` narrows its tools instead.
 pub fn viewOf(s: *const State, rows: []const Row, filter: []const u8, tools: Tools, buf: []Row) View {
     var n: usize = 0;
     var open_row: ?Row = null;
-    for (rows) |r| {
-        if (s.screen != .list and std.mem.eql(u8, r.status.name, s.selectedName())) open_row = r;
-        if (n == buf.len or !matches(r.status.name, filter)) continue;
-        buf[n] = r;
-        n += 1;
+    var attention_start: usize = 0;
+    const servers: fuzzy_match.Filter(ServerMatches) = .init(.{ .rows = rows, .filter = filter }, rows.len);
+    for ([_]bool{ false, true }) |attention_pass| {
+        if (attention_pass) attention_start = n;
+        const group_start = n;
+        for (rows, 0..) |r, position| {
+            if (needsAttention(r.status) != attention_pass) continue;
+            if (s.screen != .list and std.mem.eql(u8, r.status.name, s.selectedName())) open_row = r;
+            if (n == buf.len or !servers.keeps(position)) continue;
+            buf[n] = r;
+            n += 1;
+        }
+        std.sort.insertion(Row, buf[group_start..n], {}, byName);
     }
-    var v: View = .{ .rows = buf[0..n], .open = open_row };
+    var v: View = .{ .rows = buf[0..n], .attention_start = if (attention_start < n) attention_start else null, .open = open_row };
     if (open_row) |r| v.layout = serverLayout(r, tools, filter, server_window);
     return v;
 }
 
-/// A new tool filter on a server's screen selects the first tool it keeps,
-/// so Enter can't run a choice by surprise; with no filter, or no tool
-/// left, the selection goes back to the first choice.
+fn byName(_: void, a: Row, b: Row) bool {
+    return std.ascii.lessThanIgnoreCase(a.status.name, b.status.name);
+}
+
 pub fn filterChanged(s: *State, view: View, filtering: bool) void {
     if (s.screen != .server) return;
     const l = view.layout;
@@ -286,8 +261,6 @@ pub fn open(s: *State) void {
     s.* = .{ .active = true };
 }
 
-/// Keeps a server's screen valid after its choices or tools changed, or
-/// after the server went away.
 pub fn settle(s: *State, view: View) Effect {
     if (s.screen == .list) return .none;
     if (view.open == null) {
@@ -310,6 +283,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
             switch (key) {
                 .up => s.select(view.rows[i -| 1].status.name),
                 .down => s.select(view.rows[@min(i + 1, view.rows.len - 1)].status.name),
+                .left, .right => {},
                 .enter => {
                     const name = view.rows[i].status.name;
                     s.select(name);
@@ -330,6 +304,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                 .down => if (s.cursor + 1 < l.selectable()) {
                     s.cursor += 1;
                 },
+                .left, .right => {},
                 .enter => {
                     var buf: [max_choices]Choice = undefined;
                     const cs = choices(r, &buf);
@@ -338,6 +313,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                     if (!c.asks()) return .{ .run = .{ .choice = c, .server = r.status.name } };
                     s.screen = .confirm;
                     s.confirm = c;
+                    s.answer_no = false;
                     return .none;
                 },
                 .escape => {
@@ -350,13 +326,21 @@ pub fn press(s: *State, view: View, key: Key) Effect {
             keepVisible(s, l);
             return .none;
         },
-        // Nothing moves while a confirmation is open.
         .confirm => {
             const r = view.open orelse return settle(s, view);
             const c = s.confirm.?;
             switch (key) {
-                .enter => {
-                    // A removed server has no screen to come back to.
+                .left => if (c.asksOnRow()) {
+                    s.answer_no = false;
+                },
+                .right => if (c.asksOnRow()) {
+                    s.answer_no = true;
+                },
+                .enter => if (c.asksOnRow() and s.answer_no) {
+                    s.screen = .server;
+                    s.confirm = null;
+                    s.answer_no = false;
+                } else {
                     s.screen = if (c == .remove) .list else .server;
                     s.confirm = null;
                     if (c == .remove) {
@@ -368,6 +352,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                 .escape => {
                     s.screen = .server;
                     s.confirm = null;
+                    s.answer_no = false;
                 },
                 .up, .down => {},
             }
@@ -388,13 +373,63 @@ fn keepVisible(s: *State, l: Layout) void {
     s.top = @min(s.top, l.lines() - shown);
 }
 
-/// How long news of a sign-in stays on the status line.
 pub const news_ms: i64 = 5000;
 
-/// What the status line says about MCP, written into `buf`: fresh news,
-/// else the sign-in waiting for the browser, else what needs the user until
-/// it's handled, else how many servers are ready. Empty with no servers.
-/// `notes` counts config problems, which `/mcp list` shows.
+pub const sign_in_link_label = "Open the sign-in page";
+
+pub const startup_quiet_ms: i64 = 10_000;
+
+pub fn startupSettled(statuses: []const runtime.Status, since_start_ms: i64) bool {
+    if (since_start_ms >= startup_quiet_ms) return true;
+    for (statuses) |s| switch (s.state) {
+        .idle, .connecting, .retrying => if (!needsAttention(s)) return false,
+        else => {},
+    };
+    return true;
+}
+
+pub const Seen = struct {
+    pub const capacity = 128;
+    hashes: [capacity]u64 = undefined,
+    len: usize = 0,
+    overflowed: bool = false,
+
+    pub fn record(seen: *Seen, statuses: []const runtime.Status) void {
+        seen.* = .{};
+        for (statuses) |s| {
+            if (!needsAttention(s)) continue;
+            if (seen.len == capacity) {
+                seen.overflowed = true;
+                return;
+            }
+            seen.hashes[seen.len] = nameHash(s.name);
+            seen.len += 1;
+        }
+    }
+
+    pub fn contains(seen: *const Seen, name: []const u8) bool {
+        if (seen.overflowed) return true;
+        const h = nameHash(name);
+        for (seen.hashes[0..seen.len]) |x| if (x == h) return true;
+        return false;
+    }
+
+    fn nameHash(name: []const u8) u64 {
+        return std.hash.Wyhash.hash(0, name);
+    }
+};
+
+pub fn unseen(statuses: []const runtime.Status, seen: *const Seen, out: []runtime.Status) []runtime.Status {
+    var n: usize = 0;
+    for (statuses) |s| {
+        if (n == out.len) break;
+        if (!needsAttention(s) or seen.contains(s.name)) continue;
+        out[n] = s;
+        n += 1;
+    }
+    return out[0..n];
+}
+
 pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]const u8, news: ?[]const u8, notes: usize) []const u8 {
     var w: std.Io.Writer = .fixed(buf);
     if (news) |text| {
@@ -409,13 +444,8 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
     }
     var needs: usize = 0;
     var first: ?runtime.Status = null;
-    var ready: usize = 0;
-    var enabled: usize = 0;
     for (statuses) |s| {
-        if (s.state == .disabled or s.state == .rejected) continue;
-        enabled += 1;
-        if (s.state == .ready) ready += 1;
-        if (attention(s) == null) continue;
+        if (!needsAttention(s)) continue;
         if (needs == 0) first = s;
         needs += 1;
     }
@@ -423,28 +453,28 @@ pub fn statusLine(buf: []u8, statuses: []const runtime.Status, signing_in: ?[]co
         writeSafe(&w, first.?.name);
         w.print(" {s} · /mcp", .{attention(first.?).?}) catch {};
     } else if (needs > 1) {
-        w.print("{d} MCP servers need you · /mcp", .{needs}) catch {};
+        w.print("{d} MCP need attention · /mcp", .{needs}) catch {};
     } else if (notes > 0) {
         w.print("MCP config has {d} problem{s} · /mcp list", .{ notes, if (notes == 1) "" else "s" }) catch {};
-    } else if (enabled > 0) {
-        w.print("mcp {d}/{d}", .{ ready, enabled }) catch {};
     }
     return whole(w.buffered());
 }
 
-/// What a server needs from the user, if anything.
+pub fn needsAttention(s: runtime.Status) bool {
+    return s.state != .disabled and s.state != .rejected and attention(s) != null;
+}
+
 fn attention(s: runtime.Status) ?[]const u8 {
-    if (s.needs_login) return "needs login";
+    if (s.needs_login) return login_words.attention(s.reason);
     return switch (s.state) {
         .waiting_for_approval => "is waiting for approval",
         .failed => "failed",
         .missing_env => "needs a variable",
+        .invalid_env => "can't use a variable",
         else => null,
     };
 }
 
-/// Names and reasons come from config and servers: control characters,
-/// C1 included, become `?`.
 fn writeSafe(w: *std.Io.Writer, text: []const u8) void {
     var i: usize = 0;
     while (i < text.len) : (i += 1) {
@@ -457,7 +487,6 @@ fn writeSafe(w: *std.Io.Writer, text: []const u8) void {
     }
 }
 
-/// A full buffer may end inside a character; drop the partial one.
 fn whole(bytes: []const u8) []const u8 {
     var end = bytes.len;
     while (end > 0 and !std.unicode.utf8ValidateSlice(bytes[0..end])) end -= 1;
@@ -466,7 +495,7 @@ fn whole(bytes: []const u8) []const u8 {
 
 const testing = std.testing;
 
-test "the status line puts news first, then what needs the user, then a count" {
+test "the status line puts news first, then what needs the user, and is quiet when nothing does" {
     var buf: [96]u8 = undefined;
     const plain: runtime.Status = .{ .name = "plain", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
     const ready: runtime.Status = .{ .name = "linear", .source = .profile, .transport = .http, .state = .ready };
@@ -475,11 +504,38 @@ test "the status line puts news first, then what needs the user, then a count" {
     try testing.expectEqualStrings("Signed in to plain", statusLine(&buf, &.{ plain, ready }, null, "Signed in to plain", 0));
     try testing.expectEqualStrings("Signing in to plain · /mcp", statusLine(&buf, &.{ plain, ready }, "plain", null, 0));
     try testing.expectEqualStrings("plain needs login · /mcp", statusLine(&buf, &.{ plain, ready, off }, null, null, 0));
-    try testing.expectEqualStrings("2 MCP servers need you · /mcp", statusLine(&buf, &.{ plain, proj, ready }, null, null, 3));
+    try testing.expectEqualStrings("2 MCP need attention · /mcp", statusLine(&buf, &.{ plain, proj, ready }, null, null, 3));
     try testing.expectEqualStrings("MCP config has 2 problems · /mcp list", statusLine(&buf, &.{ready}, null, null, 2));
-    // Disabled servers aren't counted.
-    try testing.expectEqualStrings("mcp 1/1", statusLine(&buf, &.{ ready, off }, null, null, 0));
+    const starting: runtime.Status = .{ .name = "web", .source = .profile, .transport = .http, .state = .connecting };
+    try testing.expectEqualStrings("", statusLine(&buf, &.{ ready, off, starting }, null, null, 0));
     try testing.expectEqualStrings("", statusLine(&buf, &.{}, null, null, 0));
+}
+
+test "the status line waits for servers to finish starting, at most startup_quiet_ms" {
+    const ready: runtime.Status = .{ .name = "a", .source = .profile, .transport = .http, .state = .ready };
+    const login: runtime.Status = .{ .name = "b", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
+    const connecting: runtime.Status = .{ .name = "c", .source = .profile, .transport = .http, .state = .connecting };
+    const not_started: runtime.Status = .{ .name = "d", .source = .profile, .transport = .stdio, .state = .idle };
+    try testing.expect(!startupSettled(&.{ ready, login, connecting }, 100));
+    try testing.expect(!startupSettled(&.{ ready, not_started }, 100));
+    try testing.expect(startupSettled(&.{ ready, login }, 100));
+    try testing.expect(startupSettled(&.{connecting}, startup_quiet_ms));
+}
+
+test "after a prompt, the status line names only servers that newly need attention" {
+    const login: runtime.Status = .{ .name = "linear", .source = .profile, .transport = .http, .state = .idle, .needs_login = true };
+    const ready: runtime.Status = .{ .name = "notion", .source = .profile, .transport = .http, .state = .ready };
+    var seen: Seen = .{};
+    seen.record(&.{ login, ready });
+    var out: [4]runtime.Status = undefined;
+    try testing.expectEqual(@as(usize, 0), unseen(&.{ login, ready }, &seen, &out).len);
+    var broken = ready;
+    broken.state = .failed;
+    const fresh = unseen(&.{ login, broken }, &seen, &out);
+    try testing.expectEqual(@as(usize, 1), fresh.len);
+    try testing.expectEqualStrings("notion", fresh[0].name);
+    var buf: [96]u8 = undefined;
+    try testing.expectEqualStrings("notion failed · /mcp", statusLine(&buf, fresh, null, null, 0));
 }
 
 test "the status line keeps names inert and never ends inside a character" {
@@ -492,6 +548,7 @@ test "the status line keeps names inert and never ends inside a character" {
 
 fn testRow(name: []const u8, state: runtime.State, extra: struct {
     source: @FieldType(runtime.Status, "source") = .profile,
+    mod_name: ?[]const u8 = null,
     transport: @FieldType(runtime.Status, "transport") = .http,
     needs_login: bool = false,
     signed_in: bool = false,
@@ -499,6 +556,7 @@ fn testRow(name: []const u8, state: runtime.State, extra: struct {
     return .{ .status = .{
         .name = name,
         .source = extra.source,
+        .mod_name = extra.mod_name,
         .transport = extra.transport,
         .state = state,
         .needs_login = extra.needs_login,
@@ -519,22 +577,60 @@ test "a server's choices start with its next step and end with Remove" {
     try testing.expectEqualSlices(Choice, &.{ .approve, .remove }, choiceList(testRow("a", .rejected, .{ .source = .workspace }), &b));
     try testing.expectEqualSlices(Choice, &.{ .reject, .remove }, choiceList(testRow("a", .idle, .{ .source = .workspace, .transport = .stdio }), &b));
     try testing.expectEqualSlices(Choice, &.{ .login, .logout, .reject, .remove }, choiceList(testRow("a", .retrying, .{ .source = .workspace, .needs_login = true, .signed_in = true }), &b));
+    try testing.expectEqualSlices(Choice, &.{}, choiceList(testRow("a", .idle, .{ .source = .mod, .mod_name = "alpha", .transport = .stdio }), &b));
+    try testing.expectEqualSlices(Choice, &.{.login}, choiceList(testRow("a", .failed, .{ .source = .mod, .mod_name = "alpha", .needs_login = true }), &b));
+    try testing.expectEqualSlices(Choice, &.{.logout}, choiceList(testRow("a", .ready, .{ .source = .mod, .mod_name = "alpha", .signed_in = true }), &b));
     try testing.expect(Choice.remove.asks() and Choice.approve.asks() and Choice.reject.asks());
     try testing.expect(!Choice.login.asks() and !Choice.logout.asks());
 }
 
-test "the filter is a case-insensitive part of the name" {
-    try testing.expect(matches("Linear", "lin"));
-    try testing.expect(matches("context7", ""));
-    try testing.expect(!matches("context7", "li"));
+test "the filter matches server names and tools as every menu does" {
+    const tools = [_]Tool{
+        .{ .name = "create_issue", .description = "Open a ticket" },
+        .{ .name = "close_issue", .description = "Close a ticket that is open" },
+    };
+    try testing.expectEqual(@as(usize, 1), toolCount(.{ .ready = &tools }, "createissue"));
+    try testing.expectEqual(@as(usize, 2), toolCount(.{ .ready = &tools }, "ticket open"));
+    try testing.expectEqual(@as(usize, 0), toolCount(.{ .ready = &tools }, "tkt"));
+    try testing.expectEqual(@as(usize, 1), toolCount(.{ .ready = &tools }, "open a"));
+    try testing.expectEqualStrings("create_issue", nthTool(&tools, "open a", 0).?.name);
+    try testing.expect(nthTool(&tools, "open a", 1) == null);
+
     const rows = [_]Row{ testRow("context7", .ready, .{}), testRow("linear", .ready, .{}) };
     var buf: [2]Row = undefined;
     var s: State = .{ .active = true };
     try testing.expectEqual(@as(usize, 1), viewOf(&s, &rows, "LIN", .loading, &buf).rows.len);
-    // The open server is found among all servers, whatever the filter.
+    try testing.expectEqual(@as(usize, 2), viewOf(&s, &rows, "", .loading, &buf).rows.len);
+    try testing.expectEqual(@as(usize, 1), viewOf(&s, &rows, "li", .loading, &buf).rows.len);
+    try testing.expectEqualStrings("linear", viewOf(&s, &rows, "li", .loading, &buf).rows[0].status.name);
+    try testing.expectEqualStrings("context7", viewOf(&s, &rows, "ctx7", .loading, &buf).rows[0].status.name);
     s.select("context7");
     s.screen = .server;
     try testing.expectEqualStrings("context7", viewOf(&s, &rows, "lin", .loading, &buf).open.?.status.name);
+}
+
+test "the list shows the servers that work first, then the ones that need attention, each by name" {
+    const rows = [_]Row{
+        testRow("linear", .failed, .{ .needs_login = true }),
+        testRow("context7", .ready, .{}),
+        testRow("proj", .waiting_for_approval, .{ .source = .workspace }),
+        testRow("old", .disabled, .{ .needs_login = true }),
+        testRow("docs", .idle, .{}),
+    };
+    var buf: [5]Row = undefined;
+    var s: State = .{};
+    open(&s);
+    const v = viewOf(&s, &rows, "", .loading, &buf);
+    var names: [5][]const u8 = undefined;
+    for (v.rows, 0..) |r, i| names[i] = r.status.name;
+    try testing.expectEqualSlices([]const u8, &.{ "context7", "docs", "old", "linear", "proj" }, names[0..v.rows.len]);
+    try testing.expectEqual(@as(?usize, 3), v.attention_start);
+    try testing.expect(byName({}, testRow("aws", .ready, .{}), testRow("GitLab", .ready, .{})));
+    try testing.expect(byName({}, testRow("GitLab", .ready, .{}), testRow("notion", .ready, .{})));
+    s.select("old");
+    _ = press(&s, v, .down);
+    try testing.expectEqualStrings("linear", s.selectedName());
+    try testing.expectEqual(@as(?usize, null), viewOf(&s, &rows, "doc", .loading, &buf).attention_start);
 }
 
 test "the list keeps its selection by name, and Enter opens the server" {
@@ -546,10 +642,8 @@ test "the list keeps its selection by name, and Enter opens the server" {
     _ = press(&s, .{ .rows = &rows }, .down);
     _ = press(&s, .{ .rows = &rows }, .down);
     try testing.expectEqualStrings("docs", s.selectedName());
-    // A reload that drops a server above doesn't move the selection.
     const fewer = [_]Row{ rows[1], rows[2] };
     try testing.expectEqual(@as(?usize, 1), s.selectedIndex(&fewer));
-    // A filter that hides the selection falls back to the first match.
     const filtered = [_]Row{rows[0]};
     try testing.expectEqual(@as(?usize, 0), s.selectedIndex(&filtered));
     const effect = press(&s, .{ .rows = &filtered }, .enter);
@@ -570,7 +664,6 @@ test "on a server, the next step is selected, and asking actions confirm first" 
     _ = press(&s, view, .down);
     try testing.expectEqual(Effect.none, press(&s, view, .enter));
     try testing.expectEqual(Screen.confirm, s.screen);
-    // Nothing moves while the confirmation is open, and Esc cancels it.
     _ = press(&s, view, .up);
     try testing.expectEqual(@as(usize, 1), s.cursor);
     _ = press(&s, view, .escape);
@@ -578,10 +671,34 @@ test "on a server, the next step is selected, and asking actions confirm first" 
     _ = press(&s, view, .enter);
     const removed = press(&s, view, .enter);
     try testing.expectEqual(Choice.remove, removed.run.choice);
-    // Confirmed, Remove goes straight back to the list.
     try testing.expectEqual(Screen.list, s.screen);
     try testing.expectEqual(@as(usize, 0), s.cursor);
     try testing.expectEqual(Effect.close, press(&s, view, .escape));
+}
+
+test "a question on its row chooses yes or no with left and right" {
+    const r = testRow("linear", .failed, .{ .needs_login = true });
+    var s: State = .{ .active = true, .screen = .server, .cursor = 1 };
+    const view: View = .{ .rows = &.{}, .open = r, .layout = serverLayout(r, .needs_login, "", 9) };
+    _ = press(&s, view, .enter);
+    try testing.expectEqual(Screen.confirm, s.screen);
+    try testing.expect(!s.answer_no);
+    _ = press(&s, view, .right);
+    try testing.expect(s.answer_no);
+    try testing.expectEqual(Effect.none, press(&s, view, .enter));
+    try testing.expectEqual(Screen.server, s.screen);
+    try testing.expect(!s.answer_no);
+    _ = press(&s, view, .enter);
+    _ = press(&s, view, .right);
+    _ = press(&s, view, .left);
+    try testing.expectEqual(Choice.remove, press(&s, view, .enter).run.choice);
+
+    const proj = testRow("proj", .waiting_for_approval, .{ .source = .workspace });
+    var a: State = .{ .active = true, .screen = .confirm, .confirm = .approve };
+    const approval: View = .{ .rows = &.{}, .open = proj, .layout = serverLayout(proj, .needs_approval, "", 9) };
+    _ = press(&a, approval, .right);
+    try testing.expect(!a.answer_no);
+    try testing.expectEqual(Choice.approve, press(&a, approval, .enter).run.choice);
 }
 
 test "the selection moves on from the choices through the tools, and the screen scrolls" {
@@ -589,17 +706,15 @@ test "the selection moves on from the choices through the tools, and the screen 
     for (&tools) |*t| t.* = .{ .name = "t", .description = "" };
     const r = testRow("github", .ready, .{ .signed_in = true });
     const layout = serverLayout(r, .{ .ready = &tools }, "", 8);
-    try testing.expectEqual(@as(usize, 3), layout.lead);
+    try testing.expectEqual(@as(usize, 4), layout.lead);
     try testing.expectEqual(@as(usize, 2), layout.choices);
-    try testing.expectEqual(@as(usize, 37), layout.lines());
+    try testing.expectEqual(@as(usize, 38), layout.lines());
     var s: State = .{ .active = true, .screen = .server };
     const view: View = .{ .rows = &.{}, .open = r, .layout = layout };
     for (0..10) |_| _ = press(&s, view, .down);
     try testing.expectEqual(@as(usize, 10), s.cursor);
-    // The selected tool is in view, between the counts above and below.
     const at = layout.line(s.cursor);
     try testing.expect(at >= s.top and at < s.top + layout.shown());
-    // Enter on a tool does nothing.
     try testing.expectEqual(Effect.none, press(&s, view, .enter));
     for (0..40) |_| _ = press(&s, view, .down);
     try testing.expectEqual(@as(usize, 31), s.cursor);
@@ -616,15 +731,12 @@ test "typing on a server's screen narrows its tools; the list keeps its own filt
     };
     const r = testRow("datadog", .ready, .{ .signed_in = true });
     try testing.expectEqual(@as(usize, 3), toolCount(.{ .ready = &tools }, ""));
-    // By name or by description, in any case.
     try testing.expectEqual(@as(usize, 3), toolCount(.{ .ready = &tools }, "_"));
     try testing.expectEqual(@as(usize, 1), toolCount(.{ .ready = &tools }, "FIND"));
     try testing.expectEqualStrings("_dd_gff", nthTool(&tools, "flag", 0).?.name);
     try testing.expectEqual(@as(?Tool, null), nthTool(&tools, "flag", 1));
     try testing.expectEqual(@as(usize, 0), toolCount(.loading, ""));
 
-    // A filter selects the first tool it keeps, past the choices; none left,
-    // or none typed, goes back to the first choice.
     var s: State = .{ .active = true, .screen = .server, .cursor = 4 };
     var layout = serverLayout(r, .{ .ready = &tools }, "monitor", 8);
     try testing.expectEqual(@as(usize, 1), layout.tools);
@@ -637,11 +749,9 @@ test "typing on a server's screen narrows its tools; the list keeps its own filt
     var list: State = .{ .active = true };
     list.keepListFilter("dat");
     try testing.expectEqualStrings("dat", list.listFilter());
-    // Never cut inside a character.
     const long = text_utils.repeat("a", name_capacity - 1) ++ "é";
     list.keepListFilter(long);
     try testing.expectEqual(@as(usize, name_capacity - 1), list.listFilter().len);
-    // Off a server's screen a filter changes nothing.
     list.cursor = 0;
     filterChanged(&list, .{ .rows = &.{} }, true);
     try testing.expectEqual(@as(usize, 0), list.cursor);
@@ -652,7 +762,6 @@ test "a server that goes away takes its screen back to the list" {
     try testing.expectEqual(Effect.back, settle(&s, .{ .rows = &.{} }));
     try testing.expectEqual(Screen.list, s.screen);
     try testing.expect(s.confirm == null);
-    // Fewer choices after a login clamp the cursor.
     const r = testRow("linear", .ready, .{});
     s = .{ .active = true, .screen = .server, .cursor = 3 };
     _ = settle(&s, .{ .rows = &.{}, .open = r, .layout = serverLayout(r, .loading, "", 9) });

@@ -6,6 +6,7 @@ const image_attachments = @import("../../images/image_attachments.zig");
 const types = @import("../../shared/types.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const text_utils = @import("../../shared/text_utils.zig");
+const sort_utils = @import("../../shared/sort_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -152,12 +153,10 @@ pub const VisionResult = struct {
     }
 };
 
-/// Builds the provider-enforced JSON shape for one verified Vision batch.
-/// The caller owns the returned bytes.
 pub fn build_provider_response_schema(
     alloc: Allocator,
     image_count: usize,
-) ![]u8 {
+) (Allocator.Error || error{InvalidVisionResponseImageCount})![]u8 {
     if (image_count == 0 or image_count > max_provider_images_per_batch) {
         return error.InvalidVisionResponseImageCount;
     }
@@ -209,7 +208,9 @@ pub fn build_provider_response_schema(
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try std.json.Stringify.value(schema, .{}, &out.writer);
+    text_utils.writeJsonCompact(schema, &out.writer) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
     return out.toOwnedSlice();
 }
 
@@ -225,9 +226,10 @@ pub fn parse_vision_request(
 
     if (parsed.value != .object) return error.InvalidVisionRequest;
     const object = parsed.value.object;
-    const image_ids_value = object.get("image_ids");
-    const paths_value = object.get("paths");
-    if (object.count() != 2 or (image_ids_value == null) == (paths_value == null)) {
+    var image_ids_value = object.get("image_ids");
+    var paths_value = object.get("paths");
+    const unused_sources = dropUnusedSource(&image_ids_value, &paths_value);
+    if (object.count() - unused_sources != 2 or (image_ids_value == null) == (paths_value == null)) {
         return error.InvalidVisionRequest;
     }
 
@@ -279,7 +281,28 @@ pub fn parse_vision_request(
     };
 }
 
-/// Parses provider JSON up to the caller-supplied effective capture bound.
+fn dropUnusedSource(image_ids: *?std.json.Value, paths: *?std.json.Value) usize {
+    const ids_value = image_ids.* orelse return 0;
+    const paths_value = paths.* orelse return 0;
+    if (isUnusedSource(ids_value)) {
+        image_ids.* = null;
+        return 1;
+    }
+    if (isUnusedSource(paths_value)) {
+        paths.* = null;
+        return 1;
+    }
+    return 0;
+}
+
+fn isUnusedSource(value: std.json.Value) bool {
+    return switch (value) {
+        .null => true,
+        .array => |items| items.items.len == 0,
+        else => false,
+    };
+}
+
 pub fn parse_vision_provider_result(
     alloc: Allocator,
     json: []const u8,
@@ -329,7 +352,6 @@ fn single_json_fence_payload(bytes: []const u8) ?[]const u8 {
     return std.mem.trim(u8, body, " \t\r\n");
 }
 
-/// Returns a deep-owned result in the exact order of `requested_ids`.
 pub fn merge_vision_results(
     alloc: Allocator,
     requested_ids: []const usize,
@@ -362,37 +384,45 @@ pub fn merge_vision_results(
     return .{ .images = images };
 }
 
-/// Serializes a validated path-free Vision result. The caller owns the bytes.
 pub fn stringify_vision_result(
     alloc: Allocator,
     result: VisionResult,
-) (Allocator.Error || VisionResultError || std.Io.Writer.Error)![]u8 {
+) (Allocator.Error || VisionResultError)![]u8 {
     try validate_vision_result(result);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("{\"images\":[");
+    write_vision_result_json(&out.writer, result) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
+}
+
+fn write_vision_result_json(
+    writer: *std.Io.Writer,
+    result: VisionResult,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("{\"images\":[");
     for (result.images, 0..) |image, index| {
-        if (index > 0) try out.writer.writeByte(',');
-        try out.writer.print("{{\"image_id\":{d},", .{image.image_id});
+        if (index > 0) try writer.writeByte(',');
+        try writer.print("{{\"image_id\":{d},", .{image.image_id});
         switch (image.outcome) {
             .ok => |evidence| {
-                try out.writer.writeAll("\"status\":\"ok\",\"summary\":");
-                try std.json.Stringify.value(evidence.summary, .{}, &out.writer);
-                try out.writer.writeAll(",\"visible_text\":");
-                try std.json.Stringify.value(evidence.visible_text, .{}, &out.writer);
-                try out.writer.writeAll(",\"details\":");
-                try std.json.Stringify.value(evidence.details, .{}, &out.writer);
+                try writer.writeAll("\"status\":\"ok\",\"summary\":");
+                try text_utils.writeJsonCompact(evidence.summary, writer);
+                try writer.writeAll(",\"visible_text\":");
+                try text_utils.writeJsonCompact(evidence.visible_text, writer);
+                try writer.writeAll(",\"details\":");
+                try text_utils.writeJsonCompact(evidence.details, writer);
             },
             .failed => |failure| {
-                try out.writer.writeAll("\"status\":\"failed\",\"error\":");
-                try write_failure_diagnostic(&out.writer, failure);
+                try writer.writeAll("\"status\":\"failed\",\"error\":");
+                try write_failure_diagnostic(writer, failure);
             },
         }
-        try out.writer.writeByte('}');
+        try writer.writeByte('}');
     }
-    try out.writer.writeAll("]}");
-    return try out.toOwnedSlice();
+    try writer.writeAll("]}");
 }
 
 fn write_failure_diagnostic(
@@ -400,66 +430,109 @@ fn write_failure_diagnostic(
     failure: VisionFailure,
 ) std.Io.Writer.Error!void {
     try writer.writeAll("{\"code\":");
-    try std.json.Stringify.value(@tagName(failure.code()), .{}, writer);
+    try text_utils.writeJsonCompact(@tagName(failure.code()), writer);
     try writer.writeAll(",\"message\":");
     switch (failure) {
-        .image_unavailable => try std.json.Stringify.value(
+        .image_unavailable => try text_utils.writeJsonCompact(
             "Vision could not safely load or verify this image.",
-            .{},
             writer,
         ),
-        .provider_response_invalid => try std.json.Stringify.value(
+        .provider_response_invalid => try text_utils.writeJsonCompact(
             "Vision received an invalid provider response after one retry.",
-            .{},
             writer,
         ),
         .output_limit_exceeded => |limit| try writer.print(
             "\"Vision produced {d} bytes; the configured budget is {d} bytes.\"",
             .{ limit.observed_bytes, limit.configured_bytes },
         ),
-        .vision_unavailable => try std.json.Stringify.value(
+        .vision_unavailable => try text_utils.writeJsonCompact(
             "Vision could not obtain a usable provider response.",
-            .{},
             writer,
         ),
-        .missing_provider_record => try std.json.Stringify.value(
+        .missing_provider_record => try text_utils.writeJsonCompact(
             "Vision returned no record for this image.",
-            .{},
             writer,
         ),
     }
     try writer.writeAll(",\"retryable\":");
     try writer.writeAll(if (failure.retryable()) "true" else "false");
     try writer.writeAll(",\"suggestion\":");
-    try std.json.Stringify.value(failure.suggestion(), .{}, writer);
+    try text_utils.writeJsonCompact(failure.suggestion(), writer);
     try writer.writeByte('}');
 }
 
-/// Projects only stable attachment IDs. The caller owns the returned bytes.
 pub fn project_image_references(
     alloc: Allocator,
     catalog: []const types.ImageAttachment,
-) (Allocator.Error || error{ InvalidImageId, InvalidImageCatalog } || std.Io.Writer.Error)![]u8 {
+) (Allocator.Error || error{ InvalidImageId, InvalidImageCatalog })![]u8 {
     if (!image_attachments.imageAttachmentsSortedById(catalog)) {
         return error.InvalidImageCatalog;
+    }
+    for (catalog) |attachment| {
+        if (attachment.id == 0) return error.InvalidImageId;
     }
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try out.writer.writeAll("<available_images>");
-    for (catalog) |attachment| {
-        if (attachment.id == 0) return error.InvalidImageId;
-        try out.writer.writeByte('\n');
-        try image_attachments.writeImagePlaceholder(&out.writer, attachment.id);
-    }
-    if (catalog.len > 0) try out.writer.writeByte('\n');
-    try out.writer.writeAll("</available_images>");
-    return try out.toOwnedSlice();
+    write_image_references(&out.writer, catalog) catch |err| switch (err) {
+        error.WriteFailed => return error.OutOfMemory,
+    };
+    return out.toOwnedSlice();
 }
 
-/// Projects an eligible text-only request without carrying filesystem-backed
-/// image parts. Every authorized stable ID is attached to the current root user
-/// message as a compact reference list. Returned storage belongs to `alloc`.
+fn write_image_references(
+    writer: *std.Io.Writer,
+    catalog: []const types.ImageAttachment,
+) std.Io.Writer.Error!void {
+    try writer.writeAll("<available_images>");
+    for (catalog) |attachment| {
+        try writer.writeByte('\n');
+        try image_attachments.writeImagePlaceholder(writer, attachment.id);
+    }
+    if (catalog.len > 0) try writer.writeByte('\n');
+    try writer.writeAll("</available_images>");
+}
+
+fn isTurnUserMessage(message: types.ChatMessage) bool {
+    return message.role == .user and message.context_origin == .user_turn and
+        !message.restored_steering and !message.permission_feedback and !message.recovery_prompt;
+}
+
+fn imageIdLessThan(_: void, lhs: types.ImageAttachment, rhs: types.ImageAttachment) bool {
+    return lhs.id < rhs.id;
+}
+
+fn appendCatalogEntries(
+    alloc: Allocator,
+    out: *std.ArrayList(types.ImageAttachment),
+    catalog: []const types.ImageAttachment,
+    images: []const types.ImageAttachment,
+) !void {
+    for (images) |image| {
+        const index = image_attachments.findImageIndexByIdSorted(catalog, image.id) orelse continue;
+        try out.append(alloc, catalog[index]);
+    }
+}
+
+fn withSortedReferences(
+    alloc: Allocator,
+    content: []const u8,
+    entries: []types.ImageAttachment,
+) !?[]u8 {
+    if (entries.len == 0) return null;
+    sort_utils.sort(types.ImageAttachment, entries, {}, imageIdLessThan);
+    var unique: usize = 0;
+    for (entries) |image| {
+        if (unique > 0 and entries[unique - 1].id == image.id) continue;
+        entries[unique] = image;
+        unique += 1;
+    }
+    const references = try project_image_references(alloc, entries[0..unique]);
+    defer alloc.free(references);
+    if (content.len == 0) return try alloc.dupe(u8, references);
+    return try alloc.print("{s}\n\n{s}", .{ content, references });
+}
+
 pub noinline fn project_text_only_messages(
     alloc: Allocator,
     messages: []const types.ChatMessage,
@@ -477,20 +550,32 @@ pub noinline fn project_text_only_messages(
     {
         return error.MissingUserMessage;
     }
-    const references = try project_image_references(alloc, catalog);
-    defer alloc.free(references);
-    const content = projected[current_user_message_index].content orelse "";
-    projected[current_user_message_index].content = if (content.len == 0)
-        try alloc.dupe(u8, references)
-    else
-        try alloc.print("{s}\n\n{s}", .{ content, references });
+    if (!image_attachments.imageAttachmentsSortedById(catalog)) return error.InvalidImageCatalog;
+
+    var entries: std.ArrayList(types.ImageAttachment) = .empty;
+    defer entries.deinit(alloc);
+    var listed: std.AutoHashMapUnmanaged(usize, void) = .empty;
+    defer listed.deinit(alloc);
+    for (messages[0..current_user_message_index], 0..) |message, index| {
+        if (!isTurnUserMessage(message)) continue;
+        entries.clearRetainingCapacity();
+        try appendCatalogEntries(alloc, &entries, catalog, message.images);
+        for (entries.items) |image| try listed.put(alloc, image.id, {});
+        if (try withSortedReferences(alloc, message.content orelse "", entries.items)) |content| {
+            projected[index].content = content;
+        }
+    }
+    const current = &projected[current_user_message_index];
+    entries.clearRetainingCapacity();
+    try appendCatalogEntries(alloc, &entries, catalog, messages[current_user_message_index].images);
+    for (entries.items) |image| try listed.put(alloc, image.id, {});
+    for (catalog) |image| {
+        if (!listed.contains(image.id)) try entries.append(alloc, image);
+    }
+    if (try withSortedReferences(alloc, current.content orelse "", entries.items)) |content| current.content = content;
     return projected;
 }
 
-/// Produces arena-scoped native-route messages with raw images. Retains only
-/// root-turn Vision calls followed by contiguous structured route rejections.
-/// Canonical history is unchanged.
-/// Borrows source data; projected messages, call slices, and replay live in the request arena.
 pub noinline fn project_native_messages(
     alloc: Allocator,
     messages: []const types.ChatMessage,
@@ -1017,12 +1102,16 @@ fn fuzz_vision_json(_: void, smith: *std.testing.Smith) !void {
 
 test "Vision JSON parsers tolerate arbitrary bounded bytes" {
     try std.testing.fuzz({}, fuzz_vision_json, .{
-        .corpus = &.{
+        .corpus = &(@import("fuzz_seed").slices(.{
             "{\"image_ids\":[1],\"focus\":\"inspect\"}",
             "{\"images\":[{\"image_id\":1,\"status\":\"failed\",\"error\":\"vision_unavailable\"}]}",
             "{",
-        },
+        }) ++ @import("fuzz_corpus").vision_json.*),
     });
+}
+
+test "every saved input of the vision_json fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").vision_json);
 }
 
 test "Vision request parsing preserves ordered ids and bounded focus" {
@@ -1103,6 +1192,26 @@ test "Vision request parsing requires exactly one nonempty source" {
     try std.testing.expectError(
         error.InvalidVisionRequest,
         parse_vision_request(std.testing.allocator, "{\"image_ids\":[1],\"paths\":[\"a.png\"],\"focus\":\"inspect\"}"),
+    );
+}
+
+test "Vision request parsing reads an empty unused source as absent" {
+    for ([_][]const u8{
+        "{\"image_ids\":[],\"paths\":[\"a.png\"],\"focus\":\"inspect\"}",
+        "{\"image_ids\":null,\"paths\":[\"a.png\"],\"focus\":\"inspect\"}",
+    }) |json| {
+        const request = try parse_vision_request(std.testing.allocator, json);
+        defer request.deinit(std.testing.allocator);
+        const paths = request.paths().?;
+        try std.testing.expectEqual(@as(usize, 1), paths.len);
+        try std.testing.expectEqualStrings("a.png", paths[0]);
+    }
+    const ids = try parse_vision_request(std.testing.allocator, "{\"image_ids\":[2],\"paths\":[],\"focus\":\"inspect\"}");
+    defer ids.deinit(std.testing.allocator);
+    try std.testing.expectEqualSlices(usize, &.{2}, ids.image_ids().?);
+    try std.testing.expectError(
+        error.EmptyPaths,
+        parse_vision_request(std.testing.allocator, "{\"image_ids\":[],\"paths\":[],\"focus\":\"inspect\"}"),
     );
 }
 
@@ -1504,6 +1613,132 @@ test "text-only projection preserves typed permission feedback byte-exact" {
     ));
     try std.testing.expectEqualStrings(feedback, messages[3].content.?);
     try std.testing.expectEqualStrings("Make the requested changes.", messages[0].content.?);
+}
+
+test "text-only projection lists each image once, on the message of the turn that attached it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{
+        .{ .id = 1, .path = @constCast("/tmp/one.png"), .media_type = @constCast("image/png") },
+        .{ .id = 2, .path = @constCast("/tmp/two.png"), .media_type = @constCast("image/png") },
+        .{ .id = 3, .path = @constCast("/tmp/three.png"), .media_type = @constCast("image/png") },
+    };
+    const history = [_]types.ChatMessage{
+        .{ .role = .user, .content = "zero", .context_origin = .user_turn },
+        .{ .role = .assistant, .content = "a0" },
+        .{ .role = .user, .content = "first", .images = catalog[0..1], .context_origin = .user_turn },
+        .{ .role = .assistant, .content = "a1" },
+        .{ .role = .user, .content = "second", .images = catalog[1..3], .context_origin = .user_turn },
+        .{ .role = .user, .content = "typed update", .restored_steering = true, .context_origin = .user_turn },
+        .{ .role = .assistant, .content = "a2" },
+    };
+    const current = types.ChatMessage{ .role = .user, .content = "third" };
+    const messages = history ++ [_]types.ChatMessage{current};
+
+    const projected = try project_text_only_messages(arena, &messages, 7, &catalog);
+    try std.testing.expectEqualStrings("zero", projected[0].content.?);
+    try std.testing.expectEqualStrings("first\n\n<available_images>\n[Image #1]\n</available_images>", projected[2].content.?);
+    try std.testing.expectEqualStrings(
+        "second\n\n<available_images>\n[Image #2]\n[Image #3]\n</available_images>",
+        projected[4].content.?,
+    );
+    try std.testing.expectEqualStrings("typed update", projected[5].content.?);
+    try std.testing.expectEqualStrings("third", projected[7].content.?);
+    for (projected) |chat_message| try std.testing.expectEqual(@as(usize, 0), chat_message.images.len);
+    try std.testing.expectEqualStrings("first", messages[2].content.?);
+
+    var listed: usize = 0;
+    for (projected) |chat_message| listed += std.mem.count(u8, chat_message.content orelse "", "[Image #");
+    try std.testing.expectEqual(catalog.len, listed);
+    for ([_][]const u8{ "[Image #1]", "[Image #2]", "[Image #3]" }) |name| {
+        var found: usize = 0;
+        for (projected) |chat_message| found += std.mem.count(u8, chat_message.content orelse "", name);
+        try std.testing.expectEqual(@as(usize, 1), found);
+    }
+
+    const then_first = try project_text_only_messages(arena, messages[0..3], 2, catalog[0..1]);
+    try std.testing.expectEqualStrings(then_first[2].content.?, projected[2].content.?);
+    const then_second = try project_text_only_messages(arena, messages[0..5], 4, &catalog);
+    try std.testing.expectEqualStrings(then_second[4].content.?, projected[4].content.?);
+    try std.testing.expectEqualStrings(then_second[2].content.?, projected[2].content.?);
+}
+
+test "text-only projection grows by the lines of the images, not by the turns after them" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const image_count = 30;
+    const later_turns = 100;
+    var catalog: [image_count]types.ImageAttachment = undefined;
+    for (&catalog, 0..) |*image, index| {
+        image.* = .{ .id = index + 1, .path = @constCast("/tmp/image.png"), .media_type = @constCast("image/png") };
+    }
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    try messages.append(arena, .{ .role = .user, .content = "look at these", .images = &catalog, .context_origin = .user_turn });
+    for (0..later_turns) |_| {
+        try messages.append(arena, .{ .role = .assistant, .content = "ok" });
+        try messages.append(arena, .{ .role = .user, .content = "and then?", .context_origin = .user_turn });
+    }
+
+    const projected = try project_text_only_messages(arena, messages.items, messages.items.len - 1, &catalog);
+    const references = try project_image_references(arena, &catalog);
+    var added: usize = 0;
+    var lists: usize = 0;
+    for (projected, messages.items) |after, before| {
+        const after_content: []const u8 = after.content orelse "";
+        const before_content: []const u8 = before.content orelse "";
+        added += after_content.len - before_content.len;
+        lists += std.mem.count(u8, after_content, "<available_images>");
+    }
+    try std.testing.expectEqual("\n\n".len + references.len, added);
+    try std.testing.expectEqual(@as(usize, 1), lists);
+
+    const shorter = try project_text_only_messages(arena, messages.items[0 .. messages.items.len - 2], messages.items.len - 3, &catalog);
+    var shorter_bytes: usize = 0;
+    var longer_bytes: usize = 0;
+    for (shorter) |message| {
+        const content: []const u8 = message.content orelse "";
+        shorter_bytes += content.len;
+    }
+    for (projected) |message| {
+        const content: []const u8 = message.content orelse "";
+        longer_bytes += content.len;
+    }
+    try std.testing.expectEqual(shorter_bytes + "ok".len + "and then?".len, longer_bytes);
+}
+
+test "text-only projection lists an authorized image no message carries on the current message" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const catalog = [_]types.ImageAttachment{
+        .{ .id = 1, .path = @constCast("/tmp/one.png"), .media_type = @constCast("image/png") },
+        .{ .id = 7, .path = @constCast("/tmp/seven.png"), .media_type = @constCast("image/png") },
+        .{ .id = 9, .path = @constCast("/tmp/nine.png"), .media_type = @constCast("image/png") },
+    };
+    const history = [_]types.ChatMessage{
+        .{ .role = .user, .content = "first", .images = catalog[0..1], .context_origin = .user_turn },
+        .{ .role = .assistant, .content = "a1" },
+    };
+
+    const bare = history ++ [_]types.ChatMessage{.{ .role = .user, .content = "again" }};
+    const bare_projected = try project_text_only_messages(arena, &bare, 2, catalog[0..2]);
+    try std.testing.expectEqualStrings("first\n\n<available_images>\n[Image #1]\n</available_images>", bare_projected[0].content.?);
+    try std.testing.expectEqualStrings("again\n\n<available_images>\n[Image #7]\n</available_images>", bare_projected[2].content.?);
+
+    const own = history ++ [_]types.ChatMessage{.{ .role = .user, .content = "and this", .images = catalog[2..3] }};
+    const own_projected = try project_text_only_messages(arena, &own, 2, &catalog);
+    try std.testing.expectEqualStrings("and this\n\n<available_images>\n[Image #7]\n[Image #9]\n</available_images>", own_projected[2].content.?);
+    for ([_][]const u8{ "[Image #1]", "[Image #7]", "[Image #9]" }) |name| {
+        var found: usize = 0;
+        for (own_projected) |chat_message| found += std.mem.count(u8, chat_message.content orelse "", name);
+        try std.testing.expectEqual(@as(usize, 1), found);
+    }
+
+    const none = try project_text_only_messages(arena, &bare, 2, &.{});
+    try std.testing.expectEqualStrings("again", none[2].content.?);
+    try std.testing.expectEqualStrings("first", none[0].content.?);
 }
 
 test "native message projection retains only the current turn structured rejection" {
@@ -1946,4 +2181,60 @@ test "Vision provider response schema matches the strict parser contract" {
         error.InvalidVisionResponseImageCount,
         build_provider_response_schema(std.testing.allocator, max_provider_images_per_batch + 1),
     );
+}
+
+test "FXC-2231: build_provider_response_schema allocation sweep returns OutOfMemory and never WriteFailed" {
+    const SchemaSweep = struct {
+        fn run(alloc: Allocator) !void {
+            const schema = try build_provider_response_schema(alloc, 2);
+            defer alloc.free(schema);
+            try std.testing.expect(schema.len > 0);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, SchemaSweep.run, .{});
+}
+
+test "FXC-2231: stringify_vision_result allocation sweep returns OutOfMemory and never WriteFailed" {
+    const StringifySweep = struct {
+        fn run(alloc: Allocator) !void {
+            var visible_text = [_][]u8{@constCast("line one")};
+            var details = [_][]u8{@constCast("detail one")};
+            var images = [_]VisionImageResult{
+                .{
+                    .image_id = 1,
+                    .outcome = .{
+                        .ok = .{
+                            .summary = @constCast("A summary"),
+                            .visible_text = &visible_text,
+                            .details = &details,
+                        },
+                    },
+                },
+                .{
+                    .image_id = 2,
+                    .outcome = .{ .failed = .missing_provider_record },
+                },
+            };
+            const out = try stringify_vision_result(alloc, .{ .images = &images });
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.find(u8, out, "\"status\":\"ok\"") != null);
+            try std.testing.expect(std.mem.find(u8, out, "\"status\":\"failed\"") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, StringifySweep.run, .{});
+}
+
+test "FXC-2231: project_image_references allocation sweep returns OutOfMemory and never WriteFailed" {
+    const ReferencesSweep = struct {
+        fn run(alloc: Allocator) !void {
+            const catalog = [_]types.ImageAttachment{
+                .{ .id = 1, .path = @constCast("/Users/example/a.png"), .media_type = @constCast("image/png") },
+                .{ .id = 2, .path = @constCast("/Users/example/b.png"), .media_type = @constCast("image/png") },
+            };
+            const out = try project_image_references(alloc, &catalog);
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.find(u8, out, "<available_images>") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, ReferencesSweep.run, .{});
 }

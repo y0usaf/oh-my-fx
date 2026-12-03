@@ -1,22 +1,9 @@
-//! Wire format: MCP's JSON-RPC 2.0 messages.
-//!
-//! Decoding scans one message once with `std.json.Scanner` and returns slices
-//! of the input: no allocation, no copies, no tree. Encoding streams through
-//! `std.json.Stringify` into the caller's writer. fx already links both, so
-//! this file adds only its own logic to the fx binary.
-//!
-//! Encoded messages never contain a CR or LF byte, so each is one stdio line.
-
 const std = @import("std");
 
-/// Ids the client allocates: integers from 1, never reused.
 pub const RequestId = u64;
 
-/// The largest id the client sends: 2^53 - 1, so servers that read JSON
-/// numbers as doubles (JavaScript) see every id exactly.
 pub const max_request_id: RequestId = (1 << 53) - 1;
 
-/// Error codes the client handles or sends.
 pub const code = struct {
     pub const parse_error: i64 = -32700;
     pub const invalid_request: i64 = -32600;
@@ -26,22 +13,16 @@ pub const code = struct {
     pub const header_mismatch: i64 = -32020;
     pub const missing_required_client_capability: i64 = -32021;
     pub const unsupported_protocol_version: i64 = -32022;
-    /// Resource not found from 2025-era servers; still accepted.
     pub const legacy_resource_not_found: i64 = -32002;
 };
 
 pub const Message = union(enum) {
     response: Response,
     notification: Notification,
-    /// 2025 only: a request from the server, such as ping or elicitation/create.
     request: ServerRequest,
 };
 
 pub const Response = struct {
-    /// The id when it is one the client could have issued: an integer, or a
-    /// string of plain decimal digits (some servers echo ids as strings). Null
-    /// when the id is null, absent, or anything else, so the response can't
-    /// be matched to a request.
     id: ?RequestId,
     body: union(enum) {
         result: Result,
@@ -52,18 +33,13 @@ pub const Response = struct {
 pub const ResultKind = enum { complete, input_required, unrecognized };
 
 pub const Result = struct {
-    /// The whole result object.
     raw: []const u8,
-    /// A missing `resultType` means complete; an unknown one is unrecognized,
-    /// which the caller treats as invalid.
     kind: ResultKind,
 };
 
 pub const Failure = struct {
     code: i64,
-    /// The message as a JSON string literal, with its quotes and escapes.
     message: []const u8,
-    /// Raw JSON, when present.
     data: ?[]const u8,
 };
 
@@ -73,7 +49,6 @@ pub const Notification = struct {
 };
 
 pub const ServerRequest = struct {
-    /// The raw id, echoed unchanged in the answer.
     id: []const u8,
     method: []const u8,
     params: ?[]const u8,
@@ -86,23 +61,18 @@ pub const DecodeError = error{
     NotAnArray,
     NotJsonRpc2,
     DuplicateField,
-    /// The fields don't describe exactly one kind of message.
     Ambiguous,
     InvalidId,
-    /// Not a string, or written with escapes.
     InvalidMethod,
     InvalidParams,
     InvalidResult,
     InvalidErrorObject,
 };
 
-/// Scanner nesting stack. 512 bytes allow about 2,000 levels of nesting;
-/// deeper input is `TooDeep`.
 const scan_stack_bytes = 512;
 
 const envelope_fields = [_][]const u8{ "jsonrpc", "id", "method", "params", "result", "error" };
 
-/// Decodes one complete message. Returned slices point into `input`.
 pub fn decode(input: []const u8) DecodeError!Message {
     var found: [envelope_fields.len]?[]const u8 = undefined;
     try objectFields(input, &envelope_fields, &found);
@@ -129,13 +99,35 @@ pub fn decode(input: []const u8) DecodeError!Message {
     return .{ .response = .{ .id = response_id, .body = .{ .failure = try failureOf(failure.?) } } };
 }
 
-/// Finds the fields listed in `names` in the JSON object `object` and stores
-/// each raw value, a slice of `object`, at the same index in `out`. Other
-/// fields, and keys written with escapes, are skipped. A wanted field that
-/// appears twice is an error, so a message can't say two things at once.
+fn envelopeIndex(comptime name: []const u8) usize {
+    for (envelope_fields, 0..) |field, index| if (std.mem.eql(u8, field, name)) return index;
+    @compileError("not an envelope field: " ++ name);
+}
+
+const envelope_index_id = envelopeIndex("id");
+const envelope_index_method = envelopeIndex("method");
+const envelope_index_params = envelopeIndex("params");
+
+pub fn responseId(input: []const u8) ?RequestId {
+    var found: [envelope_fields.len]?[]const u8 = undefined;
+    var failed_in: ?usize = null;
+    scanFields(input, &envelope_fields, &found, &failed_in) catch {
+        const request_only = [_]usize{ envelope_index_id, envelope_index_method, envelope_index_params };
+        for (request_only) |field| if (failed_in == field) return null;
+    };
+    if (found[envelope_index_method] != null) return null;
+    return ownId(found[envelope_index_id]) catch null;
+}
+
 pub fn objectFields(object: []const u8, names: []const []const u8, out: []?[]const u8) DecodeError!void {
+    var failed_in: ?usize = null;
+    return scanFields(object, names, out, &failed_in);
+}
+
+fn scanFields(object: []const u8, names: []const []const u8, out: []?[]const u8, failed_in: *?usize) DecodeError!void {
     std.debug.assert(names.len == out.len);
     @memset(out, null);
+    failed_in.* = null;
     var stack: [scan_stack_bytes]u8 = undefined;
     var fba: std.heap.FixedBufferAllocator = .init(&stack);
     var scanner: std.json.Scanner = .initCompleteInput(fba.allocator(), object);
@@ -143,30 +135,32 @@ pub fn objectFields(object: []const u8, names: []const []const u8, out: []?[]con
 
     if ((try nextToken(&scanner)) != .object_begin) return error.NotAnObject;
     while (true) {
+        failed_in.* = null;
+        const before = scanner.cursor;
         var token = try nextToken(&scanner);
         if (token == .object_end) break;
-        // A key with escapes arrives in pieces; the last piece is a string.
         var escaped = false;
         const key = while (true) : (token = try nextToken(&scanner)) switch (token) {
             .string => |piece| break piece,
             else => escaped = true,
         };
+        const key_token = if (escaped) object[std.mem.findScalarPos(u8, object, before, '"') orelse return error.InvalidJson .. scanner.cursor] else key;
+        const wanted = for (names, 0..) |name, index| {
+            if (if (escaped) spells(key_token, name) else std.mem.eql(u8, key, name)) break index;
+        } else null;
+        failed_in.* = wanted;
         _ = scanner.peekNextTokenType() catch return error.InvalidJson;
         const start = scanner.cursor;
         try skip(&scanner);
-        if (escaped) continue;
-        for (names, out) |name, *slot| {
-            if (!std.mem.eql(u8, key, name)) continue;
-            if (slot.* != null) return error.DuplicateField;
-            slot.* = object[start..scanner.cursor];
+        if (wanted) |index| {
+            if (out[index] != null) return error.DuplicateField;
+            out[index] = object[start..scanner.cursor];
         }
     }
+    failed_in.* = null;
     if ((try nextToken(&scanner)) != .end_of_document) return error.InvalidJson;
 }
 
-/// Walks the elements of a JSON array, each as a raw slice of the input.
-/// Holds its own scanner stack, so it must stay in place between `init` and
-/// the last `next`.
 pub const Elements = struct {
     array: []const u8,
     stack: [scan_stack_bytes]u8,
@@ -180,13 +174,15 @@ pub const Elements = struct {
         if ((try nextToken(&e.scanner)) != .array_begin) return error.NotAnArray;
     }
 
-    /// The next element, or null after the last one once the whole input
-    /// has been checked.
     pub fn next(e: *Elements) DecodeError!?[]const u8 {
-        if ((e.scanner.peekNextTokenType() catch return error.InvalidJson) == .array_end) {
-            _ = try nextToken(&e.scanner);
-            if ((try nextToken(&e.scanner)) != .end_of_document) return error.InvalidJson;
-            return null;
+        switch (e.scanner.peekNextTokenType() catch return error.InvalidJson) {
+            .array_end => {
+                _ = try nextToken(&e.scanner);
+                if ((try nextToken(&e.scanner)) != .end_of_document) return error.InvalidJson;
+                return null;
+            },
+            .object_end, .end_of_document => return error.InvalidJson,
+            else => {},
         }
         const start = e.scanner.cursor;
         try skip(&e.scanner);
@@ -194,10 +190,6 @@ pub const Elements = struct {
     }
 };
 
-/// Walks the fields of a JSON object: each key as its raw token, quotes and
-/// escapes included, and its raw value, both slices of the input. Holds its
-/// own scanner stack, so it must stay in place between `init` and the last
-/// `next`.
 pub const Fields = struct {
     object: []const u8,
     stack: [scan_stack_bytes]u8,
@@ -213,8 +205,6 @@ pub const Fields = struct {
         if ((try nextToken(&f.scanner)) != .object_begin) return error.NotAnObject;
     }
 
-    /// The next field, or null after the last one once the whole input has
-    /// been checked.
     pub fn next(f: *Fields) DecodeError!?Field {
         const before = f.scanner.cursor;
         var token = try nextToken(&f.scanner);
@@ -222,7 +212,6 @@ pub const Fields = struct {
             if ((try nextToken(&f.scanner)) != .end_of_document) return error.InvalidJson;
             return null;
         }
-        // A key with escapes arrives in pieces; the last piece is a string.
         while (token != .string) token = try nextToken(&f.scanner);
         const key_end = f.scanner.cursor;
         const quote = std.mem.findScalarPos(u8, f.object, before, '"') orelse return error.InvalidJson;
@@ -233,17 +222,109 @@ pub const Fields = struct {
     }
 };
 
-/// Whether the JSON array `array` holds the string `needle`. A string written
-/// with escapes never matches, and other elements are skipped.
 pub fn arrayHasString(array: []const u8, needle: []const u8) DecodeError!bool {
     var elements: Elements = undefined;
     try elements.init(array);
     var found = false;
     while (try elements.next()) |value| {
-        if (value.len == needle.len + 2 and value[0] == '"' and std.mem.eql(u8, value[1 .. value.len - 1], needle)) found = true;
+        if (!found and spells(value, needle)) found = true;
     }
     return found;
 }
+
+pub fn sameString(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    if (!isStringToken(a) or !isStringToken(b)) return false;
+    var x: Decoder = .{ .raw = a[1 .. a.len - 1] };
+    var y: Decoder = .{ .raw = b[1 .. b.len - 1] };
+    return sameDecoded(&x, &y);
+}
+
+pub fn codePointCount(token: []const u8) ?usize {
+    if (!isStringToken(token)) return null;
+    var d: Decoder = .{ .raw = token[1 .. token.len - 1] };
+    var count: usize = 0;
+    while (d.next() catch return null) |_| count += 1;
+    return count;
+}
+
+fn spells(token: []const u8, name: []const u8) bool {
+    if (!isStringToken(token)) return false;
+    var x: Decoder = .{ .raw = token[1 .. token.len - 1] };
+    var y: Decoder = .{ .raw = name, .literal = true };
+    return sameDecoded(&x, &y);
+}
+
+fn isStringToken(raw: []const u8) bool {
+    return raw.len >= 2 and raw[0] == '"' and raw[raw.len - 1] == '"';
+}
+
+fn sameDecoded(x: *Decoder, y: *Decoder) bool {
+    while (true) {
+        const p = x.next() catch return false;
+        const q = y.next() catch return false;
+        if (p == null or q == null) return p == null and q == null;
+        if (p.? != q.?) return false;
+    }
+}
+
+const Decoder = struct {
+    raw: []const u8,
+    at: usize = 0,
+    literal: bool = false,
+
+    const Invalid = error{Invalid};
+
+    fn next(d: *Decoder) Invalid!?u21 {
+        if (d.at >= d.raw.len) return null;
+        const c = d.raw[d.at];
+        if (c != '\\' or d.literal) {
+            const n = std.unicode.utf8ByteSequenceLength(c) catch return error.Invalid;
+            if (d.at + n > d.raw.len) return error.Invalid;
+            const bytes = d.raw[d.at..][0..n];
+            const code_point: u21 = switch (n) {
+                1 => c,
+                2 => std.unicode.utf8Decode2(bytes[0..2].*) catch return error.Invalid,
+                3 => std.unicode.utf8Decode3(bytes[0..3].*) catch return error.Invalid,
+                4 => std.unicode.utf8Decode4(bytes[0..4].*) catch return error.Invalid,
+                else => return error.Invalid,
+            };
+            d.at += n;
+            return code_point;
+        }
+        if (d.at + 1 >= d.raw.len) return error.Invalid;
+        const escape = d.raw[d.at + 1];
+        d.at += 2;
+        switch (escape) {
+            '"' => return '"',
+            '\\' => return '\\',
+            '/' => return '/',
+            'b' => return 0x08,
+            'f' => return 0x0c,
+            'n' => return '\n',
+            'r' => return '\r',
+            't' => return '\t',
+            'u' => {},
+            else => return error.Invalid,
+        }
+        const unit = try d.hex4();
+        if (unit >= 0xdc00 and unit <= 0xdfff) return error.Invalid;
+        if (unit < 0xd800 or unit > 0xdbff) return unit;
+        if (d.at + 1 >= d.raw.len or d.raw[d.at] != '\\' or d.raw[d.at + 1] != 'u') return error.Invalid;
+        d.at += 2;
+        const low = try d.hex4();
+        if (low < 0xdc00 or low > 0xdfff) return error.Invalid;
+        return 0x10000 + ((@as(u21, unit) - 0xd800) << 10) + (low - 0xdc00);
+    }
+
+    fn hex4(d: *Decoder) Invalid!u16 {
+        if (d.at + 4 > d.raw.len) return error.Invalid;
+        var unit: u16 = 0;
+        for (d.raw[d.at..][0..4]) |digit| unit = unit * 16 + (std.fmt.charToDigit(digit, 16) catch return error.Invalid);
+        d.at += 4;
+        return unit;
+    }
+};
 
 fn nextToken(scanner: *std.json.Scanner) DecodeError!std.json.Token {
     return scanner.next() catch |err| switch (err) {
@@ -259,8 +340,6 @@ fn skip(scanner: *std.json.Scanner) DecodeError!void {
     };
 }
 
-/// The contents of a raw JSON string written without escapes, or null for
-/// anything else.
 pub fn plainString(raw: []const u8) ?[]const u8 {
     if (raw.len < 2 or raw[0] != '"' or raw[raw.len - 1] != '"') return null;
     const contents = raw[1 .. raw.len - 1];
@@ -268,8 +347,6 @@ pub fn plainString(raw: []const u8) ?[]const u8 {
     return contents;
 }
 
-/// A JSON string token's contents, unescaped: the token's own bytes when it has
-/// no escapes, else a copy in `a`. Null when `raw` isn't a string.
 pub fn decodeString(a: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error!?[]const u8 {
     if (plainString(raw)) |s| return s;
     if (raw.len < 2 or raw[0] != '"') return null;
@@ -285,7 +362,6 @@ pub fn decodeString(a: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Err
     };
 }
 
-/// JSON-RPC ids are strings or integers, never null.
 fn isRequestId(raw: []const u8) bool {
     if (raw[0] == '"') return true;
     if (raw[0] != '-' and !std.ascii.isDigit(raw[0])) return false;
@@ -302,8 +378,6 @@ fn ownId(raw: ?[]const u8) DecodeError!?RequestId {
     };
 }
 
-/// Plain decimal digits without a leading zero, as the client writes its ids.
-/// A raw JSON integer that is non-negative and fits in 64 bits, or null.
 pub fn decimal(digits: []const u8) ?RequestId {
     if (digits.len == 0 or (digits.len > 1 and digits[0] == '0')) return null;
     var value: RequestId = 0;
@@ -333,7 +407,6 @@ fn failureOf(raw: []const u8) DecodeError!Failure {
     const code_raw = found[0] orelse return error.InvalidErrorObject;
     const message = found[1] orelse return error.InvalidErrorObject;
     if (message[0] != '"') return error.InvalidErrorObject;
-    // Error codes are integers; the scanner has already checked the syntax.
     const value = std.fmt.parseInt(i64, code_raw, 10) catch return error.InvalidErrorObject;
     return .{ .code = value, .message = message, .data = found[2] };
 }
@@ -343,16 +416,12 @@ pub const Implementation = struct {
     version: []const u8,
 };
 
-/// Per-request `_meta`.
 pub const Meta = struct {
-    /// 2026-07-28 fields, required together on every request. Null on 2025 requests.
     modern: ?Modern = null,
-    /// Opts the request into progress notifications. The client uses the request id.
     progress_token: ?RequestId = null,
 
     pub const Modern = struct {
         protocol_version: []const u8,
-        /// A JSON object; `{}` declares no capabilities.
         client_capabilities: []const u8,
         client_info: ?Implementation = null,
     };
@@ -360,13 +429,9 @@ pub const Meta = struct {
 
 pub const EncodeError = std.Io.Writer.Error || error{InvalidRawJson};
 
-/// Streams one message. Start it with `request`, `notification`, or
-/// `result`, add fields with `field` followed by `string`, `int`, or `raw`,
-/// and close it with `end`. Does not write the newline or flush.
 pub const Writer = struct {
     json: std.json.Stringify,
 
-    /// `id` is at most `max_request_id`.
     pub fn request(out: *std.Io.Writer, id: RequestId, method: []const u8, meta: Meta) EncodeError!Writer {
         var w = try envelope(out);
         try w.json.objectField("id");
@@ -375,14 +440,12 @@ pub const Writer = struct {
         return w;
     }
 
-    /// A notification has no id.
     pub fn notification(out: *std.Io.Writer, method: []const u8, meta: Meta) EncodeError!Writer {
         var w = try envelope(out);
         try w.openParams(method, meta);
         return w;
     }
 
-    /// 2025 only: answers a server request, echoing its raw id.
     pub fn result(out: *std.Io.Writer, server_id: []const u8) EncodeError!Writer {
         return reply(out, server_id, "result");
     }
@@ -399,9 +462,6 @@ pub const Writer = struct {
         try w.json.write(value);
     }
 
-    /// Writes one already-encoded JSON value after checking it is exactly one
-    /// valid value. CR and LF can only be whitespace in valid JSON, so they
-    /// become spaces.
     pub fn raw(w: *Writer, value: []const u8) EncodeError!void {
         try validate(value);
         try w.json.beginWriteRaw();
@@ -415,13 +475,11 @@ pub const Writer = struct {
         try w.json.writer.writeAll(rest);
     }
 
-    /// Closes `params` (or `result`) and the message.
     pub fn end(w: *Writer) EncodeError!void {
         try w.json.endObject();
         try w.json.endObject();
     }
 
-    /// Opens an answer to a server request: the envelope, its id, and `member`.
     fn reply(out: *std.Io.Writer, server_id: []const u8, member: []const u8) EncodeError!Writer {
         var w = try envelope(out);
         try w.json.objectField("id");
@@ -465,9 +523,6 @@ pub const Writer = struct {
     }
 };
 
-/// 2025 only: answers a server request with an error. From -32000 to -32099,
-/// only the spec's defined codes (-32020 to -32022) are sent: the legacy
-/// range is not used at all, and the rest is reserved for the spec.
 pub fn writeFailure(out: *std.Io.Writer, server_id: []const u8, failure_code: i64, message: []const u8) EncodeError!void {
     std.debug.assert(failure_code > -32000 or failure_code < -32099 or
         (failure_code >= code.unsupported_protocol_version and failure_code <= code.header_mismatch));
@@ -490,6 +545,10 @@ fn validate(value: []const u8) error{InvalidRawJson}!void {
 }
 
 const testing = std.testing;
+
+fn expectRaw(want: []const u8, got: ?[]const u8) !void {
+    try testing.expectEqualStrings(want, got orelse "(the name was not found)");
+}
 
 fn within(input: []const u8, part: []const u8) bool {
     const start = @intFromPtr(input.ptr);
@@ -540,10 +599,307 @@ test "decodes errors, including the spec's unsupported-version example" {
     try testing.expectEqual(@as(?RequestId, null), no_id.response.id);
 }
 
-test "a key written with escapes never matches a field" {
-    // The scanner splits this key into pieces, and the last one is "id".
+test "a refused line shaped like a response still names its request" {
+    for ([_][]const u8{
+        "{\"id\":3,\"result\":{}}",
+        "{\"jsonrpc\":\"1.0\",\"id\":3,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"3\"}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{},\"error\":{\"code\":1,\"message\":\"x\"}}",
+    }) |line| {
+        if (decode(line)) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqual(@as(?RequestId, 3), responseId(line));
+    }
+    for ([_][]const u8{ "{\"id\":3,\"method\":\"ping\",\"jsonrpc\":\"1.0\"}", "{\"id\":null}", "{\"id\":-1}", "[3]", "not json" }) |line|
+        try testing.expectEqual(@as(?RequestId, null), responseId(line));
+}
+
+fn nestedLine(alloc: std.mem.Allocator, prefix: []const u8, depth: usize) std.mem.Allocator.Error![]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    try out.appendSlice(alloc, prefix);
+    try out.appendNTimes(alloc, '[', depth);
+    try out.appendNTimes(alloc, ']', depth);
+    try out.append(alloc, '}');
+    return out.toOwnedSlice(alloc);
+}
+
+test "a line refused after its id still names its request, whatever the bad part is" {
+    const alloc = testing.allocator;
+    const deep = try nestedLine(alloc, "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":", 5000);
+    defer alloc.free(deep);
+    const lines = [_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[nope]}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"text\":\"\xff\xfe\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"te",
+        deep,
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{},\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{},\"r\\u0065sult\":{}}",
+        "{\"id\":3,\"_meta\":nope,\"result\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":\"3\",\"result\":{\"x\":nope}}",
+        "{\"jsonrpc\":\"2.0\",\"i\\u0064\":3,\"result\":nope}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}} trailing",
+    };
+    for (lines) |line| {
+        if (decode(line)) |_| return error.TestUnexpectedResult else |_| {}
+        try testing.expectEqual(@as(?RequestId, 3), responseId(line));
+    }
+}
+
+test "an id read before the bad part is kept when a method comes after it, because fx cannot know that one will" {
+    try testing.expectEqual(@as(?RequestId, 3), responseId("{\"id\":3,\"x\":nope,\"method\":\"ping\"}"));
+    try testing.expectEqual(@as(?RequestId, null), responseId("{\"id\":3,\"method\":\"ping\",\"x\":nope}"));
+    try testing.expectEqual(@as(?RequestId, null), responseId("{\"method\":\"ping\",\"id\":3,\"x\":nope}"));
+}
+
+test "guard: a refused line names no request unless its id is the top-level one read before the bad part" {
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"result\":{\"x\":nope},\"id\":3}",
+        "{\"jsonrpc\":\"2.0\",\"result\":nope}",
+        "{\"jsonrpc\":\"2.0\",\"result\":{\"id\":3,\"x\":nope}}",
+        "{\"jsonrpc\":\"2.0\",\"result\":{\"id\":3},\"x\":nope}",
+        "{\"jsonrpc\":\"2.0\",\"meta\":[{\"id\":3}],\"result\":nope}",
+        "{\"id\":3,\"id\":3,\"result\":nope}",
+        "{\"id\":3,\"i\\u0064\":4,\"result\":{}}",
+        "{\"id\":3,\"id\":nope}",
+        "{\"id\":3,\"method\":\"ping\",\"x\":nope}",
+        "{\"id\":3,\"method\":nope}",
+        "{\"id\":3,\"params\":{\"a\":nope},\"method\":\"x\"}",
+        "{\"id\":null,\"result\":nope}",
+        "{\"id\":-1,\"result\":nope}",
+        "{\"id\":{\"a\":1},\"result\":nope}",
+        "{\"id\":nope}",
+        "[3,nope]",
+        "not json",
+        "",
+    }) |line| try testing.expectEqual(@as(?RequestId, null), responseId(line));
+}
+
+test "a key whose last escaped piece is a field name does not match it" {
     const message = try decode("{\"jsonrpc\":\"2.0\",\"x\\u0000id\":5,\"id\":1,\"result\":{}}");
     try testing.expectEqual(@as(?RequestId, 1), message.response.id);
+}
+
+test "a name written with escapes is read as the name it spells" {
+    var mode: [1]?[]const u8 = undefined;
+    try objectFields("{\"m\\u006fde\":\"url\"}", &.{"mode"}, &mode);
+    try expectRaw("\"url\"", mode[0]);
+    try objectFields("{\"\\u006D\\u006F\\u0064\\u0065\":\"form\"}", &.{"mode"}, &mode);
+    try expectRaw("\"form\"", mode[0]);
+    var two: [2]?[]const u8 = undefined;
+    try objectFields("{\"url\":1,\"m\\u006fde\":2}", &.{ "mode", "url" }, &two);
+    try expectRaw("2", two[0]);
+    try expectRaw("1", two[1]);
+    const message = try decode("{\"jsonrpc\":\"2.0\",\"i\\u0064\":7,\"result\":{}}");
+    try testing.expectEqual(@as(?RequestId, 7), message.response.id);
+}
+
+test "an asked name that holds a backslash or a quote is matched by the key that spells it" {
+    var found: [3]?[]const u8 = undefined;
+    const names = [_][]const u8{ "a\\b", "q\"x", "a\\n" };
+    try objectFields("{\"a\\\\b\":1,\"q\\\"x\":2,\"a\\\\n\":3}", &names, &found);
+    try expectRaw("1", found[0]);
+    try expectRaw("2", found[1]);
+    try expectRaw("3", found[2]);
+    try objectFields("{\"\\u0061\\u005c\\u0062\":4,\"q\\u0022x\":5,\"a\\u005cn\":6}", &names, &found);
+    try expectRaw("4", found[0]);
+    try expectRaw("5", found[1]);
+    try expectRaw("6", found[2]);
+}
+
+test "a name seen twice is a duplicate, however either one is written" {
+    var mode: [1]?[]const u8 = undefined;
+    try testing.expectError(error.DuplicateField, objectFields("{\"mode\":\"form\",\"mode\":\"url\"}", &.{"mode"}, &mode));
+    try testing.expectError(error.DuplicateField, objectFields("{\"mode\":\"form\",\"m\\u006fde\":\"url\"}", &.{"mode"}, &mode));
+    try testing.expectError(error.DuplicateField, objectFields("{\"m\\u006fde\":\"form\",\"mode\":\"url\"}", &.{"mode"}, &mode));
+    try testing.expectError(error.DuplicateField, objectFields("{\"m\\u006fde\":\"form\",\"mo\\u0064e\":\"url\"}", &.{"mode"}, &mode));
+    try objectFields("{\"x\":1,\"x\":2,\"\\u0078\":3,\"mode\":\"form\"}", &.{"mode"}, &mode);
+    try expectRaw("\"form\"", mode[0]);
+}
+
+test "keys that spell no asked name are skipped, nested ones too" {
+    var mode: [1]?[]const u8 = undefined;
+    const message = "{\"mode\\u0000x\":1,\"\\u0000\":2,\"\\ud83d\\ude00\":3,\"x\\u0000mode\":4," ++
+        "\"nested\":{\"m\\u006fde\":\"url\",\"deeper\":{\"mo\\u0064e\":\"url\"}},\"mode\":\"form\"}";
+    try objectFields(message, &.{"mode"}, &mode);
+    try expectRaw("\"form\"", mode[0]);
+    try objectFields("{\"mode\\u0000\":1}", &.{"mode"}, &mode);
+    try testing.expectEqual(@as(?[]const u8, null), mode[0]);
+}
+
+test "an object cut at any byte, with names written with escapes, is refused cleanly" {
+    const whole = "{\"m\\u006fde\":\"url\",\"x\\ud83d\\ude00\":{\"\\u0061\":[1,2]},\"url\":\"https:\\/\\/e.example\"}";
+    var found: [2]?[]const u8 = undefined;
+    try objectFields(whole, &.{ "mode", "url" }, &found);
+    for (0..whole.len) |cut| {
+        if (objectFields(whole[0..cut], &.{ "mode", "url" }, &found)) |_| {
+            return error.TestUnexpectedResult;
+        } else |_| {}
+    }
+}
+
+test "an input_required result written with an escaped resultType is still input_required" {
+    const message = try decode("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"result\\u0054ype\":\"input_required\",\"inputRequests\":{}}}");
+    try testing.expectEqual(ResultKind.input_required, message.response.body.result.kind);
+}
+
+test "a server request with an escaped id is a request, not a notification" {
+    const message = try decode("{\"jsonrpc\":\"2.0\",\"i\\u0064\":5,\"method\":\"ping\"}");
+    try testing.expectEqual(std.meta.Tag(Message).request, std.meta.activeTag(message));
+    const plain = try decode("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}");
+    try testing.expectEqual(std.meta.Tag(Message).request, std.meta.activeTag(plain));
+    const note = try decode("{\"jsonrpc\":\"2.0\",\"method\":\"ping\"}");
+    try testing.expectEqual(std.meta.Tag(Message).notification, std.meta.activeTag(note));
+}
+
+test "a lone surrogate or an invalid escape in a name is refused as invalid JSON" {
+    var found: [1]?[]const u8 = undefined;
+    const bad = [_][]const u8{
+        "{\"\\ud83d\":1}",
+        "{\"\\ude00\":1}",
+        "{\"\\ud83dx\":1}",
+        "{\"\\ud83d\\u0041\":1}",
+        "{\"\\ude00\\ud83d\":1}",
+        "{\"m\\qde\":1}",
+        "{\"m\\u12\":1}",
+        "{\"m\\u12zz\":1}",
+    };
+    for (bad) |text| try testing.expectError(error.InvalidJson, objectFields(text, &.{"mode"}, &found));
+}
+
+test "thousands of members written with escapes are read in one pass" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var out: std.Io.Writer.Allocating = .init(arena.allocator());
+    const w = &out.writer;
+    try w.writeAll("{");
+    for (0..20_000) |i| {
+        try w.print("\"k\\u0030\\u{x:0>4}\":{{\"\\u0061\":[{d}]}},", .{ i % 0xffff, i });
+    }
+    try w.writeAll("\"");
+    for (0..100_000) |_| try w.writeAll("\\u0061");
+    try w.writeAll("\":1,\"i\\u0073Error\":true}");
+    var found: [1]?[]const u8 = undefined;
+    try objectFields(out.written(), &.{"isError"}, &found);
+    try expectRaw("true", found[0]);
+    var deep: std.Io.Writer.Allocating = .init(arena.allocator());
+    try deep.writer.writeAll("{\"x\":");
+    for (0..1500) |_| try deep.writer.writeAll("{\"\\u0061\":");
+    try deep.writer.writeAll("1");
+    for (0..1500) |_| try deep.writer.writeAll("}");
+    try deep.writer.writeAll(",\"m\\u006fde\":\"form\"}");
+    var mode: [1]?[]const u8 = undefined;
+    try objectFields(deep.written(), &.{"mode"}, &mode);
+    try expectRaw("\"form\"", mode[0]);
+}
+
+test "sameString is JSON's equality of two string tokens" {
+    const same = [_][2][]const u8{
+        .{ "\"\"", "\"\"" },
+        .{ "\"\\u0041\"", "\"A\"" },
+        .{ "\"A\"", "\"\\u0041\"" },
+        .{ "\"\\u00e9\"", "\"é\"" },
+        .{ "\"\\u00E9\"", "\"\\u00e9\"" },
+        .{ "\"\\uD83D\\uDE00\"", "\"😀\"" },
+        .{ "\"\\ud83d\\ude00\"", "\"\\uD83D\\uDE00\"" },
+        .{ "\"\\ud800\\udc00\"", "\"\u{10000}\"" },
+        .{ "\"\\udbff\\udfff\"", "\"\u{10ffff}\"" },
+        .{ "\"\\ud7ff\"", "\"\u{d7ff}\"" },
+        .{ "\"\\ue000\"", "\"\u{e000}\"" },
+        .{ "\"\\uffff\"", "\"\u{ffff}\"" },
+        .{ "\"\\u0080\"", "\"\u{80}\"" },
+        .{ "\"\\u07ff\"", "\"\u{7ff}\"" },
+        .{ "\"\\u0800\"", "\"\u{800}\"" },
+        .{ "\"\\u20ac\"", "\"€\"" },
+        .{ "\"a\\/b\"", "\"a/b\"" },
+        .{ "\"\\n\"", "\"\\u000a\"" },
+        .{ "\"\\b\\f\\r\\t\"", "\"\\u0008\\u000C\\u000d\\u0009\"" },
+        .{ "\"\\\"\\\\\"", "\"\\u0022\\u005c\"" },
+        .{ "\"\\u0000\"", "\"\\u0000\"" },
+        .{ "\"x\\u00e9y\\ud83d\\ude00z\"", "\"xéy😀z\"" },
+    };
+    for (same) |pair| {
+        testing.expect(sameString(pair[0], pair[1]) and sameString(pair[1], pair[0])) catch |err| {
+            std.debug.print("expected the same string: {s} and {s}\n", .{ pair[0], pair[1] });
+            return err;
+        };
+    }
+    const different = [_][2][]const u8{
+        .{ "\"A\"", "\"a\"" },
+        .{ "\"\\u0041\"", "\"B\"" },
+        .{ "\"\\u00e9\"", "\"e\"" },
+        .{ "\"\\u00e9\"", "\"\\u00e8\"" },
+        .{ "\"ab\"", "\"a\"" },
+        .{ "\"a\"", "\"ab\"" },
+        .{ "\"\\u0041\"", "\"AA\"" },
+        .{ "\"\\ud83d\\ude00\"", "\"\\ud83d\\ude01\"" },
+        .{ "\"\\ud83d\\ude00\"", "\"😁\"" },
+        .{ "\"\\u0041\"", "\"\\u0041\\u0000\"" },
+        .{ "\"\\u+041\"", "\"A\"" },
+        .{ "\"\\u 041\"", "\"A\"" },
+        .{ "\"\\u004\"", "\"A\"" },
+        .{ "\"\\u00\"", "\"\\u00\"x" },
+        .{ "\"\\q\"", "\"q\"" },
+        .{ "\"\\ud83d\"", "\"\\uD83D\"" },
+        .{ "\"\\ude00\"", "\"\\uDE00\"" },
+        .{ "\"\\ud83d\\u0041\"", "\"\\uD83D\\u0041\"" },
+        .{ "\"\\ud83dx\"", "\"\\uD83Dx\"" },
+        .{ "\"\\ude00\\ud83d\"", "\"\\uDE00\\uD83D\"" },
+        .{ "\"\xc0\xaf\"", "\"/\"" },
+        .{ "\"\xe0\x80\xaf\"", "\"/\"" },
+        .{ "\"\xf0\x80\x80\xaf\"", "\"/\"" },
+        .{ "\"\xed\xa0\x80\"", "\"\\ud800\"" },
+        .{ "\"\xed\xb0\x80\"", "\"\\udc00\"" },
+        .{ "\"\xed\xa0\x80\\u0041\"", "\"\xed\xa0\x80A\"" },
+        .{ "\"\xed\xb0\x80\\u0041\"", "\"\xed\xb0\x80A\"" },
+        .{ "\"\xf4\x90\x80\x80\"", "\"x\"" },
+        .{ "\"\xe2\x82\"", "\"\\u20ac\"" },
+        .{ "\"\xc3\"", "\"\\u00c3\"" },
+        .{ "\"\x80\"", "\"\\u0080\"" },
+        .{ "1", "\"1\"" },
+        .{ "\"\\u0031\"", "1" },
+        .{ "true", "\"true\"" },
+        .{ "\"", "\"a\"" },
+        .{ "12", "\"\"" },
+        .{ "{}", "\"\"" },
+        .{ "[]", "\"\"" },
+        .{ "true", "\"ru\"" },
+    };
+    for (different) |pair| {
+        testing.expect(!sameString(pair[0], pair[1]) and !sameString(pair[1], pair[0])) catch |err| {
+            std.debug.print("expected different strings: {s} and {s}\n", .{ pair[0], pair[1] });
+            return err;
+        };
+    }
+    try testing.expect(sameString("1", "1"));
+    try testing.expect(sameString("\"\\ud83d\"", "\"\\ud83d\""));
+    try testing.expect(sameString("\"\xed\xa0\x80\"", "\"\xed\xa0\x80\""));
+}
+
+test "codePointCount counts a string token's code points as it decodes them" {
+    const counts = [_]struct { token: []const u8, count: usize }{
+        .{ .token = "\"\"", .count = 0 },
+        .{ .token = "\"abc\"", .count = 3 },
+        .{ .token = "\"\\u0041bc\"", .count = 3 },
+        .{ .token = "\"caf\\u00e9\"", .count = 4 },
+        .{ .token = "\"café\"", .count = 4 },
+        .{ .token = "\"\\ud83d\\ude00\"", .count = 1 },
+        .{ .token = "\"\\uD83D\\uDE00\"", .count = 1 },
+        .{ .token = "\"😀\"", .count = 1 },
+        .{ .token = "\"a\\/b\\n\\\\\\\"\"", .count = 6 },
+        .{ .token = "\"\\u0000\"", .count = 1 },
+    };
+    for (counts) |c| {
+        testing.expectEqual(@as(?usize, c.count), codePointCount(c.token)) catch |err| {
+            std.debug.print("expected {d} code points in {s}\n", .{ c.count, c.token });
+            return err;
+        };
+    }
+    for ([_][]const u8{ "12", "\"", "", "true", "\"\\q\"", "\"\\u12\"", "\"\\ud83d\"", "\"\\ude00\"", "\"\\ud83dx\"", "\"\xff\"" }) |token| {
+        testing.expectEqual(@as(?usize, null), codePointCount(token)) catch |err| {
+            std.debug.print("expected no count for {s}\n", .{token});
+            return err;
+        };
+    }
 }
 
 test "walks an object's fields with their keys exactly as written" {
@@ -578,10 +934,92 @@ test "finds a plain string in an array" {
     try testing.expect(try arrayHasString(list, "2026-07-28"));
     try testing.expect(try arrayHasString(list, "2025-11-25"));
     try testing.expect(!try arrayHasString(list, "2026-07"));
-    try testing.expect(!try arrayHasString("[\"2026\\u002d07-28\"]", "2026-07-28"));
     try testing.expect(!try arrayHasString("[]", "x"));
     try testing.expectError(error.NotAnArray, arrayHasString("{}", "x"));
     try testing.expectError(error.InvalidJson, arrayHasString("[\"x\"", "x"));
+}
+
+test "an array entry written with escapes holds the string its escapes spell" {
+    const spelled = [_]struct { []const u8, []const u8 }{
+        .{ "[\"2026\\u002d07-28\"]", "2026-07-28" },
+        .{ "[\"S\\u0032\\u0035\\u0036\"]", "S256" },
+        .{ "[\"n\\u006fne\"]", "none" },
+        .{ "[\"offline\\u005faccess\"]", "offline_access" },
+        .{ "[\"client_secret_p\\u006fst\"]", "client_secret_post" },
+        .{ "[\"a\\/b\"]", "a/b" },
+        .{ "[\"caf\\u00e9\"]", "caf\u{e9}" },
+        .{ "[\"\\ud83d\\ude00\"]", "\u{1f600}" },
+        .{ "[7,null,{\"S256\":1},[\"S256\"],\"plain\",\"S\\u0032\\u0035\\u0036\"]", "S256" },
+    };
+    for (spelled) |case| try testing.expect(try arrayHasString(case[0], case[1]));
+
+    const not_spelled = [_]struct { []const u8, []const u8 }{
+        .{ "[\"S\\u0032\\u0035\"]", "S256" },
+        .{ "[\"S\\u0032\\u0035\\u0036x\"]", "S256" },
+        .{ "[\"S\\u0032\\u0035\\u0037\"]", "S256" },
+        .{ "[\"\\u0053\\u0032\\u0035\\u0036\"]", "s256" },
+        .{ "[\"n\\u006fne\"]", "no" },
+        .{ "[\"S\\\\u0032\\u0035\\u0036\"]", "S256" },
+        .{ "[\"S\\u0032\\u0035\\u0036\"]", "S\\u0032\\u0035\\u0036" },
+        .{ "[\"S256\\u0000\"]", "S256" },
+        .{ "[256,true,null,{\"x\":\"S256\"},[\"S256\"]]", "S256" },
+        .{ "[]", "S256" },
+    };
+    for (not_spelled) |case| try testing.expect(!try arrayHasString(case[0], case[1]));
+
+    for ([_][]const u8{
+        "[\"S\\u00zz56\"]",
+        "[\"S\\q56\"]",
+        "[\"S\\u003\"]",
+        "[\"S256\",\"\\x\"]",
+        "[\"\\ud800\"]",
+        "[\"\\udc00\"]",
+        "[\"S256\",\"\\ud800\\u0041\"]",
+    }) |bad| {
+        try testing.expectError(error.InvalidJson, arrayHasString(bad, "S256"));
+    }
+}
+
+test "a long array is read once, and an entry of escapes is decoded only as far as it agrees" {
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    var list: std.Io.Writer.Allocating = .init(arena.allocator());
+    try list.writer.writeByte('[');
+    for (0..200) |_| {
+        try list.writer.writeByte('"');
+        for (0..100) |_| try list.writer.writeAll("\\u0061");
+        try list.writer.writeAll("\",");
+    }
+    try list.writer.writeAll("\"S\\u0032\\u0035\\u0036\"]");
+    try testing.expect(try arrayHasString(list.written(), "S256"));
+    try testing.expect(!try arrayHasString(list.written(), "S257"));
+}
+
+fn countElements(array: []const u8) DecodeError!usize {
+    var elements: Elements = undefined;
+    try elements.init(array);
+    var count: usize = 0;
+    while (try elements.next()) |_| count += 1;
+    return count;
+}
+
+test "an array that closes with another bracket or ends early is refused, not a crash" {
+    const broken = [_][]const u8{ "[\"S256\"}", "[1}", "[}", "[[1}]", "[\"a\"", "[", "[\"a\"," };
+    for (broken) |array| {
+        try testing.expectError(error.InvalidJson, countElements(array));
+        try testing.expectError(error.InvalidJson, arrayHasString(array, "S256"));
+    }
+}
+
+test "a valid array gives each element's raw slice, nested values and escapes included" {
+    const array = "[[1,[2]],{\"k\":\"v\\u0041\"},\"e\\\"s\",true,null,-1.5e3]";
+    var elements: Elements = undefined;
+    try elements.init(array);
+    const expected = [_][]const u8{ "[1,[2]]", "{\"k\":\"v\\u0041\"}", "\"e\\\"s\"", "true", "null", "-1.5e3" };
+    for (expected) |want| try testing.expectEqualStrings(want, (try elements.next()).?);
+    try testing.expectEqual(@as(?[]const u8, null), try elements.next());
+    try testing.expectEqual(@as(usize, 0), try countElements("[]"));
+    try testing.expectEqual(@as(usize, 1), try countElements("[\"S256\"]"));
 }
 
 test "decodes notifications and 2025 server requests" {

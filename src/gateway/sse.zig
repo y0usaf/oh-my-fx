@@ -31,11 +31,15 @@ fn line_end(bytes: []const u8) usize {
     return bytes.len;
 }
 
-/// Request-local SSE framing. The caller owns the source and all allocations.
-/// Returned data is borrowed until the next next() call or deinit().
+pub const Progress = struct {
+    context: *anyopaque,
+    mark_fn: *const fn (*anyopaque) void,
+};
+
 pub const Reader = struct {
     max_event_bytes: usize,
     max_total_bytes: ?usize = null,
+    progress: ?Progress = null,
     line: std.ArrayList(u8) = .empty,
     data: std.ArrayList(u8) = .empty,
     total_bytes: usize = 0,
@@ -48,8 +52,6 @@ pub const Reader = struct {
         self.* = undefined;
     }
 
-    /// Reads through one blank-line delimiter without waiting for the next event.
-    /// Cancellation is checked before reads; blocked I/O remains source-owned.
     pub fn next(self: *Reader, alloc: std.mem.Allocator, source: *std.Io.Reader, cancelled: *const std.atomic.Value(bool)) Error!?[]const u8 {
         self.data.clearRetainingCapacity();
         var saw_data = false;
@@ -58,7 +60,10 @@ pub const Reader = struct {
             self.first_line = false;
             switch (classify(line)) {
                 .ignored => {},
-                .boundary => if (saw_data) return self.data.items,
+                .boundary => if (saw_data) {
+                    if (self.progress) |progress| progress.mark_fn(progress.context);
+                    return self.data.items;
+                },
                 .data => |value| {
                     if (saw_data) {
                         if (self.data.items.len == self.max_event_bytes) return error.EventTooLarge;
@@ -66,7 +71,6 @@ pub const Reader = struct {
                     }
                     if (value.len > self.max_event_bytes - self.data.items.len) return error.EventTooLarge;
                     if (!saw_data and self.line.items.len > 0) {
-                        // Reuse owned split-line storage instead of retaining a second large payload.
                         @memmove(self.line.items[0..value.len], value);
                         self.line.items.len = value.len;
                         std.mem.swap(std.ArrayList(u8), &self.line, &self.data);
@@ -75,7 +79,6 @@ pub const Reader = struct {
                 },
             }
         }
-        // EOF is not an event delimiter; consumers still require terminal proof.
         return null;
     }
 
@@ -252,7 +255,11 @@ test "provider framing fuzzes chunk-invariant event data" {
             try std.testing.expectEqual(null, try reader.next(alloc, &source.interface, &cancelled));
         }
     };
-    try std.testing.fuzz({}, Probe.run, .{ .corpus = &.{ "", "one", "split every field" } });
+    try std.testing.fuzz({}, Probe.run, .{ .corpus = &(@import("fuzz_seed").slices(.{ "", "one", "split every field" }) ++ @import("fuzz_corpus").sse_framing.*) });
+}
+
+test "every saved input of the sse_framing fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlices(@import("fuzz_corpus").sse_framing);
 }
 
 fn check_allocations(alloc: std.mem.Allocator) !void {

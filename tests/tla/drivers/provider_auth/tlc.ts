@@ -1,7 +1,3 @@
-// Runs checks of tests/tla/sdk/ProviderAuth.tla with the TLC that
-// ../lib/tlc.ts finds.
-// A check is a generated module that fixes the model's constants, a config
-// naming the properties, and the verdict each property must have.
 import { createHash } from "node:crypto";
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -13,10 +9,8 @@ export const PROPERTIES = ["TypeOK", "NoRefreshReuse", "AtMostOneResend", "NoFor
 export type Property = (typeof PROPERTIES)[number];
 export type Verdict = "HOLDS" | "VIOLATED" | "TOOL_ERROR";
 
-/** The model's constants for one check. */
 export interface Setup {
   provider: "codex" | "grok" | "custom";
-  /** Request id to engine id and URL kind, in order. */
   requests: Array<{ id: string; engine: string; url: "provider" | "other" }>;
   expiring: boolean;
   rejecting: boolean;
@@ -24,11 +18,8 @@ export interface Setup {
   checkAccount: boolean;
   scopeAll: boolean;
   noSingleFlight: boolean;
-  /** The fixed design: one agent's engines share a memory. */
   sharedMemory?: boolean;
-  /** The fixed design: a 401 retries on newer credentials before refreshing. */
   recheck?: boolean;
-  /** The host's refreshLock: refreshes take turns across memories. */
   lock?: boolean;
 }
 
@@ -39,7 +30,6 @@ const str = (value: string) => {
 };
 const bool = (value: boolean) => (value ? "TRUE" : "FALSE");
 
-/** TLA+ definitions of the constants, named MC*. */
 export function constantDefinitions(setup: Setup): string {
   const ids = setup.requests.map((r) => str(r.id)).join(", ");
   const engines = [...new Set(setup.requests.map((r) => str(r.engine)))].join(", ");
@@ -86,7 +76,6 @@ export async function runTlc(dir: string, spec: string, cfg: string, extra: stri
   return { exitCode, log, dir, command };
 }
 
-/** Copies the model modules into a fresh directory, with any generated modules. */
 export function stage(root: string, name: string, generated: Record<string, string>): string {
   const dir = join(root, name);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -106,7 +95,6 @@ export function hashes(): Record<string, string> {
   };
 }
 
-/** Checks one property exhaustively over the model fixed by `setup`. */
 export async function checkModel(root: string, label: string, setup: Setup, property: Property): Promise<{ verdict: Verdict; run: TlcRun; states?: string }> {
   const module = ["---- MODULE MC ----", "EXTENDS ProviderAuth", constantDefinitions(setup), "===="].join("\n");
   const dir = stage(mkdtempSync(join(root, `${label}-${property}-`)), "model", { "MC.tla": module });

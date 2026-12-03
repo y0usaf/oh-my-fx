@@ -1,11 +1,18 @@
 const std = @import("std");
+const text_utils = @import("../shared/text_utils.zig");
 const builtin = @import("builtin");
 const oauth = @import("../auth/oauth.zig");
 const io = @import("../shared/io.zig");
+const profile_paths = @import("../shared/profile_paths.zig");
 const browser = @import("../auth/browser_callback.zig");
+const login_flow = @import("../auth/login_flow.zig");
+const terminal_hangup = @import("../shared/terminal_hangup.zig");
 const transport_mod = @import("../auth/oauth_transport.zig");
 const host = @import("../hosts/host.zig");
 const output = @import("../output/output_contracts.zig");
+const json_decode = @import("../shared/json_decode.zig");
+const cli_flags = @import("../cli/cli_flags.zig");
+const command_specs = @import("../slash_commands/command_specs.zig");
 const Allocator = std.mem.Allocator;
 const callback_url = "https://fx.sh/api/slack/oauth/callback";
 const bot_scope = "app_mentions:read";
@@ -14,10 +21,17 @@ const authorization_lifetime: std.Io.Clock.Duration = .{ .raw = .fromSeconds(300
 pub const Action = enum { install, status, refresh };
 pub const Options = struct { action: Action, format: output.OutputFormat = .text };
 pub fn parse(args: []const [:0]const u8) !Options {
-    if (args.len < 1 or args.len > 2) return error.InvalidSlackArguments;
-    const action = std.meta.stringToEnum(Action, args[0]) orelse return error.InvalidSlackArguments;
-    if (args.len == 2 and !std.mem.eql(u8, args[1], "--json")) return error.InvalidSlackArguments;
-    return .{ .action = action, .format = if (args.len == 2) .json else .text };
+    var action: ?Action = null;
+    var format: output.OutputFormat = .text;
+    var parser: cli_flags.Parser = .init(&command_specs.slack_options, args);
+    while (parser.next() catch return error.InvalidSlackArguments) |item| switch (item) {
+        .positional => |word| {
+            if (action != null) return error.InvalidSlackArguments;
+            action = std.meta.stringToEnum(Action, word) orelse return error.InvalidSlackArguments;
+        },
+        .option => format = .json,
+    };
+    return .{ .action = action orelse return error.InvalidSlackArguments, .format = format };
 }
 
 const Config = struct { client_id: []const u8, app_id: []const u8, team_id: []const u8, redirect_uri: []const u8, scope: []const u8 };
@@ -37,15 +51,14 @@ const Installation = struct {
     refresh_expires_at_ms: ?i64,
 };
 
-// The caller supplies an arena; the returned snapshot borrows its allocations.
 pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, opener: host.UrlOpener) !output.SlackSnapshot {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SlackInstallationUnsupported;
-    const origin = io.getenv("FX_E2E_SLACK_ORIGIN") orelse "https://fx.sh";
+    const origin = io.getenv("FX_TEST_SLACK_ORIGIN") orelse "https://fx.sh";
     if (!std.mem.eql(u8, origin, "https://fx.sh") and !test_origin(origin)) return error.InvalidSlackTestOrigin;
     const home = io.homeDir() orelse return error.HomeNotSet;
-    var home_dir = io.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io.getIo(), home, .{ .iterate = true }) };
+    var home_dir = io.VerifiedDir{ .dir = try std.Io.Dir.openDirAbsolute(io.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) };
     defer home_dir.close();
-    var root = try io.openOrCreateVerifiedPrivateDir(&home_dir, ".fx");
+    var root = try io.openOrCreateVerifiedPrivateDir(&home_dir, profile_paths.rootName());
     defer root.close();
     var dir = try io.openOrCreateVerifiedPrivateDir(&root, "slack");
     defer dir.close();
@@ -57,8 +70,9 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         if (!std.mem.eql(u8, value.bridge_origin, origin)) return error.SlackInstallationOriginMismatch;
     }
     if (action == .refresh and previous == null) return error.SlackInstallationMissing;
+    if (action == .install) try failIfTerminalsHungUp();
     const config_url = try alloc.print("{s}/api/slack/install/config", .{origin});
-    const config = (try std.json.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
+    const config = (try json_decode.parseFromSlice(Config, alloc, try request(alloc, transport, .get, config_url, null, null), .{ .allocate = .alloc_always })).value;
     try validate_config(config);
     const token_url = if (test_origin(origin)) try alloc.print("{s}/api/oauth.v2.access", .{origin}) else "https://slack.com/api/oauth.v2.access";
     const identity_url = if (test_origin(origin)) try alloc.print("{s}/api/auth.test", .{origin}) else "https://slack.com/api/auth.test";
@@ -78,20 +92,21 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var entropy: [32]u8 = undefined;
         try io.getIo().randomSecure(&entropy);
         var verifier_buf: [43]u8 = undefined;
-        const verifier = std.base64.url_safe_no_pad.Encoder.encode(&verifier_buf, &entropy);
+        const verifier = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&verifier_buf, &entropy);
         defer std.crypto.secureZero(u8, @volatileCast(verifier_buf[0..]));
         defer std.crypto.secureZero(u8, @volatileCast(entropy[0..]));
         var digest: [32]u8 = undefined;
         std.crypto.hash.sha2.Sha256.hash(verifier, &digest, .{});
         var challenge_buf: [43]u8 = undefined;
-        const challenge = std.base64.url_safe_no_pad.Encoder.encode(&challenge_buf, &digest);
+        const challenge = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&challenge_buf, &digest);
         try io.getIo().randomSecure(&entropy);
         var state_buf: [43]u8 = undefined;
-        const state = std.base64.url_safe_no_pad.Encoder.encode(&state_buf, &entropy);
+        const state = std.base64.Base64Encoder.init(std.base64.url_safe_alphabet_chars, null).encode(&state_buf, &entropy);
         const start_url = try alloc.print("{s}/api/slack/install?state={s}&challenge={s}&port={d}", .{ origin, state, challenge, listener.socket.address.getPort() });
-        try std.Io.File.stderr().writeStreamingAll(io.getIo(), "Authorize the workspace installation in your browser. Keep fx running.\n");
+        try failIfTerminalsHungUp();
+        try writeProgress("Authorize the workspace installation in your browser. Keep fx running.\n");
         if (io.getenv("FX_NO_OPEN_BROWSER") != null or !try opener.open(alloc, start_url)) {
-            try std.Io.File.stderr().writeStreamingAll(io.getIo(), try alloc.print("Open on this computer: {s}\n", .{start_url}));
+            try writeProgress(try alloc.print("Open on this computer: {s}\n", .{start_url}));
         }
         var context = oauth.FormCallbackContext{
             .expected_state = state,
@@ -102,7 +117,8 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
         var cancelled: std.atomic.Value(bool) = .init(false);
         while (accepted == null) {
             if (deadline.durationFromNow(io.getIo()).raw.nanoseconds <= 0) return error.SlackAuthorizationExpired;
-            accepted = try browser.await_form(oauth.FormCallback, oauth.parse_form_callback, alloc, &listener, &context, &cancelled, null, origin);
+            try failIfTerminalsHungUp();
+            accepted = try browser.await_form(oauth.FormCallback, oauth.parseFormCallback, alloc, &listener, &context, &cancelled, null, origin);
         }
         if (deadline.durationFromNow(io.getIo()).raw.nanoseconds <= 0) return error.SlackAuthorizationExpired;
         if (accepted.?.callback.denied) return error.SlackAuthorizationDenied;
@@ -124,10 +140,23 @@ pub fn run(alloc: Allocator, action: Action, transport: transport_mod.Provider, 
     const identity = try request(alloc, transport, .post_form, identity_url, "", authorization);
     try validate_identity(alloc, identity, &record, if (action == .refresh) previous else null);
     var serialized: std.Io.Writer.Allocating = .init(alloc);
-    try std.json.Stringify.value(record, .{}, &serialized.writer);
+    try text_utils.writeJsonCompact(record, &serialized.writer);
     try io.durableReplaceVerified(alloc, &dir, "installation.json", serialized.written());
     saved = true;
     return snapshot(action, record);
+}
+
+fn writeProgress(text: []const u8) !void {
+    std.Io.File.stderr().writeStreamingAll(io.getIo(), text) catch |err| {
+        if (err == error.BrokenPipe) return error.OutputReaderGone;
+        if (terminal_hangup.terminalGone(std.posix.STDERR_FILENO, err)) return error.TerminalHungUp;
+        return err;
+    };
+}
+
+fn failIfTerminalsHungUp() error{TerminalHungUp}!void {
+    try login_flow.failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
+    if (terminal_hangup.terminalHungUp(std.posix.STDERR_FILENO)) return error.TerminalHungUp;
 }
 
 fn respond_completion(stream: std.Io.net.Stream, origin: []const u8, saved: bool) !void {
@@ -145,7 +174,9 @@ fn respond_completion(stream: std.Io.net.Stream, origin: []const u8, saved: bool
 
 fn test_origin(value: []const u8) bool {
     if (!std.mem.startsWith(u8, value, "http://127.0.0.1:")) return false;
-    const port = std.fmt.parseInt(u16, value[17..], 10) catch return false;
+    const digits = value[17..];
+    for (digits) |byte| if (!std.ascii.isDigit(byte)) return false;
+    const port = std.fmt.parseInt(u16, digits, 10) catch return false;
     return port >= 1024;
 }
 
@@ -251,7 +282,7 @@ fn load(alloc: Allocator, dir: *io.VerifiedDir) !?Installation {
     const stat = try file.stat(io.getIo());
     if (stat.kind != .file or stat.nlink != 1 or stat.permissions.toMode() & 0o777 != 0o600) return error.UnsafeSlackCredentialFile;
     const bytes = try io.readFileToEnd(alloc, &file, 65536);
-    const record = (try std.json.parseFromSlice(Installation, alloc, bytes, .{ .allocate = .alloc_always })).value;
+    const record = (try json_decode.parseFromSlice(Installation, alloc, bytes, .{ .allocate = .alloc_always })).value;
     if (record.version != 1 or !valid_id(record.app_id, "A") or !valid_id(record.team_id, "T") or !valid_id(record.bot_user_id, "UW") or !valid_id(record.bot_id, "B") or !valid_id(record.installed_by, "UW") or !std.mem.eql(u8, record.scope, bot_scope) or record.access_token.len == 0 or
         (record.refresh_token != null) != (record.expires_at_ms != null) or (record.refresh_token != null) != (record.refresh_expires_at_ms != null)) return error.InvalidSlackCredentialFile;
     return record;
@@ -279,11 +310,11 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
         .require_visible_ascii = true,
         .max_value_bytes = 8192,
     };
-    try std.testing.expect(oauth.parse_form_callback(&context, alloc, "state=wrong&code=code") == .unrelated);
+    try std.testing.expect(oauth.parseFormCallback(&context, alloc, "state=wrong&code=code") == .unrelated);
     try std.testing.expect(!context.consumed);
-    const accepted = oauth.parse_form_callback(&context, alloc, "state=expected&code=code%2Bvalue");
+    const accepted = oauth.parseFormCallback(&context, alloc, "state=expected&code=code%2Bvalue");
     try std.testing.expectEqualStrings("code+value", accepted.accepted.code.?);
-    try std.testing.expect(oauth.parse_form_callback(&context, alloc, "state=expected&code=code") == .unrelated);
+    try std.testing.expect(oauth.parseFormCallback(&context, alloc, "state=expected&code=code") == .unrelated);
     for ([_][]const u8{
         "state=expected&state=expected&code=code",
         "state=expected&code=code&error=denied",
@@ -295,7 +326,7 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
             .require_visible_ascii = true,
             .max_value_bytes = 8192,
         };
-        const invalid = oauth.parse_form_callback(&invalid_context, alloc, body);
+        const invalid = oauth.parseFormCallback(&invalid_context, alloc, body);
         try std.testing.expect(invalid == .failed);
         try std.testing.expectEqual(error.InvalidSlackCallback, invalid.failed);
     }
@@ -305,7 +336,7 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
         .require_visible_ascii = true,
         .max_value_bytes = 8192,
     };
-    try std.testing.expect(oauth.parse_form_callback(&missing_state_context, alloc, "code=code") == .unrelated);
+    try std.testing.expect(oauth.parseFormCallback(&missing_state_context, alloc, "code=code") == .unrelated);
     for ([_]struct { body: []const u8, expected: anyerror }{
         .{ .body = "state=expected&code=%zz", .expected = error.InvalidCharacter },
         .{ .body = "state=expected&code=%", .expected = error.InvalidSlackCallback },
@@ -316,7 +347,7 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
             .require_visible_ascii = true,
             .max_value_bytes = 8192,
         };
-        const malformed = oauth.parse_form_callback(&malformed_context, alloc, scenario.body);
+        const malformed = oauth.parseFormCallback(&malformed_context, alloc, scenario.body);
         try std.testing.expectEqual(scenario.expected, malformed.failed);
     }
     var denied_context = oauth.FormCallbackContext{
@@ -325,7 +356,7 @@ test "Slack callback consumes matching state once and rejects ambiguous fields" 
         .require_visible_ascii = true,
         .max_value_bytes = 8192,
     };
-    const denied = oauth.parse_form_callback(&denied_context, alloc, "state=expected&error=access_denied");
+    const denied = oauth.parseFormCallback(&denied_context, alloc, "state=expected&error=access_denied");
     try std.testing.expect(denied.accepted.denied);
     try std.testing.expect(valid_id("UBOT", "UW"));
     try std.testing.expect(valid_id("WBOT", "UW"));

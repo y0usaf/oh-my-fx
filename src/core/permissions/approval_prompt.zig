@@ -50,7 +50,8 @@ pub const Projection = struct {
 pub const ApprovalPrompt = struct {
     request: ?permission_request.OwnedPermissionRequest = null,
     decision: approval_decision.State = .{},
-    review: ?*const diff_mod.FileReview = null,
+    review: ?diff_mod.OwnedReview = null,
+    review_source: ?*const diff_mod.FileReview = null,
     review_request_id: u64 = 0,
     rule_management: ?session_permission_state.OwnedConfirmedRuleEvent = null,
 
@@ -62,8 +63,6 @@ pub const ApprovalPrompt = struct {
         return self.request != null;
     }
 
-    /// Returns a borrowed immutable view of the active prompt. Every slice in
-    /// the projection remains valid only until the next prompt mutation.
     pub fn projection(self: *const ApprovalPrompt) ?Projection {
         const request = self.request orelse return null;
         return .{
@@ -88,7 +87,7 @@ pub const ApprovalPrompt = struct {
         self.rule_management = null;
         self.request = null;
         self.decision.reset(alloc, reason);
-        self.clearReview();
+        self.clearReview(alloc);
     }
 
     pub fn syncRequest(
@@ -145,28 +144,44 @@ pub const ApprovalPrompt = struct {
         self.decision.setConfirmationOnly(true);
     }
 
-    pub fn syncReview(self: *ApprovalPrompt, review: ?*const diff_mod.FileReview) bool {
-        const request = self.request orelse {
+    pub fn reviewCopyMatches(
+        self: *const ApprovalPrompt,
+        request_id: u64,
+        source: ?*const diff_mod.FileReview,
+    ) bool {
+        return self.review_request_id == request_id and self.review_source == source;
+    }
+
+    pub fn adoptReview(
+        self: *ApprovalPrompt,
+        alloc: Allocator,
+        request_id: ?u64,
+        source: ?*const diff_mod.FileReview,
+        review: ?diff_mod.OwnedReview,
+    ) bool {
+        var incoming = review;
+        const keeps = if (request_id) |id|
+            if (self.request) |request| request.file != null and request.id == id else false
+        else
+            false;
+        if (!keeps) {
+            if (incoming) |*owned| owned.deinit(alloc);
             const changed = self.review != null or self.review_request_id != 0;
-            self.clearReview();
-            return changed;
-        };
-        if (request.file == null) {
-            const changed = self.review != null or self.review_request_id != 0;
-            self.clearReview();
+            self.clearReview(alloc);
             return changed;
         }
-
-        if (self.review == review and self.review_request_id == request.id) return false;
-        self.review = review;
-        self.review_request_id = if (review == null) 0 else request.id;
+        self.clearReview(alloc);
+        self.review = incoming;
+        self.review_source = source;
+        self.review_request_id = if (incoming == null) 0 else request_id.?;
         return true;
     }
 
-    pub fn currentReview(self: ApprovalPrompt) ?*const diff_mod.FileReview {
+    pub fn currentReview(self: *const ApprovalPrompt) ?*const diff_mod.FileReview {
         const request = self.request orelse return null;
         if (request.file == null or self.review_request_id != request.id) return null;
-        return self.review;
+        if (self.review) |*owned| return owned.view();
+        return null;
     }
 
     pub fn isAmending(self: ApprovalPrompt) bool {
@@ -196,11 +211,13 @@ pub const ApprovalPrompt = struct {
         self.rule_management = null;
         self.request = null;
         self.decision.resetAfterSubmission(alloc);
-        self.clearReview();
+        self.clearReview(alloc);
     }
 
-    fn clearReview(self: *ApprovalPrompt) void {
+    fn clearReview(self: *ApprovalPrompt, alloc: Allocator) void {
+        if (self.review) |*owned| owned.deinit(alloc);
         self.review = null;
+        self.review_source = null;
         self.review_request_id = 0;
     }
 };
@@ -290,7 +307,6 @@ test "approval prompt treats byte-identical replacement ids as new requests" {
 test "approval prompt keeps full review request-bound" {
     const alloc = std.testing.allocator;
     var review = try diff_mod.FileReview.init(alloc, "", "one\ntwo\n");
-    defer review.deinit(alloc);
 
     var prompt = ApprovalPrompt{};
     defer prompt.deinit(alloc);
@@ -301,8 +317,20 @@ test "approval prompt keeps full review request-bound" {
         .file = approvalFileRequest(approvalPreview()),
     };
     try std.testing.expect(try prompt.syncRequest(alloc, request_a));
-    try std.testing.expect(prompt.syncReview(&review));
-    try std.testing.expect(prompt.currentReview() == &review);
+    try std.testing.expect(prompt.adoptReview(alloc, request_a.id, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+    try std.testing.expect(prompt.currentReview() != &review);
+    const kept = prompt.currentReview().?;
+    const rows = kept.rowCount();
+    const before = try kept.viewport(alloc, 0, rows);
+    defer alloc.free(before.lines);
+    const first_row = try alloc.dupe(u8, before.lines[0].text);
+    defer alloc.free(first_row);
+    review.deinit(alloc);
+
+    try std.testing.expectEqual(rows, prompt.currentReview().?.rowCount());
+    const after = try prompt.currentReview().?.viewport(alloc, 0, rows);
+    defer alloc.free(after.lines);
+    try std.testing.expectEqualStrings(first_row, after.lines[0].text);
 
     var request_b = request_a;
     request_b.id = 11;
@@ -313,7 +341,6 @@ test "approval prompt keeps full review request-bound" {
 test "approval projection borrows immutable active state" {
     const alloc = std.testing.allocator;
     var review = try diff_mod.FileReview.init(alloc, "", "one\ntwo\n");
-    defer review.deinit(alloc);
 
     var prompt = ApprovalPrompt{};
     defer prompt.deinit(alloc);
@@ -323,7 +350,9 @@ test "approval projection borrows immutable active state" {
         .label = "edit_file note.txt",
         .file = approvalFileRequest(approvalPreview()),
     }));
-    try std.testing.expect(prompt.syncReview(&review));
+    try std.testing.expect(prompt.adoptReview(alloc, 41, &review, try diff_mod.OwnedReview.init(alloc, &review)));
+    const kept_rows = prompt.currentReview().?.rowCount();
+    review.deinit(alloc);
     _ = try prompt.decision.apply(alloc, .tab, true, null);
     _ = try prompt.decision.apply(alloc, .{ .insert_ascii = 'y' }, true, null);
     _ = try prompt.decision.apply(alloc, .{ .move_choice = .previous }, true, null);
@@ -341,7 +370,7 @@ test "approval projection borrows immutable active state" {
     try std.testing.expectEqualStrings("n", projection.draftForChoice(2));
     try std.testing.expectEqual(@as(usize, 1), projection.draftCursorForChoice(0));
     try std.testing.expectEqual(@as(usize, 1), projection.draftCursorForChoice(2));
-    try std.testing.expect(projection.currentReview() == &review);
+    try std.testing.expectEqual(kept_rows, projection.currentReview().?.rowCount());
 }
 
 test "command approval ignores absent file review" {
@@ -353,7 +382,7 @@ test "command approval ignores absent file review" {
         .label = "shell.run printf '%s' command-review",
     }));
 
-    try std.testing.expect(!prompt.syncReview(null));
+    try std.testing.expect(!prompt.adoptReview(alloc, null, null, null));
     try std.testing.expect(prompt.review == null);
     try std.testing.expectEqual(@as(u64, 0), prompt.review_request_id);
 }

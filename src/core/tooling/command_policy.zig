@@ -1,26 +1,26 @@
 const std = @import("std");
 const command_classification = @import("../shell_command/command_classification.zig");
+const command_lex = @import("../shell_command/command_lex.zig");
 
 pub const DestructiveEffect = enum {
     discard_version_control_state,
     remove_files,
 };
 
-/// Returns a destructive effect only when it appears at an executed command
-/// position. Unknown wrappers and quoted or argument text remain unresolved.
 pub fn destructive_effect_for(command: []const u8) ?DestructiveEffect {
-    const analysis = command_classification.analysis_command_tail(command);
+    var buffer: [max_joined_command_bytes]u8 = undefined;
+    const analysis = command_classification.analysis_command_tail(joinLineContinuations(command, &buffer));
     return destructive_effect_in_analysis(analysis);
 }
 
-/// Returns a short policy note for command text with a high-risk shape.
 pub fn command_risk_note_for(command: []const u8) ?[]const u8 {
     const risk = destructive_effect_for(command) orelse return null;
     return risk_note_for(risk);
 }
 
-/// Returns a narrow alternative when the command text has an unambiguous safer path.
-pub fn command_safer_alternative_for(command: []const u8) ?[]const u8 {
+pub fn command_safer_alternative_for(written: []const u8) ?[]const u8 {
+    var buffer: [max_joined_command_bytes]u8 = undefined;
+    const command = joinLineContinuations(written, &buffer);
     const analysis = command_classification.analysis_command_tail(command);
     if (destructive_effect_in_analysis(analysis)) |risk| {
         return safer_alternative_for_risk(risk);
@@ -57,11 +57,11 @@ fn safer_alternative_for_risk(risk: DestructiveEffect) []const u8 {
     };
 }
 
-/// Returns an informational annotation for non-error non-zero exit codes.
 pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr_text: []const u8) ?[]const u8 {
     if (exit_code == 0) return null;
 
-    const analysis = command_classification.analysis_command_tail(command_text);
+    var buffer: [max_joined_command_bytes]u8 = undefined;
+    const analysis = command_classification.analysis_command_tail(joinLineContinuations(command_text, &buffer));
     const terminal = command_classification.terminal_exit_segment(analysis) orelse return null;
     const base = command_classification.base_command_token(terminal) orelse return null;
 
@@ -79,6 +79,46 @@ pub fn semantic_exit_annotation(command_text: []const u8, exit_code: i64, stderr
         return if (exit_code == 1) "note: condition evaluated false" else null;
     }
     return null;
+}
+
+const max_joined_command_bytes = 64 * 1024;
+
+fn joinLineContinuations(command: []const u8, buffer: []u8) []const u8 {
+    if (std.mem.find(u8, command, "\\\n") == null or command.len > buffer.len) return command;
+    if (std.mem.find(u8, command, "<<") != null or std.mem.find(u8, command, "$'") != null) return command;
+
+    var len: usize = 0;
+    var quote: enum { none, single, double } = .none;
+    var in_comment = false;
+    var word_start = true;
+    var i: usize = 0;
+    while (i < command.len) : (i += 1) {
+        const ch = command[i];
+        if (in_comment) {
+            in_comment = ch != '\n';
+            word_start = !in_comment;
+        } else if (quote == .single) {
+            if (ch == '\'') quote = .none;
+        } else if (ch == '\\' and i + 1 < command.len) {
+            i += 1;
+            if (command[i] == '\n') continue;
+            buffer[len] = ch;
+            buffer[len + 1] = command[i];
+            len += 2;
+            word_start = false;
+            continue;
+        } else if (quote == .double) {
+            if (ch == '"') quote = .none;
+        } else {
+            in_comment = ch == '#' and word_start;
+            if (ch == '\'') quote = .single;
+            if (ch == '"') quote = .double;
+            word_start = std.mem.findScalar(u8, command_classification.word_start_delimiters, ch) != null;
+        }
+        buffer[len] = ch;
+        len += 1;
+    }
+    return buffer[0..len];
 }
 
 fn destructive_effect_in_analysis(command: []const u8) ?DestructiveEffect {
@@ -127,7 +167,7 @@ fn destructive_effect_in_analysis(command: []const u8) ?DestructiveEffect {
             in_comment = true;
             continue;
         }
-        if (ch == ' ' or ch == '\t' or ch == '\r') {
+        if (ch == ' ' or ch == '\t') {
             word_active = false;
             continue;
         }
@@ -169,10 +209,10 @@ fn destructive_effect_in_analysis(command: []const u8) ?DestructiveEffect {
 }
 
 fn warning_at_command_position(command: []const u8) ?DestructiveEffect {
-    var cursor = command_classification.skip_whitespace(command, 0);
+    var cursor = skipBlanks(command, 0);
     while (command_classification.next_token(command, cursor)) |token| {
         if (!command_classification.is_env_assignment(token.text)) break;
-        cursor = token.end;
+        cursor = skipBlanks(command, command_classification.word_end(command, token.start) orelse return null);
     }
     const first = command_classification.next_token(command, cursor) orelse return null;
 
@@ -184,6 +224,15 @@ fn warning_at_command_position(command: []const u8) ?DestructiveEffect {
     if (git_destructive_effect(first.text, rest)) |risk| return risk;
     if (file_removal_effect(first.text, rest)) |risk| return risk;
     return null;
+}
+
+fn skipBlanks(command: []const u8, cursor: usize) usize {
+    var at = cursor;
+    while (true) {
+        const next = command_lex.skipLineContinuations(command, command_classification.skip_whitespace(command, at));
+        if (next == at) return at;
+        at = next;
+    }
 }
 
 fn privileged_command_tail(command: []const u8, first: command_classification.Token) ?[]const u8 {
@@ -204,7 +253,7 @@ fn sudo_like_command_tail(command: []const u8, start: usize) ?[]const u8 {
             return command[next.start..];
         }
         if (command_classification.is_env_assignment(token.text)) {
-            cursor = token.end;
+            cursor = command_classification.word_end(command, token.start) orelse return null;
             continue;
         }
         if (std.mem.startsWith(u8, token.text, "-")) {
@@ -725,6 +774,194 @@ test "command risk note detects privilege-wrapped git reset" {
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("sudo git reset --hard").?);
 }
 
+test "command risk note sees past quoted and escaped assignment values" {
+    for ([_][]const u8{
+        "CI='x ls' rm -rf /tmp/x",
+        "CI=\"x ls\" rm -rf /tmp/x",
+        "CI=x\\ ls rm -rf /tmp/x",
+        "env CI=x\\ ls rm -rf /tmp/x",
+        "sudo CI='x ls' rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("CI='x ls' git reset --hard").?);
+    try std.testing.expect(command_risk_note_for("CI='x ls rm -rf /tmp/x") == null);
+}
+
+test "command risk note sees past substitutions in safe assignment values" {
+    for ([_][]const u8{
+        "CI=$(echo a b) rm -rf /tmp/x",
+        "CI=\"$(echo a b)\" rm -rf /tmp/x",
+        "CI=${X:-a b} rm -rf /tmp/x",
+        "CI=`echo a b` rm -rf /tmp/x",
+        "env CI=$(echo a b) rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
+    }
+    try std.testing.expect(command_risk_note_for("X=$(date +%s) rm -rf /tmp/x") == null);
+    try std.testing.expectEqualStrings(
+        "note: command may remove files forcefully",
+        command_risk_note_for("CI=$(echo a\n# 1) step\necho b) rm -rf /tmp/x").?,
+    );
+}
+
+test "command risk note reads a carriage return as part of a word" {
+    for ([_][]const u8{
+        "CI=$(echo a\r# ) rm -rf /tmp/x",
+        "printf a\r#x; rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
+    }
+    try std.testing.expect(command_risk_note_for("printf a\r\n# x; rm -rf /tmp/x") == null);
+}
+
+test "command risk note keeps a carriage return inside a top-level word" {
+    for ([_][]const u8{
+        "\r#x; rm -rf /tmp/x",
+        "rm -rf \r# /tmp/x",
+        "rm -rf \r--help /tmp/x",
+        "git clean -fd \r--dry-run .",
+        "CI=a\r#b rm -rf /tmp/x",
+        "CI=$(echo a)\r#b rm -rf /tmp/x",
+        "sudo CI=a\r#b rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+    try std.testing.expect(command_risk_note_for("CI=x\rrm -rf /tmp/x") == null);
+}
+
+test "command risk note sees a removal after an unspaced operator" {
+    for ([_][]const u8{
+        "CI=a;rm -rf /tmp/x",
+        "CI=a&rm -rf /tmp/x",
+        "CI=a\r;rm -rf /tmp/x",
+        "CI=a\r&&rm -rf /tmp/x",
+        "CI=a\r|rm -rf /tmp/x",
+        "env CI=a\r;rm -rf /tmp/x",
+        "nice -n 5\r;rm -rf /tmp/x",
+        "stdbuf -oL\r;rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a>out rm -rf /tmp/x").?);
+}
+
+test "command risk note sees a removal after a redirection in a skipped word" {
+    for ([_][]const u8{
+        "CI=a>&2 rm -rf /tmp/x",
+        "CI=a<&0 rm -rf /tmp/x",
+        "CI=a>&- rm -rf /tmp/x",
+        "CI=a>|out rm -rf /tmp/x",
+        "CI=a&>out rm -rf /tmp/x",
+        "CI=a&>>out rm -rf /tmp/x",
+        "env CI=a>&2 rm -rf /tmp/x",
+        "nice -5>&2 rm -rf /tmp/x",
+        "stdbuf -oL>&2 rm -rf /tmp/x",
+        "stdbuf -oL>|out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+        try std.testing.expectEqualStrings("safer: inspect targets first", command_safer_alternative_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("CI=a>&2 git reset --hard").?);
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("CI=a>&2 diff a b", 1, "").?);
+}
+
+test "command notes skip a command after a syntax error next to a redirection" {
+    for ([_][]const u8{ "CI=a)>out rm -rf /tmp/x", "CI=a>; rm -rf /tmp/x", "CI=a<; rm -rf /tmp/x" }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+        try std.testing.expect(command_safer_alternative_for(command) == null);
+    }
+    try std.testing.expect(semantic_exit_annotation("CI=a)>out diff a b", 1, "") == null);
+    try std.testing.expect(semantic_exit_annotation("CI=a>) grep foo", 1, "") == null);
+}
+
+test "command notes skip a command after a two-byte redirection with no target" {
+    for ([_][]const u8{
+        "CI=a>&; rm -rf /tmp/x",
+        "CI=a<&; rm -rf /tmp/x",
+        "CI=a>|; rm -rf /tmp/x",
+        "CI=a>&& rm -rf /tmp/x",
+        "CI=a>&&>out rm -rf /tmp/x",
+        "env CI=a>&; rm -rf /tmp/x",
+        "nice -5>&; rm -rf /tmp/x",
+        "stdbuf -oL>&; rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+        try std.testing.expect(command_safer_alternative_for(command) == null);
+    }
+    for ([_][]const u8{ "CI=a>&; grep foo", "CI=a<&; grep foo", "CI=a>|; grep foo", "CI=a>; grep foo", "CI=a>&&>out diff a b" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=a>&2; rm -rf /tmp/x").?);
+}
+
+test "command notes skip a command after a redirection the shell rejects, and keep a pipe split by a newline" {
+    for ([_][]const u8{
+        "CI=a>&\nrm -rf /tmp/x",
+        "CI=a>\nrm -rf /tmp/x",
+        "CI=a>&>out rm -rf /tmp/x",
+        "CI=a>>>out rm -rf /tmp/x",
+        "CI=a><out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+    }
+    for ([_][]const u8{ "grep foo >", "diff a b ># comment\ngrep foo", "diff a b >); grep foo", "CI=a>\n grep foo" }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("diff a b |\ngrep foo", 1, "").?);
+}
+
+test "command notes skip a command after a redirection that a comment, the end, or <<- leaves without a target" {
+    for ([_][]const u8{
+        "CI=a>#note\nrm -rf /tmp/x",
+        "CI=a>&#note\nrm -rf /tmp/x",
+        "CI=a>#note rm -rf /tmp/x",
+        "CI=a<<-; rm -rf /tmp/x",
+        "CI=a<<-\nrm -rf /tmp/x",
+        "CI=a<<->out rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expect(command_risk_note_for(command) == null);
+    }
+    for ([_][]const u8{
+        "CI=a>#note\ngrep foo",
+        "diff a b <<-; grep foo",
+        "grep foo <<-",
+        "diff a b <<-# note\ngrep foo",
+        "diff a b <<-); grep foo",
+    }) |command| {
+        try std.testing.expect(semantic_exit_annotation(command, 1, "") == null);
+    }
+    for ([_][]const u8{ "CI=a>\\#note rm -rf /tmp/x", "CI=a>\"#note\" rm -rf /tmp/x" }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+}
+
+test "command risk note sees a removal after a skipped word with a substitution" {
+    for ([_][]const u8{
+        "CI=$(echo a); rm -rf /tmp/x",
+        "CI=$(echo a);rm -rf /tmp/x",
+        "CI=$(echo a)&&rm -rf /tmp/x",
+        "CI=$(echo a)|rm -rf /tmp/x",
+        "CI=${X:-a}; rm -rf /tmp/x",
+        "CI=`echo a`; rm -rf /tmp/x",
+        "CI=a>out; rm -rf /tmp/x",
+        "env CI=$(echo a); rm -rf /tmp/x",
+        "CI=$(echo a) CI=2;rm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("CI=$(echo a); git reset --hard").?);
+}
+
+test "command risk note sees a removal after quoted nice and stdbuf arguments" {
+    for ([_][]const u8{ "nice -n '5 6';rm -rf /tmp/x", "nice -5' ';rm -rf /tmp/x", "stdbuf -o'L ';rm -rf /tmp/x" }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+}
+
 test "command risk note detects quoted su command payload" {
     try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("su -c 'rm -rf /tmp'").?);
     try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("su -c \"git reset --hard\"").?);
@@ -766,6 +1003,19 @@ test "command risk note detects command after sequence boundary" {
 
 test "semantic annotation explains grep exit one" {
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar", 1, "").?);
+}
+
+test "semantic annotation sees past substitutions in assignment values" {
+    for ([_][]const u8{
+        "CI=$(echo a b) grep foo .",
+        "CI=\"$(echo a b)\" grep foo .",
+        "CI=${X:-a b} grep foo .",
+        "CI=`echo a b` grep foo .",
+        "env CI=$(echo a b) grep foo .",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation(command, 1, "").?);
+    }
+    try std.testing.expect(semantic_exit_annotation("CI=$(echo a b grep foo .", 1, "") == null);
 }
 
 test "semantic annotation leaves grep real errors alone" {
@@ -828,6 +1078,123 @@ test "semantic annotation declines background commands" {
 
 test "semantic annotation ignores quoted pipe" {
     try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep 'foo|bar' baz", 1, "").?);
+}
+
+test "semantic annotation reads the command a comment leaves" {
+    try std.testing.expect(semantic_exit_annotation("ls # ; grep foo", 1, "") == null);
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b # | grep x", 1, "").?);
+}
+
+test "semantic annotation sees past operators inside substitutions" {
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep $(echo a; echo b) file", 1, "").?);
+    try std.testing.expect(semantic_exit_annotation("ls $\\\n(echo a; grep foo)", 1, "") == null);
+}
+
+test "semantic annotation reads the last command before a trailing comment line" {
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b\n# note", 1, "").?);
+}
+
+test "semantic annotation reads line continuations as the shell does" {
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b\n\\\n# note", 1, "").?);
+    try std.testing.expect(semantic_exit_annotation("false |\\\n| grep foo", 1, "") == null);
+}
+
+test "semantic annotation reads a redirection to stdout as part of the command" {
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar 2>&1", 1, "").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("grep foo bar &>out", 1, "").?);
+    try std.testing.expectEqualStrings("note: compared files differ", semantic_exit_annotation("diff a b <&0", 1, "").?);
+    try std.testing.expect(semantic_exit_annotation("ls >| grep", 1, "") == null);
+}
+
+test "command risk note sees a substitution opened across a line continuation" {
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for("CI=$\\\n(echo a b) rm -rf /tmp/x").?);
+}
+
+test "command risk note reads words that line continuations split or separate" {
+    const remove = "note: command may remove files forcefully";
+    const discard = "note: command may discard version-control state";
+    for ([_]struct { []const u8, ?[]const u8 }{
+        .{ "\\\nnice rm -rf /tmp/x", remove },
+        .{ "sudo \\\n-u root rm -rf /tmp/x", remove },
+        .{ "su -c \\\n'rm -rf /tmp/x'", remove },
+        .{ "rm\\\n -rf /tmp/x", remove },
+        .{ "r\\\nm -rf /tmp/x", remove },
+        .{ "echo \"a\\\nb\"; rm -rf /tmp/x", remove },
+        .{ "\\\ntimeout 5 git reset --hard", discard },
+        .{ "\\\nenv NODE_ENV=prod git reset --hard", discard },
+        .{ "CI=1 \\\ntimeout 5 git reset --hard", discard },
+        .{ "git \\\nreset --hard", discard },
+        .{ "git reset \\\n--hard", discard },
+        .{ "rm \\\n--help", null },
+        .{ "rm \\\n", null },
+        .{ "echo a \\\n# rm -rf /tmp/x", null },
+        .{ "\\\\\\\nrm -rf /tmp/x", null },
+    }) |case| {
+        const note = command_risk_note_for(case[0]);
+        if (case[1]) |expected| {
+            try std.testing.expectEqualStrings(expected, note.?);
+        } else {
+            try std.testing.expect(note == null);
+        }
+    }
+}
+
+test "safer path and exit note read words that line continuations split" {
+    try std.testing.expectEqualStrings("safer: use read_file for file inspection", command_safer_alternative_for("cat \\\nREADME.md").?);
+    try std.testing.expectEqualStrings("note: no matches found", semantic_exit_annotation("gr\\\nep foo \\\nbar", 1, "").?);
+}
+
+test "command notes read a command as written when its line continuations cannot be joined" {
+    try std.testing.expect(semantic_exit_annotation("cat <<E\n\\\nE\ngr\\\nep foo bar", 1, "") == null);
+    try std.testing.expect(semantic_exit_annotation("echo $'a\\\nb'; gr\\\nep foo bar", 1, "") == null);
+
+    const alloc = std.testing.allocator;
+    const long = try std.mem.concat(alloc, u8, &.{ "echo ", &@as([max_joined_command_bytes]u8, @splat('a')), ";\\\nrm -rf /tmp/x" });
+    defer alloc.free(long);
+    try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(long).?);
+}
+
+test "a line continuation anywhere in a command with no quotes or comments leaves its notes unchanged" {
+    for ([_][]const u8{
+        "nice rm -rf /tmp/x",
+        "sudo -u root rm -rf /tmp/x",
+        "su -c rm",
+        "CI=1 timeout 5 git reset --hard",
+        "env NODE_ENV=prod git clean -fd",
+        "rm --help",
+        "cat README.md",
+        "grep foo bar",
+    }) |command| {
+        for (0..command.len + 1) |at| {
+            var buffer: [64]u8 = undefined;
+            var split: std.Io.Writer = .fixed(&buffer);
+            try split.print("{s}\\\n{s}", .{ command[0..at], command[at..] });
+            const continued = split.buffered();
+            try std.testing.expectEqual(destructive_effect_for(command), destructive_effect_for(continued));
+            try expectSameNote(command_safer_alternative_for(command), command_safer_alternative_for(continued));
+            try expectSameNote(semantic_exit_annotation(command, 1, ""), semantic_exit_annotation(continued, 1, ""));
+        }
+    }
+}
+
+fn expectSameNote(expected: ?[]const u8, actual: ?[]const u8) !void {
+    const text = expected orelse return std.testing.expect(actual == null);
+    try std.testing.expectEqualStrings(text, actual orelse return error.TestUnexpectedResult);
+}
+
+test "command risk note sees a removal after a line continuation at the start of a command" {
+    for ([_][]const u8{
+        "\\\nrm -rf /tmp/x",
+        "echo a;\\\nrm -rf /tmp/x",
+        "echo a |\\\n rm -rf /tmp/x",
+        "echo a &&\\\n\\\n rm -rf /tmp/x",
+        "CI=1 \\\nrm -rf /tmp/x",
+        "FOO=1 \\\nrm -rf /tmp/x",
+        "sudo \\\nrm -rf /tmp/x",
+    }) |command| {
+        try std.testing.expectEqualStrings("note: command may remove files forcefully", command_risk_note_for(command).?);
+    }
+    try std.testing.expectEqualStrings("note: command may discard version-control state", command_risk_note_for("echo a;\\\ngit reset --hard").?);
 }
 
 test "semantic annotation ignores unknown base command" {

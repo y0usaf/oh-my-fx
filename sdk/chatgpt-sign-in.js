@@ -1,11 +1,3 @@
-// `libfx/chatgpt`: sign in with ChatGPT for a Codex agent. Two flows, both
-// plain data between steps so a website can start in one request and finish in
-// another:
-//
-// - Paste the address: the user signs in on OpenAI, lands on a page at
-//   localhost:1455 that does not load, and pastes its address back.
-// - Device code: the user enters a short code on OpenAI's page. ChatGPT
-//   workspaces and accounts must turn device code sign-in on first.
 import { chatgptClientId, chatgptIssuer, normalizeChatgptCredentials, refreshChatgptCredentials } from "./chatgpt.js";
 import { hostFetch, pkceChallenge, randomSecret, readSignInAddress, signInError, wait } from "./oauth.js";
 
@@ -14,7 +6,6 @@ const deviceRedirectUri = `${chatgptIssuer}/deviceauth/callback`;
 const scope = "openid profile email offline_access api.connectors.read api.connectors.invoke";
 const deviceCodeLifetimeMs = 15 * 60 * 1000;
 
-/** Starts a sign-in. Keep the result on the server: `verifier` is secret. */
 export async function startSignIn() {
   const verifier = randomSecret();
   const state = randomSecret();
@@ -58,7 +49,6 @@ async function exchangeCode({ code, verifier, redirect, fetch, signal }) {
   });
 }
 
-/** Finishes a sign-in from the address the user pasted. */
 export async function finishSignIn(signIn, address, { fetch, signal } = {}) {
   if (!signIn || typeof signIn.state !== "string" || typeof signIn.verifier !== "string") {
     throw new TypeError("finishSignIn() needs the object startSignIn() returned");
@@ -70,7 +60,6 @@ export async function finishSignIn(signIn, address, { fetch, signal } = {}) {
   return exchangeCode({ code, verifier: signIn.verifier, redirect: redirectUri, fetch, signal });
 }
 
-/** Starts a device code sign-in. Show `userCode` and `verificationUrl`. */
 export async function startDeviceSignIn({ fetch, signal } = {}) {
   const response = await hostFetch(fetch)(`${chatgptIssuer}/api/accounts/deviceauth/usercode`, {
     method: "POST",
@@ -97,7 +86,6 @@ export async function startDeviceSignIn({ fetch, signal } = {}) {
   };
 }
 
-/** Checks a device sign-in once: credentials when the user has entered the code, otherwise null. */
 export async function pollDeviceSignIn(device, { fetch, signal } = {}) {
   if (!device || typeof device.deviceAuthId !== "string" || typeof device.userCode !== "string") {
     throw new TypeError("pollDeviceSignIn() needs the object startDeviceSignIn() returned");
@@ -126,7 +114,6 @@ export async function pollDeviceSignIn(device, { fetch, signal } = {}) {
   return exchangeCode({ code: grant.authorization_code, verifier: grant.code_verifier, redirect: deviceRedirectUri, fetch, signal });
 }
 
-/** Waits until the user enters the code, polling at OpenAI's interval. */
 export async function completeDeviceSignIn(device, { fetch, signal } = {}) {
   for (;;) {
     const credentials = await pollDeviceSignIn(device, { fetch, signal });
@@ -135,7 +122,6 @@ export async function completeDeviceSignIn(device, { fetch, signal } = {}) {
   }
 }
 
-/** Refreshes credentials. Codex agents refresh on their own; this is for hosts. */
 export function refreshCredentials(credentials, { fetch, signal } = {}) {
   return refreshChatgptCredentials(normalizeChatgptCredentials(credentials), { fetch, signal });
 }

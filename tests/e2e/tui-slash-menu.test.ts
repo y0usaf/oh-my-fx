@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, execSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   appendFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
-  readdirSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -19,14 +19,20 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewaySse,
   fakeGatewayToolCall,
+  fakeShellRun,
   hasEmptyComposer,
   heldFakeGatewayFinalText,
   isComposerLine,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
+  turnSettled,
+  shellQuote,
 } from "./tmux-helpers";
+import { savedSessionIds } from "./saved-sessions";
 
 const SKIP = !tmuxAvailable();
 const TIMEOUT = 30_000;
@@ -37,8 +43,10 @@ const DIM_SGR = "\x1b[38;5;245m";
 let session: TmuxSession | null = null;
 let gateway: ReturnType<typeof startFakeGateway> | null = null;
 const workDirs: string[] = [];
+const heldCreditsGates: Array<() => void> = [];
 
 afterEach(async () => {
+  for (const open of heldCreditsGates.splice(0)) open();
   if (session) {
     await session.kill();
     session = null;
@@ -181,13 +189,13 @@ async function waitForStatuslineValue(
   let latest: unknown;
   while (Date.now() < deadline) {
     if (existsSync(settingsPath)) {
-      latest = JSON.parse(readFileSync(settingsPath, "utf8")).statusLine?.[key];
+      latest = JSON.parse(readFileSync(settingsPath, "utf8")).status_line?.[key];
       if (latest === expected) return;
     }
     await Bun.sleep(100);
   }
   throw new Error(
-    `Timed out waiting for statusLine.${key}=${expected}; last=${JSON.stringify(latest)}`,
+    `Timed out waiting for status_line.${key}=${expected}; last=${JSON.stringify(latest)}`,
   );
 }
 
@@ -311,6 +319,93 @@ function nestedText(content: unknown): string {
 function gatewayPromptText(body: string): string {
   const request = JSON.parse(body) as { prompt: Array<{ content: unknown }> };
   return request.prompt.map((message) => nestedText(message.content)).join("\n");
+}
+
+function sandboxSetupPrompt(options: {
+  fxBin: string;
+  sandboxTeam?: string;
+  sandboxProject?: string;
+  lastDestination?: { teamSlug: string; projectName: string };
+}): string {
+  const last = options.lastDestination
+    ? `${options.lastDestination.teamSlug} / ${options.lastDestination.projectName}`
+    : "none yet";
+  return [
+    "Help me choose where fx runs remote shell commands: the Vercel team and project of fx's remote runner.",
+    "Current settings:",
+    `- sandbox_team: ${options.sandboxTeam ?? "not set"}`,
+    `- sandbox_project: ${options.sandboxProject ?? "not set"}`,
+    `- Last destination used: ${last}`,
+    "When sandbox_team is not set, fx finds the team itself (from the Vercel CLI's current team or the account's default team) and uses project fx-sandbox when sandbox_project is not set; do not guess the CLI's current team or inspect Vercel CLI files yourself.",
+    "1. Show my current choice from the facts above.",
+    "2. If the Vercel CLI is installed, list my teams with `vercel teams ls`, and ask me with the ask tool which team to use, with keeping the current choice as one option.",
+    "3. Then list the projects of that one team with `vercel project ls --scope <team>`, and ask me which project to use, with fx-sandbox as one option. If a Vercel command waits for a login, stop it and ask me instead.",
+    `4. Save my answer with \`${options.fxBin} config set sandbox_team <slug>\` and \`${options.fxBin} config set sandbox_project <name>\`, or go back to the defaults with \`${options.fxBin} config unset sandbox_team\` and \`${options.fxBin} config unset sandbox_project\`.`,
+    "fx asks me again before it first copies a repository to a team or project I have not used.",
+  ].join("\n");
+}
+
+async function launchSandboxSession(
+  sandboxExecution: boolean,
+  extras: {
+    sandboxTeam?: string;
+    sandboxProject?: string;
+    lastDestination?: { teamSlug: string; projectName: string };
+    workspaceFxJson?: string;
+  } = {},
+): Promise<string> {
+  const root = mkdtempSync(join(tmpdir(), "fx-sandbox-setup-"));
+  workDirs.push(root);
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const stderrPath = join(root, "stderr.log");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace);
+  if (extras.workspaceFxJson !== undefined) {
+    writeFileSync(join(workspace, ".fx.json"), extras.workspaceFxJson);
+  }
+  writeFileSync(
+    join(home, ".fx", "settings.json"),
+    JSON.stringify({
+      experimental: { sandbox_execution: sandboxExecution },
+      ...(extras.sandboxTeam ? { sandbox_team: extras.sandboxTeam } : {}),
+      ...(extras.sandboxProject ? { sandbox_project: extras.sandboxProject } : {}),
+    }),
+  );
+  if (extras.lastDestination) {
+    mkdirSync(join(home, ".fx", "sandbox"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "sandbox", "config.json"),
+      JSON.stringify({
+        remote: {
+          backend: "vercel",
+          team_id: "team_1",
+          team_slug: extras.lastDestination.teamSlug,
+          project_id: "prj_1",
+          project_name: extras.lastDestination.projectName,
+          user_id: "usr_1",
+          confirmed_at: "2026-11-28T10:00:00Z",
+        },
+      }),
+    );
+  }
+  session = await TmuxSession.create({
+    cwd: workspace,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-sandbox-setup-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway!.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+    },
+    width: 160,
+    height: 40,
+    stderrPath,
+  });
+  await session.waitForComposer(10_000);
+  return stderrPath;
 }
 
 function countOccurrences(text: string, needle: string): number {
@@ -457,9 +552,95 @@ function createModelsMenuFixture() {
   return { home, workspace, settingsPath, tapePath, stderrPath };
 }
 
-// The menu matcher searches skill paths, so this fixture's home directory must
-// not contain the substring "home": a "home" path segment would make the
-// query HOME match every installed skill.
+const tokenPassPickerModels = [
+  {
+    id: "zai/glm-5.3",
+    type: "language",
+    released: 300,
+    tags: ["reasoning", "tool-use"],
+    reasoning_options: [{ type: "effort", values: ["high"] }],
+    fast_options: [{ type: "toggle" }],
+    context_window: 200_000,
+  },
+  { id: "deepseek/deepseek-v4.1-flash", type: "language", released: 250, tags: ["tool-use"], fast_options: [{ type: "toggle" }], context_window: 128_000 },
+  { id: "provider/fast-model", type: "language", released: 200, tags: ["tool-use"], fast_options: [{ type: "toggle" }], context_window: 128_000 },
+  { id: "provider/plain-model", type: "language", released: 100, tags: ["tool-use"], context_window: 128_000 },
+];
+
+function markedPickerModels(marked: () => boolean = () => true) {
+  const paid = ["zai/glm-5.3", "deepseek/deepseek-v4.1-flash"];
+  return () => tokenPassPickerModels.map((model) => marked() && paid.includes(model.id) ? { ...model, token_pass: true } : model);
+}
+
+function creditsGate(): { wait: Promise<void>; open: () => void } {
+  let open!: () => void;
+  const wait = new Promise<void>((resolve) => {
+    open = resolve;
+  });
+  heldCreditsGates.push(open);
+  return { wait, open };
+}
+
+function tokenPassCredits(hasPass: () => boolean, hold?: Promise<void>, onRequest?: () => void) {
+  return (url: URL) => {
+    if (url.pathname !== "/coding-agent/v1/credits") return null;
+    onRequest?.();
+    const reply = () => Response.json({
+      balance: "12.50",
+      total_used: "1.25",
+      token_pass: hasPass() ? { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" } : null,
+    });
+    return hold ? hold.then(reply) : reply();
+  };
+}
+
+function tokenPassIdentity(apiKey: string): string {
+  return createHash("sha256").update(`api_key\0${apiKey}\0`).digest("hex").slice(0, 32);
+}
+
+function savedTokenPassAnswer(home: string, apiKey: string): string | undefined {
+  const path = join(home, ".fx", "token-pass.json");
+  if (!existsSync(path)) return undefined;
+  return JSON.parse(readFileSync(path, "utf8")).teams?.[tokenPassIdentity(apiKey)];
+}
+
+async function waitForTokenPassAnswer(tracePath: string, answer: "has_pass" | "no_pass") {
+  const line = `check answered answer=${answer}`;
+  const deadline = Date.now() + 10_000;
+  while (Date.now() < deadline) {
+    if (existsSync(tracePath) && readFileSync(tracePath, "utf8").includes(line)) return;
+    await Bun.sleep(25);
+  }
+  throw new Error(`Timed out waiting for "${line}" in ${tracePath}`);
+}
+
+function tokenPassEnv(fixture: { home: string }, gateway: { baseUrl: string; chatUrl: string }, apiKey: string, tracePath: string) {
+  return {
+    HOME: fixture.home,
+    AI_GATEWAY_API_KEY: apiKey,
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "token_pass",
+    FX_AUTO_UPGRADE: "0",
+  };
+}
+
+const chatModelOf = (request: { headers: Headers }) => request.headers.get("ai-language-model-id");
+
+function savedTokenPassAnswers(home: string): string[] {
+  const path = join(home, ".fx", "token-pass.json");
+  if (!existsSync(path)) return [];
+  try {
+    return Object.values(JSON.parse(readFileSync(path, "utf8")).teams ?? {}) as string[];
+  } catch {
+    return [];
+  }
+}
+
 function createMentionGuardFixture() {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-mention-guard-")));
   workDirs.push(root);
@@ -605,7 +786,295 @@ function longAssistantResponse(): string {
   }).join("\n");
 }
 
+const RENAME_MENU_SKILLS: Record<string, string> = {
+  deploy: "ship the app to production",
+  fix: "fix the failing test",
+  review: "review a pull request",
+  "rename-files": "rename files in bulk",
+};
+
+async function startRenameMenuSession(): Promise<{ tracePath: string; stderrPath: string }> {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-rename-menu-")));
+  workDirs.push(root);
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  for (const [name, description] of Object.entries(RENAME_MENU_SKILLS)) {
+    const dir = join(workspace, ".agents", "skills", name);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(
+      join(dir, "SKILL.md"),
+      `---\nname: ${name}\ndescription: ${description}\n---\n\nRENAME_MENU_SKILL_BODY\n`,
+    );
+  }
+  writeFileSync(
+    join(home, ".fx", "settings.json"),
+    JSON.stringify({ sandbox: "none", permission: {} }),
+  );
+  const stderrPath = join(root, "stderr.log");
+  const tracePath = join(root, "trace.log");
+  gateway = startFakeGateway([]);
+  session = await TmuxSession.create({
+    cwd: workspace,
+    env: {
+      HOME: home,
+      AI_GATEWAY_API_KEY: "fake-rename-menu-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_AUTO_UPGRADE: "0",
+      FX_TRACE: "1",
+      FX_TRACE_LOG: tracePath,
+    },
+    width: 110,
+    height: 30,
+    stderrPath,
+  });
+  await session.waitForComposer(10_000);
+  return { tracePath, stderrPath };
+}
+
+async function waitForSettledPane(
+  current: TmuxSession,
+  ready: (pane: string) => boolean,
+  timeoutMs = 5_000,
+): Promise<string> {
+  await current.waitForPane(ready, timeoutMs);
+  let previous = "";
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const pane = await current.capturePane();
+    if (pane === previous && ready(pane)) return pane;
+    previous = pane;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  }
+  throw new Error(`pane did not settle:\n${previous}`);
+}
+
+async function clearRenameComposer(current: TmuxSession): Promise<void> {
+  await current.sendKeys("C-u");
+  await current.waitForPane((pane) => hasEmptyComposer(pane), 5_000);
+}
+
 describe.skipIf(SKIP)("tui: slash menu", () => {
+  test(
+    "a command that needs an argument waits for it when chosen from the slash menu",
+    async () => {
+      const { stderrPath } = await startRenameMenuSession();
+      const s = session!;
+
+      await s.sendLiteralText("/ren");
+      await s.waitForText("rename the current session", 5_000);
+      await s.sendKeys("Enter");
+      await s.sendLiteralText("picked from menu");
+      let pane = await s.waitForPane((current) => composerContains(current, "picked from menu"), 5_000);
+      expect(pane).not.toContain("usage: /rename <title>");
+      expect(composerContains(pane, "/rename picked from menu")).toBe(true);
+      await s.sendKeys("Enter");
+      await s.waitForText('renamed to "picked from menu"', 5_000);
+
+      await s.sendLiteralText("/rename");
+      await s.waitForText("rename the current session", 5_000);
+      await s.sendKeys("Enter");
+      await s.sendLiteralText("typed in full");
+      pane = await s.waitForPane((current) => composerContains(current, "typed in full"), 5_000);
+      expect(pane).not.toContain("usage: /rename <title>");
+      expect(composerContains(pane, "/rename typed in full")).toBe(true);
+      await s.sendKeys("Enter");
+      await s.waitForText('renamed to "typed in full"', 5_000);
+
+      for (const [typed, command, description, usage] of [
+        ["/ima", "/image", "attach an image by path", "usage: /image <path>"],
+        ["/she", "/shell", "reload shell startup files", "usage: /shell reload"],
+      ] as const) {
+        await s.sendLiteralText(typed);
+        await s.waitForText(description, 5_000);
+        await s.sendKeys("Enter");
+        await s.sendLiteralText("arg");
+        pane = await s.waitForPane((current) => composerContains(current, "arg"), 5_000);
+        expect(pane).not.toContain(usage);
+        expect(composerContains(pane, `${command} arg`)).toBe(true);
+        await clearRenameComposer(s);
+      }
+
+      await s.sendLiteralText("/permis");
+      await s.waitForText("choose what fx is allowed to do", 5_000);
+      await s.sendKeys("Enter");
+      await s.waitForText("Configured rules", 5_000);
+      await s.sendKeys("Escape");
+      await s.waitForPane((current) => hasEmptyComposer(current) && !current.includes("Configured rules"), 5_000);
+
+      await s.sendLiteralText("/rename ");
+      await s.waitForText("rename the current session", 5_000);
+      await s.sendKeys("Enter");
+      await s.waitForText("usage: /rename <title>", 5_000);
+
+      expect(gateway!.requests).toHaveLength(0);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a /rename title that matches a skill stays a title",
+    async () => {
+      const { tracePath, stderrPath } = await startRenameMenuSession();
+      const s = session!;
+
+      await s.sendLiteralText("/rename deploy");
+      let pane = await waitForSettledPane(s, (current) => composerContains(current, "/rename deploy"));
+      expect(pane).not.toContain("ship the app to production");
+      await s.sendKeys("Tab");
+      pane = await waitForSettledPane(s, () => true);
+      expect(composerContains(pane, "/rename deploy")).toBe(true);
+      await s.sendKeys("Enter");
+      await s.waitForText('renamed to "deploy"', 5_000);
+
+      for (const title of ["dep", "rename-files"]) {
+        await s.sendLiteralText(`/rename ${title}`);
+        await waitForSettledPane(s, (current) => composerContains(current, `/rename ${title}`));
+        await s.sendKeys("Enter");
+        await s.waitForText(`renamed to "${title}"`, 5_000);
+      }
+
+      await s.sendLiteralText("/rename ship $dep");
+      await s.waitForText("Agents · Workspace", 5_000);
+      for (let press = 0; press < 4; press += 1) {
+        await s.sendKeys("Enter");
+        pane = await waitForSettledPane(s, () => true);
+        if (hasEmptyComposer(pane)) break;
+      }
+      pane = await s.captureFullScrollback();
+      expect(pane).toContain('renamed to "ship');
+      expect(pane).not.toContain("requested skill loaded");
+      expect(gateway!.requests).toHaveLength(0);
+
+      await clearRenameComposer(s);
+      await s.sendLiteralText("/launch review");
+      pane = await waitForSettledPane(s, (current) => composerContains(current, "/launch review"));
+      expect(pane).not.toContain("review a pull request");
+      await clearRenameComposer(s);
+
+      await s.sendLiteralText("/dep");
+      await s.waitForText("ship the app to production", 5_000);
+      await s.sendKeys("Tab");
+      await s.waitForPane(
+        (current) => composerContains(current, "deploy") && !composerContains(current, "/dep"),
+        5_000,
+      );
+      const deadline = Date.now() + 5_000;
+      let trace = "";
+      while (Date.now() < deadline) {
+        trace = readFileSync(tracePath, "utf8");
+        if (trace.includes("slash menu replaced composer text with skill=deploy")) break;
+        await new Promise((resolve) => setTimeout(resolve, 100));
+      }
+      expect(trace).toContain("slash menu replaced composer text with skill=deploy dropped_bytes=4");
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "rename titles lose wrapping quotes and rename errors name the problem",
+    async () => {
+      const { stderrPath } = await startRenameMenuSession();
+      const s = session!;
+
+      await s.sendText('/rename "quoted title"');
+      await s.waitForText('renamed to "quoted title"', 5_000);
+      expect(await s.captureFullScrollback()).not.toContain('""quoted');
+      expect(await s.paneTitle()).toBe("quoted title");
+
+      await s.sendText('/rename ""');
+      await s.waitForText("usage: /rename <title>", 5_000);
+      expect(await s.paneTitle()).toBe("quoted title");
+
+      await s.sendText(`/rename ${"x".repeat(241)}`);
+      await s.waitForText("title is too long (at most 240 bytes)", 5_000);
+      await s.sendText(`/rename ${"y".repeat(240)}`);
+      await s.waitForText(`"${"y".repeat(100)}`, 5_000);
+
+      await s.sendLiteralText("/rename line one");
+      await s.pasteText("\nline two");
+      await s.sendKeys("Enter");
+      await s.waitForText("title must be one line", 5_000);
+
+      await s.sendText("/rename same");
+      await s.waitForText('renamed to "same"', 5_000);
+      await s.sendText("/rename same");
+      await s.waitForText('already named "same"', 5_000);
+
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  const TURN_CATALOG = [
+    {
+      id: "private-team/current-fast",
+      type: "language",
+      released: 300,
+      tags: ["reasoning", "tool-use"],
+      reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+      fast_options: [{ type: "toggle" }],
+      context_window: 200_000,
+    },
+  ];
+
+  function turnContextOf(body: string): string {
+    const request = JSON.parse(body) as { prompt: Array<{ content: unknown }> };
+    return request.prompt.map((message) => nestedText(message.content)).find((text) => text.includes("<fx-turn-context>")) ?? "";
+  }
+
+  test(
+    "the turn context names the turn's provider, effort, and speed in every request of the turn",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeFileSync(fixture.settingsPath, `${JSON.stringify({ effort: "high", fast_mode: true })}\n`);
+      gateway = startFakeGateway(
+        [
+          fakeShellRun("turn-context-probe", "echo TURN_CONTEXT_PROBE"),
+          fakeGatewayFinalText("TURN_CONTEXT_COMPLETE"),
+        ],
+        { models: TURN_CATALOG },
+      );
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-turn-context-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: "private-team/current-fast",
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+        stderrPath: fixture.stderrPath,
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendText("Review this change.");
+      await session.waitForPane((pane) => pane.includes("TURN_CONTEXT_COMPLETE") && turnSettled(pane), 15_000);
+
+      expect(gateway.requests).toHaveLength(2);
+      for (const request of gateway.requests) {
+        expect(turnContextOf(request.body)).toContain(
+          "model: private-team/current-fast\nprovider: gateway\neffort: high\nfast_mode: true\nultrafast_mode: false\nhome_directory: ",
+        );
+      }
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
   test(
     "linked workspace skill is visible and usable from the skills menu",
     async () => {
@@ -641,7 +1110,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendLiteralText(" apply it");
       await session.sendKeys("Enter");
-      await session.waitForText("LINKED_MENU_COMPLETE", 10_000);
+      await session.waitForReplyAndTurnEnd("LINKED_MENU_COMPLETE", 10_000);
 
       expect(gateway.requests).toHaveLength(1);
       expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(
@@ -652,6 +1121,145 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup sends the setup prompt with running fx path, settings, and last destination",
+    async () => {
+      const fxBin = realpathSync(FX_BIN);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_SENT")]);
+      const stderrPath = await launchSandboxSession(true);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_SENT", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(sandboxSetupPrompt({ fxBin }));
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      gateway.stop();
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_CONFIGURED")]);
+      const stderrPath2 = await launchSandboxSession(true, {
+        sandboxTeam: "acme",
+        sandboxProject: "web",
+        lastDestination: { teamSlug: "old-team", projectName: "fx-sandbox" },
+      });
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_CONFIGURED", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(
+        sandboxSetupPrompt({
+          fxBin,
+          sandboxTeam: "acme",
+          sandboxProject: "web",
+          lastDestination: { teamSlug: "old-team", projectName: "fx-sandbox" },
+        }),
+      );
+      expect(readFileSync(stderrPath2, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup still runs when workspace .fx.json is malformed",
+    async () => {
+      const fxBin = realpathSync(FX_BIN);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_MALFORMED_FX_OK")]);
+      const stderrPath = await launchSandboxSession(true, {
+        sandboxTeam: "acme",
+        workspaceFxJson: "{not valid json\n",
+      });
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_MALFORMED_FX_OK", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(
+        sandboxSetupPrompt({ fxBin, sandboxTeam: "acme" }),
+      );
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup keeps 256-byte team_slug and 256-byte project_name in Last destination used",
+    async () => {
+      const fxBin = realpathSync(FX_BIN);
+      const longTeam = "t".repeat(256);
+      const longProject = "p".repeat(256);
+      gateway = startFakeGateway([fakeGatewayFinalText("SANDBOX_SETUP_LONG_DEST_OK")]);
+      const stderrPath = await launchSandboxSession(true, {
+        lastDestination: { teamSlug: longTeam, projectName: longProject },
+      });
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForReplyAndTurnEnd("SANDBOX_SETUP_LONG_DEST_OK", 10_000);
+
+      expect(gateway.requests).toHaveLength(1);
+      const prompt = gatewayPromptText(gateway.requests[0]!.body);
+      expect(prompt).toContain(`- Last destination used: ${longTeam} / ${longProject}`);
+      expect(prompt).toContain(
+        sandboxSetupPrompt({
+          fxBin,
+          lastDestination: { teamSlug: longTeam, projectName: longProject },
+        }),
+      );
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+
+      await session!.sendText("/quit");
+      expect(await session!.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox setup with remote commands off names the setting and sends no turn",
+    async () => {
+      gateway = startFakeGateway([]);
+      await launchSandboxSession(false);
+
+      await session!.sendText("/sandbox setup");
+      await session!.waitForText("Remote commands are off", 5_000);
+      await session!.waitForText("fx config set experimental.sandbox_execution true", 5_000);
+
+      expect(gateway.requests).toHaveLength(0);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "sandbox without a known word shows its usage and sends no turn",
+    async () => {
+      gateway = startFakeGateway([]);
+      await launchSandboxSession(true);
+
+      await session!.sendText("/sandbox");
+      await session!.waitForText("usage: /sandbox setup", 5_000);
+      await session!.sendText("/sandbox other");
+      await session!.waitForPane(
+        (pane) => countOccurrences(pane, "usage: /sandbox setup") >= 2,
+        5_000,
+      );
+
+      expect(gateway.requests).toHaveLength(0);
     },
     TEST_TIMEOUT,
   );
@@ -692,7 +1300,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendLiteralText(" apply it");
       await session.sendKeys("Enter");
-      await session.waitForText("LINKED_METADATA_COMPLETE", 10_000);
+      await session.waitForReplyAndTurnEnd("LINKED_METADATA_COMPLETE", 10_000);
 
       expect(gateway.requests).toHaveLength(1);
       expect(gatewayPromptText(gateway.requests[0]!.body)).toContain(
@@ -724,10 +1332,6 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         stderrPath: fixture.stderrPath,
       });
 
-      await session.waitForText(
-        "skills: 1 discovery issue; some skills may be missing (ctrl+o to view)",
-        10_000,
-      );
       await session.waitForComposer(10_000);
       await session.sendKeys("C-o");
       await session.waitForPane(
@@ -743,6 +1347,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-o");
       await session.waitForComposer(5_000);
+      const inline = await session.captureFullScrollback();
+      expect(inline).not.toContain("skills:");
+      expect(inline).not.toContain("skill discovery warning:");
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
@@ -791,6 +1398,73 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
   );
 
   test(
+    "fuzzy queries find commands, skills, and MCP servers",
+    async () => {
+      const fixture = createSkillRankingFixture();
+      writeFileSync(
+        join(fixture.home, ".fx", "mcp.json"),
+        JSON.stringify({
+          mcpServers: {
+            context7: { type: "http", url: "http://127.0.0.1:9/mcp" },
+            linear: { type: "http", url: "http://127.0.0.1:9/linear" },
+          },
+        }),
+      );
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: undefined,
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+        stderrPath: fixture.stderrPath,
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendLiteralText("/mdl");
+      await session.waitForPane(
+        (pane) => /Commands 1\b/.test(pane) && /^\s*\/model\s{2,}/m.test(pane),
+        5_000,
+      );
+      await session.sendKeys("C-u");
+
+      await session.sendLiteralText("$zbp");
+      const skills = await waitForSkillsMenu(session, 1);
+      expect(skills.some((line) => line.includes("zig-best-practices"))).toBe(true);
+      expect(skills.some((line) => line.includes("workflow-helper"))).toBe(false);
+      await session.sendKeys("Enter");
+      await session.waitForPane(
+        (pane) => composerContains(pane, "zig-best-practices"),
+        5_000,
+      );
+      await session.sendKeys("C-u");
+
+      const serverRow = (name: string) => new RegExp(`^\\s*(?:›\\s*)?${name}\\s{2,}.*profile\\s*$`, "m");
+      await session.sendText("/mcp");
+      await session.waitForPane(
+        (pane) => serverRow("context7").test(pane) && serverRow("linear").test(pane),
+        10_000,
+      );
+      await session.sendLiteralText("ctx7");
+      const filtered = await session.waitForText(/MCP servers\s+1 of 2/, 5_000);
+      expect(filtered).toMatch(serverRow("context7"));
+      expect(filtered).not.toMatch(serverRow("linear"));
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("MCP servers"), 5_000);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendKeys("C-u");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
     "terminal tab title shows the session title across rename, resume, and new session",
     async () => {
       const workDir = mkdtempSync(join(tmpdir(), "fx-title-rename-e2e-"));
@@ -824,7 +1498,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       };
 
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env,
         stderrPath,
@@ -834,16 +1508,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         remainOnExit: true,
       });
       await session.waitForComposer(10_000);
-      // Before any title exists, the tab falls back to the build and folder.
       await waitForPaneTitle(session, fallbackTitle(workspace), 5_000);
 
-      // The first prompt's derived title becomes the tab title.
       await session.sendText("generate the release notes");
-      await session.waitForText("TITLE_RENAME_COMPLETE", 30_000);
+      await session.waitForReplyAndTurnEnd("TITLE_RENAME_COMPLETE", 30_000);
       await session.waitForStableComposer();
       await waitForPaneTitle(session, "generate the release notes", 5_000);
 
-      // A rename replaces the tab title.
       await session.sendText("/rename deploy pipeline fix");
       await session.waitForText("renamed to \"deploy pipeline fix\"", 10_000);
       await session.waitForStableComposer();
@@ -858,18 +1529,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.kill();
       session = null;
 
-      const sessionIds = readdirSync(join(home, ".fx", "sessions"), {
-        withFileTypes: true,
-      })
-        .filter((entry) => entry.name !== "latest" && entry.isDirectory())
-        .map((entry) => entry.name);
+      const sessionIds = savedSessionIds(home);
       expect(sessionIds).toHaveLength(1);
 
-      // A resumed session keeps its title in the tab, even in a new folder.
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} resume ${sessionIds[0]}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`,
         cwd: resumedWorkspace,
         env: {
           ...env,
@@ -886,7 +1552,6 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await waitForPaneTitle(session, "deploy pipeline fix", 5_000);
       expect(await session.captureFullScrollback()).toContain("TITLE_RENAME_COMPLETE");
 
-      // A fresh session resets the tab to the build and current folder.
       await session.sendText("/new");
       await session.waitForStableComposer();
       await waitForPaneTitle(session, fallbackTitle(resumedWorkspace), 5_000);
@@ -921,7 +1586,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       gateway = startFakeGateway([fakeGatewayFinalText(longAssistantResponse())]);
 
       session = await TmuxSession.create({
-        cmd: FX_BIN,
+        cmd: shellQuote(FX_BIN),
         cwd: workspace,
         env: {
           HOME: home,
@@ -943,7 +1608,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("Print the deterministic slash footer transcript fixture.");
       await session.waitForText("SLASH_FOOTER_E2E_082", 30_000);
       await session.waitForPane(
-        (pane) => !pane.includes("esc interrupt") && !pane.includes("Thinking"),
+        (pane) => !pane.includes("esc interrupt") && turnSettled(pane),
         5_000,
       );
       await Bun.sleep(300);
@@ -953,16 +1618,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       session = null;
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
-      const sessionIds = readdirSync(join(home, ".fx", "sessions"), {
-        withFileTypes: true,
-      })
-        .filter((entry) => entry.name !== "latest" && entry.isDirectory())
-        .map((entry) => entry.name);
+      const sessionIds = savedSessionIds(home);
       expect(sessionIds).toHaveLength(1);
       gateway.stop();
       gateway = startFakeGateway([]);
       session = await TmuxSession.create({
-        cmd: `${FX_BIN} resume ${sessionIds[0]}`,
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`,
         cwd: workspace,
         env: {
           HOME: home,
@@ -1020,7 +1681,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       ).toBe(69);
       expect(closedComposerRow).toBe(73);
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 37", 5_000);
+      await session.waitForText("Commands 44", 5_000);
       const afterSlash = await capture("after-slash");
       expect(visibleTranscriptTailRow(afterSlash)).toBe(60);
       expect(composerRow(afterSlash)).toBe(64);
@@ -1042,9 +1703,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       const afterDismiss = await capture("after-dismiss");
-      expect(visibleTranscriptTailRow(afterDismiss)).toBe(60);
-      expect(composerRow(afterDismiss)).toBe(64);
-      expect(footerStatusRow(afterDismiss)).toBe(66);
+      expect(visibleTranscriptTailRow(afterDismiss)).toBe(visibleTranscriptTailRow(afterResponse));
+      expect(composerRow(afterDismiss)).toBe(closedComposerRow);
+      expect(footerStatusRow(afterDismiss)).toBe(75);
       await session.sendLiteralText("x");
       await session.waitForPane(
         (pane) =>
@@ -1053,9 +1714,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         5_000,
       );
       const afterDismissEdit = await capture("after-dismiss-edit");
-      expect(visibleTranscriptTailRow(afterDismissEdit)).toBe(60);
-      expect(composerRow(afterDismissEdit)).toBe(64);
-      expect(footerStatusRow(afterDismissEdit)).toBe(66);
+      expect(visibleTranscriptTailRow(afterDismissEdit)).toBe(visibleTranscriptTailRow(afterResponse));
+      expect(composerRow(afterDismissEdit)).toBe(closedComposerRow);
+      expect(footerStatusRow(afterDismissEdit)).toBe(75);
 
       await session.sendKeys("C-u");
       await session.waitForPane(hasEmptyComposer, 5_000);
@@ -1076,10 +1737,10 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(new Set(openComposerRows).size).toBe(1);
       expect(new Set(openFooterRows).size).toBe(1);
       expect(openComposerRows[0]).toBeLessThan(composerRow(afterResponse));
-      expect(composerRow(afterDismiss)).toBeLessThan(closedComposerRow);
+      expect(composerRow(afterDismiss)).toBe(closedComposerRow);
       expect(composerRow(afterDismissEdit)).toBe(composerRow(afterDismiss));
       expect(composerRow(afterClear)).toBe(composerRow(afterDismiss));
-      expect(footerStatusRow(afterDismiss)).toBeLessThan(footerStatusRow(afterResponse));
+      expect(footerStatusRow(afterDismiss)).toBe(footerStatusRow(afterResponse));
       expect(footerStatusRow(afterDismissEdit)).toBe(footerStatusRow(afterDismiss));
       expect(footerStatusRow(afterClear)).toBe(footerStatusRow(afterDismiss));
 
@@ -1209,13 +1870,13 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("Down");
       await session.waitForText(
-        "manage local and remote MCP servers, resources, prompts, and project trust",
+        "manage MCP servers and their logins",
         5_000,
       );
       const scrolledGrid = await session.capturePaneGrid();
       const mcpRow = scrolledGrid.find((line) =>
         line.includes("/mcp") &&
-        line.includes("manage local and remote MCP servers, resources, prompts, and project trust")
+        line.includes("manage MCP servers and their logins")
       );
       expect(mcpRow).toBeDefined();
       expect(mcpRow!.indexOf("Extensions")).toBe(metadataColumn);
@@ -1281,7 +1942,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(modelRow).toContain("choose what model and reasoning effort to use");
       expect(modelRow).not.toContain("Model");
       expect(mcpRow).toContain(
-        "manage local and remote MCP servers, resources, prompts, and project trust",
+        "manage MCP servers and their logins",
       );
       expect(mcpRow).not.toContain("Extensions");
 
@@ -1545,7 +2206,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendText("/help");
-      let grid = await waitForHelpMenu(session, 37);
+      let grid = await waitForHelpMenu(session, 44);
       let pane = grid.join("\n");
       expect(pane).toContain("𝒇x");
       expect(pane).toContain("Run /help for commands");
@@ -1561,7 +2222,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForHelpMenu(session, 5);
       expect(grid.join("\n")).toContain("[General]");
       await session.sendKeys("BTab");
-      grid = await waitForHelpMenu(session, 37);
+      grid = await waitForHelpMenu(session, 44);
       expect(grid.join("\n")).toContain("[All]");
 
       await session.sendLiteralText("clipboard");
@@ -1572,11 +2233,11 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("/clear");
 
       await session.sendKeys("C-u");
-      await waitForHelpMenu(session, 37);
+      await waitForHelpMenu(session, 44);
       await session.sendKeys("Down");
       await session.sendKeys("Enter");
       pane = await session.waitForPane(
-        (current) => hasEmptyComposer(current) && !current.includes("Commands 37"),
+        (current) => hasEmptyComposer(current) && !current.includes("Commands 44"),
         5_000,
       );
       expect(composerContains(pane, "/clear")).toBe(false);
@@ -1585,7 +2246,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 37);
+      await waitForHelpMenu(session, 44);
       await session.sendLiteralText("additional directories");
       await waitForHelpMenu(session, 1);
       await session.sendKeys("Enter");
@@ -1602,7 +2263,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       await session.sendKeys("C-u");
       await session.sendText("/help");
-      await waitForHelpMenu(session, 37);
+      await waitForHelpMenu(session, 44);
       await session.sendLiteralText("no command can match this query");
       await session.waitForText("No commands found.", 5_000);
       await session.sendKeys("Escape");
@@ -1631,7 +2292,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       writeFileSync(
         settingsPath,
         `${JSON.stringify({
-          statusLine: { workspace: false },
+          status_line: { workspace: false },
         })}\n`,
       );
 
@@ -1758,7 +2419,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       writeFileSync(
         settingsPath,
         `${JSON.stringify({
-          statusLine: { sandbox: false, context: false, workspace: false },
+          status_line: { sandbox: false, context: false, workspace: false },
         })}\n`,
       );
 
@@ -1796,7 +2457,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Right");
       grid = await waitForStatuslineMenu(session, "Context");
       pane = grid.join("\n");
-      expect(pane).not.toContain("saved to user settings");
+      expect(pane).not.toContain("saved to global settings");
       expect(pane).not.toMatch(/[*✓!✗⊘i] statusline:/);
       await waitForStatuslineValue(settingsPath, "session", true);
 
@@ -1804,7 +2465,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendKeys("Right");
       grid = await waitForStatuslineMenu(session, "Workspace");
       pane = grid.join("\n");
-      expect(pane).not.toContain("saved to user settings");
+      expect(pane).not.toContain("saved to global settings");
       await waitForStatuslineValue(settingsPath, "workspace", true);
 
       await session.sendKeys("Escape");
@@ -2180,7 +2841,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
 
       await session.sendText("/help");
-      grid = await waitForHelpMenu(session, 37);
+      grid = await waitForHelpMenu(session, 44);
       expect(grid.join("\n")).toContain("Run /help for commands");
       expect(alternateCount("\x1b[?1049h")).toBe(entersBeforeSkills);
       expect(alternateCount("\x1b[?1049l")).toBe(leavesBeforeSkills);
@@ -2320,7 +2981,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
             max_tokens: 64_000,
           },
           {
-            id: "google/gemini-3-pro",
+            id: "google/gemini-3-flash",
             type: "language",
             released: 200,
             tags: ["tool-use", "vision"],
@@ -2343,7 +3004,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           VERCEL_OIDC_TOKEN: undefined,
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: currentModel,
           FX_AUTO_UPGRADE: "0",
           FX_RECORD: fixture.tapePath,
@@ -2400,7 +3061,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane).not.toContain("xAI");
       expect(pane).not.toContain("Z.AI");
       expect(pane).toContain(currentModel);
-      expect(pane).toContain("1M context · 32K output · Fast");
+      expect(pane).toContain("1M context   32K output   Fast mode");
       expect(pane).toContain("Note: Gateway catalog is authenticated with an API key");
       const headerRow = grid.findIndex((line) => line.includes("Models 4"));
       const firstModelRow = grid.findIndex((line) => line.includes("openai/gpt-5.4"));
@@ -2410,12 +3071,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       const currentRow = grid[firstModelRow + 1]!;
       const openaiRow = grid[firstModelRow]!;
-      const currentFactsColumn = currentRow.indexOf("1M context");
-      const openaiFactsColumn = openaiRow.indexOf("400K context");
+      const currentFactsColumn = currentRow.indexOf(" context");
+      const openaiFactsColumn = openaiRow.indexOf(" context");
       const currentNameEnd = currentRow.indexOf(currentModel) + currentModel.length;
       expect(firstModelRow).toBe(headerRow + 2);
       expect(statusRow).toBe(lastModelRow + 2);
-      expect(currentFactsColumn - currentNameEnd).toBe(2);
+      expect(openaiRow.indexOf("400K context") - currentNameEnd).toBe(3);
       expect(openaiFactsColumn).toBe(currentFactsColumn);
       expect(pane).not.toContain("Authenticated model catalog loaded.");
       expect(pane).not.toContain("Current");
@@ -2437,7 +3098,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       grid = await waitForModelsMenu(session, 1);
       pane = grid.join("\n");
       expect(composerContains(pane, "gemini")).toBe(true);
-      expect(pane).toContain("google/gemini-3-pro");
+      expect(pane).toContain("google/gemini-3-flash");
       expect(pane).not.toContain("openai/gpt-5.4");
 
       await session.sendKeys("C-[");
@@ -2519,7 +3180,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           VERCEL_OIDC_TOKEN: undefined,
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: currentModel,
           FX_AUTO_UPGRADE: "0",
         },
@@ -2546,15 +3207,12 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         (current) => composerContains(current, "hello draft") && !current.includes("tab provider"),
         5_000,
       );
-      // The cursor is restored with the text: typing lands mid-draft.
       await session.sendLiteralText("X");
       await session.waitForPane(
         (current) => composerContains(current, "hello drXaft"),
         5_000,
       );
 
-      // A model without effort or Fast options applies on Enter and returns
-      // the draft.
       await session.sendKeys("C-p");
       await waitForModelsMenu(session, 2);
       await session.sendLiteralText("plain");
@@ -2571,13 +3229,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       const settings = JSON.parse(readFileSync(fixture.settingsPath, "utf8")) as { models?: { gateway?: string } };
       expect(settings.models?.gateway).toBe(selectedModel);
 
-      // A model with effort and Fast options continues into the same inline
-      // stages /model offers, and the draft returns once the model applies.
       await session.sendKeys("C-p");
       await waitForModelsMenu(session, 2);
       await session.sendLiteralText("staged");
-      // The transcript already names the plain model; only its catalog row
-      // must be filtered out.
       await session.waitForPane(
         (current) =>
           current.includes(currentModel) &&
@@ -2615,10 +3269,66 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
 
-      // The restored cursor sits mid-draft; clear the whole line before /quit.
       await session.sendKeys("C-e");
       await session.sendKeys("C-u");
       await session.waitForPane(hasEmptyComposer, 5_000);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "model picker revalidates the catalog so a model released mid-session appears without a restart",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const currentModel = "acme/original-model";
+      const releasedModel = "acme/released-model";
+      const catalog = [
+        { id: currentModel, type: "language", released: 100, tags: ["tool-use"] },
+        { id: "acme/second-model", type: "language", released: 90, tags: ["tool-use"] },
+      ];
+      gateway = startFakeGateway([], { models: () => catalog });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-models-refresh-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: currentModel,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+      const closePicker = async () => {
+        await session!.sendKeys("Escape");
+        await session!.waitForPane((current) => !current.includes("tab provider"), 5_000);
+      };
+
+      await session.sendKeys("C-p");
+      await waitForModelsMenu(session, 2);
+      await closePicker();
+      await Bun.sleep(5_500);
+      const requestsAfterStartup = gateway.modelRequests.length;
+
+      catalog.unshift({ id: releasedModel, type: "language", released: 200, tags: ["tool-use"] });
+      await session.sendKeys("C-p");
+      const grid = await waitForModelsMenu(session, 3);
+      expect(grid.join("\n")).toContain(releasedModel);
+      expect(gateway.modelRequests.length).toBe(requestsAfterStartup + 1);
+
+      await closePicker();
+      await session.sendKeys("C-p");
+      await waitForModelsMenu(session, 3);
+      expect(gateway.modelRequests.length).toBe(requestsAfterStartup + 1);
+
+      await closePicker();
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
@@ -2653,7 +3363,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           VERCEL_OIDC_TOKEN: undefined,
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: modelIds[0],
           FX_AUTO_UPGRADE: "0",
         },
@@ -2675,6 +3385,93 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(new Set(rows).size).toBe(modelIds.length);
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "model picker leaves out a fast variant that Fast mode on a listed model runs",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const baseModel = "anthropic/claude-opus-5";
+      const foldedModel = `${baseModel}-fast`;
+      const plainModel = "provider/plain";
+      const keptModel = `${plainModel}-fast`;
+      gateway = startFakeGateway([], {
+        models: [
+          {
+            id: baseModel,
+            type: "language",
+            released: 400,
+            tags: ["tool-use"],
+            fast_options: [{ type: "toggle" }],
+            context_window: 1_000_000,
+          },
+          {
+            id: foldedModel,
+            type: "language",
+            released: 400,
+            tags: ["tool-use"],
+            context_window: 1_000_000,
+            fast_variant_of: baseModel,
+          },
+          {
+            id: plainModel,
+            type: "language",
+            released: 200,
+            tags: ["tool-use"],
+            context_window: 128_000,
+          },
+          {
+            id: keptModel,
+            type: "language",
+            released: 200,
+            tags: ["tool-use"],
+            context_window: 128_000,
+            fast_variant_of: plainModel,
+          },
+        ],
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-model-picker-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: plainModel,
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendText("/model");
+      const grid = await waitForModelsMenu(session, 3);
+      const rows = grid.filter((line) => line.includes(" context"));
+      expect(rows.map((line) => line.trim().split(/\s+/)[0])).toEqual([baseModel, plainModel, keptModel]);
+      expect(rows[0]).toContain("Fast mode");
+      expect(rows[2]).toMatch(/\bFast$/);
+      await session.sendKeys("Escape");
+      await session.waitForPane(
+        (current) => hasEmptyComposer(current) && !current.includes("tab provider"),
+        5_000,
+      );
+
+      await session.sendLiteralText(`/model ${foldedModel}`);
+      await session.sendKeys("Enter");
+      await session.waitForText(`* Switched to ${foldedModel}`, 5_000);
+      expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).models.gateway).toBe(foldedModel);
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
     },
     TEST_TIMEOUT,
   );
@@ -2704,7 +3501,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
           VERCEL_OIDC_TOKEN: undefined,
           FX_GATEWAY_BASE_URL: gateway.baseUrl,
           FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-          FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
           FX_MODEL: "openai/gpt-4o",
           FX_AUTO_UPGRADE: "0",
         },
@@ -2726,6 +3523,80 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(pane.split("\n").find((line) => line.startsWith("auto · "))).toBe("auto · deepseek-v4-pro-0813");
       expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).models.gateway).toBe(selectedModel);
       expect(await session.paneTitle()).toBe(runningBinaryTitle(fixture.workspace));
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "model completion lists newer model versions first",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const catalog: Array<[string, number]> = [
+        ["openai/gpt-5.6-sol", 100],
+        ["openai/gpt-5.6-sol-fast", 100],
+        ["openai/gpt-6-sol", 200],
+        ["openai/gpt-6-sol-fast", 200],
+        ["openai/gpt-6.1-sol", 300],
+        ["openai/gpt-6.1-sol-fast", 300],
+        ["openai/gpt-6.1-terra", 400],
+        ["openai/gpt-6.1-terra-fast", 400],
+      ];
+      gateway = startFakeGateway([], {
+        models: catalog.map(([id, released]) => ({
+          id,
+          type: "language",
+          released,
+          tags: ["tool-use"],
+          context_window: 400_000,
+        })),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "fake-model-order-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_MODEL: "openai/gpt-6.1-terra",
+          FX_AUTO_UPGRADE: "0",
+        },
+        width: 120,
+        height: 32,
+      });
+      await session.waitForComposer(10_000);
+
+      const solRows = (pane: string) =>
+        pane
+          .split("\n")
+          .filter((line) => !isComposerLine(line))
+          .map((line) => line.trim().split(/\s+/)[0] ?? "")
+          .filter((id) => /^openai\/gpt-[\d.]+-sol/.test(id));
+
+      await session.sendLiteralText("/model sol");
+      const pane = await session.waitForPane((current) => solRows(current).length === 6, 10_000);
+      expect(solRows(pane)).toEqual([
+        "openai/gpt-6.1-sol",
+        "openai/gpt-6.1-sol-fast",
+        "openai/gpt-6-sol",
+        "openai/gpt-6-sol-fast",
+        "openai/gpt-5.6-sol",
+        "openai/gpt-5.6-sol-fast",
+      ]);
+
+      await session.sendKeys("C-u");
+      await session.waitForPane(
+        (current) => hasEmptyComposer(current) && solRows(current).length === 0,
+        5_000,
+      );
       expect(session.isAlive()).toBe(true);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
 
@@ -2776,7 +3647,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
             VERCEL_OIDC_TOKEN: undefined,
             FX_GATEWAY_BASE_URL: gateway.baseUrl,
             FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-            FX_E2E_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
             FX_MODEL: currentModel,
             FX_AUTO_UPGRADE: "0",
           },
@@ -2827,6 +3698,936 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       } finally {
         held.dispose();
       }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a team without Token Pass sees nothing about Token Pass and keeps the built-in default and Fast mode",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-no-token-pass-key";
+      const tracePath = join(fixture.home, "trace.log");
+      gateway = startFakeGateway([fakeGatewayFinalText("PLAIN_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: tokenPassCredits(() => false),
+        titleResponses: [fakeGatewayFinalText("Plain title")],
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await waitForTokenPassAnswer(tracePath, "no_pass");
+      expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("no_pass");
+
+      await session.sendText("Hello.");
+      await session.waitForReplyAndTurnEnd("PLAIN_REPLY", 10_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["google/gemini-4-neon"]);
+
+      await session.sendKeys("C-p");
+      const menu = await waitForModelsMenu(session, 4);
+      const row = (model: string) => menu.find((line) => !isComposerLine(line) && line.includes(model)) ?? "";
+      expect(menu.join("\n")).not.toContain("Token Pass");
+      expect(menu.join("\n")).not.toContain("All Models");
+      expect(row("zai/glm-5.3")).toContain("200K context   Fast mode");
+      expect(row("deepseek/deepseek-v4.1-flash")).toContain("128K context   Fast mode");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+
+      await session.sendKeys("C-p");
+      await waitForModelsMenu(session, 4);
+      await session.sendLiteralText("glm");
+      await session.waitForPane((pane) => pane.split("\n").some((line) => !isComposerLine(line) && line.includes("zai/glm-5.3")), 5_000);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => composerContains(pane, "/model zai/glm-5.3") && pane.includes("high"), 5_000);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => pane.includes("normal") && pane.includes("fast"), 5_000);
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to zai/glm-5.3 (effort: default, speed: fast)", 5_000);
+
+      const scrollback = await session.captureFullScrollback();
+      expect(scrollback).not.toContain("Token Pass");
+      expect(gateway.titleRequests.map(chatModelOf)).toEqual(["openai/gpt-5.6-luna"]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a team with Token Pass starts on the Token Pass default, sees its models first without Fast mode, and stays on Token Pass credit",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-token-pass-picker-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const fastWarning = "Fast mode bills AI Gateway credits, not Token Pass. Run /fast off to use Token Pass credit.";
+      let denied = false;
+      gateway = startFakeGateway([
+        fakeGatewayFinalText("TOKEN_PASS_REPLY"),
+        () => {
+          denied = true;
+          return Response.json(
+            { error: { message: "This request requires an active Vercel Token Pass.", type: "no_providers_available" } },
+            { status: 403 },
+          );
+        },
+      ], {
+        models: markedPickerModels(() => !denied),
+        usage: tokenPassCredits(() => true),
+        titleResponses: [fakeGatewayFinalText("Token Pass title")],
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendText("Use Token Pass.");
+      await session.waitForReplyAndTurnEnd("TOKEN_PASS_REPLY", 10_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+      const titleDeadline = Date.now() + 5_000;
+      while (gateway.titleRequests.length === 0 && Date.now() < titleDeadline) await Bun.sleep(50);
+      expect(gateway.titleRequests.map(chatModelOf)).toEqual(["openai/gpt-5.6-luna"]);
+      expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("has_pass");
+      expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).models).toBeUndefined();
+
+      await session.sendKeys("C-p");
+      const menu = await waitForModelsMenu(session, 4);
+      const row = (model: string) => menu.find((line) => !isComposerLine(line) && line.includes(model)) ?? "";
+      expect(menu.some((line) => /^\s*Token Pass\s+2\s*$/.test(line))).toBe(true);
+      expect(menu.some((line) => /^\s*All Models\s+2\s*$/.test(line))).toBe(true);
+      expect(row("zai/glm-5.3")).toContain("200K context");
+      expect(row("zai/glm-5.3")).not.toContain("Fast");
+      expect(row("deepseek/deepseek-v4.1-flash")).not.toContain("Fast");
+      expect(row("provider/fast-model")).toContain("128K context   Fast mode");
+      expect(row("zai/glm-5.3").indexOf(" context")).toBe(row("provider/plain-model").indexOf(" context"));
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+
+      await session.sendKeys("C-p");
+      await waitForModelsMenu(session, 4);
+      await session.sendLiteralText("glm");
+      await session.waitForPane((pane) => pane.split("\n").some((line) => !isComposerLine(line) && line.includes("zai/glm-5.3")), 5_000);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => composerContains(pane, "/model zai/glm-5.3") && pane.includes("high"), 5_000);
+      await session.sendKeys("Enter");
+      await session.waitForText("Switched to zai/glm-5.3 (effort: default, speed: normal)", 5_000);
+      expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).fast_mode).toBe(false);
+
+      await session.sendText("/fast on");
+      await session.waitForText(fastWarning, 5_000);
+      await session.sendText("/fast off");
+      const fastDeadline = Date.now() + 5_000;
+      while (JSON.parse(readFileSync(fixture.settingsPath, "utf8")).fast_mode !== false && Date.now() < fastDeadline) await Bun.sleep(50);
+
+      await session.sendText("Use Token Pass again.");
+      await session.waitForText("requires an active Vercel Token Pass", 10_000);
+      await session.waitForText("press Esc", 5_000);
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("press Esc"), 5_000);
+      await session.sendKeys("C-u");
+      await session.sendKeys("C-p");
+      const plain = await waitForModelsMenu(session, 4);
+      expect(plain.join("\n")).not.toContain("All Models");
+      expect(plain.find((line) => !isComposerLine(line) && !line.includes("Token Pass is active") && line.includes("deepseek/deepseek-v4.1-flash"))).toContain("Fast mode");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+
+      expect(gateway.requests).toHaveLength(2);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a saved Token Pass answer starts the session on the Token Pass default at once, and a new check replaces it",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-saved-token-pass-key";
+      const tracePath = join(fixture.home, "trace.log");
+      writeFileSync(
+        join(fixture.home, ".fx", "token-pass.json"),
+        JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: "has_pass" } }),
+      );
+      let creditsAnsweredAt = 0;
+      const creditsHeld = creditsGate();
+      const reply = tokenPassCredits(() => false, creditsHeld.wait);
+      gateway = startFakeGateway([fakeGatewayFinalText("SAVED_REPLY"), fakeGatewayFinalText("AFTER_CHECK_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: (url) => {
+          const answer = reply(url);
+          return answer instanceof Promise ? answer.then((response) => { creditsAnsweredAt = Date.now(); return response; }) : answer;
+        },
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendText("Use the saved answer.");
+      await session.waitForReplyAndTurnEnd("SAVED_REPLY", 10_000);
+      expect(creditsAnsweredAt).toBe(0);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+      creditsHeld.open();
+
+      await waitForTokenPassAnswer(tracePath, "no_pass");
+      expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("no_pass");
+      await session.sendKeys("C-p");
+      const menu = await waitForModelsMenu(session, 4);
+      expect(menu.join("\n")).not.toContain("All Models");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      await session.sendText("Keep going.");
+      await session.waitForReplyAndTurnEnd("AFTER_CHECK_REPLY", 10_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4.1-flash"]);
+      expect(await session.captureFullScrollback()).not.toContain("Token Pass is active");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a saved Token Pass answer the check says has ended moves the session back without saying Token Pass is active",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-ended-token-pass-key";
+      const tracePath = join(fixture.home, "trace.log");
+      writeFileSync(
+        join(fixture.home, ".fx", "token-pass.json"),
+        JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: "has_pass" } }),
+      );
+      const creditsHeld = creditsGate();
+      gateway = startFakeGateway([fakeGatewayFinalText("ENDED_PASS_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: tokenPassCredits(() => false, creditsHeld.wait),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      creditsHeld.open();
+
+      await waitForTokenPassAnswer(tracePath, "no_pass");
+      await session.waitForPane((pane) => pane.includes("gemini-4-neon"), 10_000);
+      await session.sendText("Use the built-in default.");
+      await session.waitForReplyAndTurnEnd("ENDED_PASS_REPLY", 10_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["google/gemini-4-neon"]);
+      expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("no_pass");
+      expect(await session.captureFullScrollback()).not.toContain("Token Pass is active");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a saved Token Pass answer the check confirms says Token Pass is active once",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-confirmed-token-pass-key";
+      const tracePath = join(fixture.home, "trace.log");
+      writeFileSync(
+        join(fixture.home, ".fx", "token-pass.json"),
+        JSON.stringify({ teams: { [tokenPassIdentity(apiKey)]: "has_pass" } }),
+      );
+      const creditsHeld = creditsGate();
+      gateway = startFakeGateway([fakeGatewayFinalText("CONFIRMED_PASS_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: tokenPassCredits(() => true, creditsHeld.wait),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      creditsHeld.open();
+
+      const notice = "Token Pass is active, so fx uses deepseek/deepseek-v4.1-flash. Change it with /model.";
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      await session.waitForText(notice, 10_000);
+      await session.sendText("Use the Token Pass default.");
+      await session.waitForReplyAndTurnEnd("CONFIRMED_PASS_REPLY", 10_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+      expect((await session.captureFullScrollback()).split(notice).length - 1).toBe(1);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "without a saved answer the first prompt waits at most two seconds for the Token Pass check",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-slow-token-pass-key";
+      const tracePath = join(fixture.home, "trace.log");
+      let chatRequestAt = 0;
+      let creditsRequestedAt = 0;
+      const creditsHeld = creditsGate();
+      gateway = startFakeGateway([
+        () => {
+          chatRequestAt = Date.now();
+          creditsHeld.open();
+          return fakeGatewayFinalText("UNWAITED_REPLY");
+        },
+      ], {
+        models: tokenPassPickerModels,
+        usage: tokenPassCredits(() => true, creditsHeld.wait, () => { creditsRequestedAt = Date.now(); }),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await session.sendText("Do not wait long.");
+      await session.waitForReplyAndTurnEnd("UNWAITED_REPLY", 10_000);
+      expect(creditsRequestedAt).toBeGreaterThan(0);
+      expect(chatRequestAt - creditsRequestedAt).toBeGreaterThanOrEqual(1_500);
+      expect(chatRequestAt - creditsRequestedAt).toBeLessThan(4_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["google/gemini-4-neon"]);
+      expect(readFileSync(tracePath, "utf8")).toContain("first prompt sent before the check answered");
+
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+      expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("has_pass");
+      await session.sendKeys("C-p");
+      const menu = await waitForModelsMenu(session, 4);
+      expect(menu.join("\n")).not.toContain("All Models");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/launch lists agent profiles under FX_HOME and creates none under HOME",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-agents-")));
+      workDirs.push(root);
+      const home = join(root, "hq");
+      const fxHome = join(root, "fx-profile");
+      const workspace = join(root, "workspace");
+      const stderrPath = join(root, "stderr.log");
+      const profileDir = join(fxHome, "agents", "fxhome-reviewer");
+      mkdirSync(home, { recursive: true });
+      mkdirSync(profileDir, { recursive: true });
+      mkdirSync(workspace, { recursive: true });
+      writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Reviews under FX_HOME" }));
+      writeFileSync(stderrPath, "");
+      gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("UNUSED"));
+
+      session = await TmuxSession.create({
+        cwd: workspace,
+        stderrPath,
+        env: {
+          HOME: home,
+          FX_HOME: fxHome,
+          AI_GATEWAY_API_KEY: "fxhome-agents-key",
+          VERCEL_OIDC_TOKEN: undefined,
+          FX_PROVIDER: "gateway",
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_AUTO_UPGRADE: "0",
+          FX_PERMISSION_MODE: "auto",
+        },
+        width: 120,
+        height: 32,
+      });
+      const s = session;
+      await s.waitForComposer(10_000);
+      await s.sendLiteralText("/launch ");
+      await s.waitForText("fxhome-reviewer", 5_000);
+      await clearRenameComposer(s);
+      await s.sendText("/quit");
+      expect(await s.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+
+      expect(existsSync(join(home, ".fx", "agents"))).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "with a model chosen by flag, env, settings, or launch profile, the first TUI prompt does not wait for a slow credits check",
+    async () => {
+      for (const mode of ["cli_flag", "env", "settings", "profile", "default"] as const) {
+        const fixture = createModelsMenuFixture();
+        const apiKey = `fake-chosen-model-${mode}-key`;
+        const tracePath = join(fixture.home, "trace.log");
+        let creditsResponded = false;
+        let creditsRespondedAtFirstRequest: boolean | null = null;
+        const credits = creditsGate();
+        let resolveCreditsSeen: (() => void) | null = null;
+        const creditsSeen = new Promise<void>((resolve) => {
+          resolveCreditsSeen = resolve;
+        });
+        const releaseCredits = credits.open;
+        if (mode === "settings") {
+          writeFileSync(fixture.settingsPath, JSON.stringify({ model: "provider/fast-model" }));
+        } else if (mode === "profile") {
+          const profileDir = join(fixture.home, ".fx", "agents", "custom");
+          mkdirSync(profileDir, { recursive: true });
+          writeFileSync(
+            join(profileDir, "profile.json"),
+            JSON.stringify({ description: "Uses the plain model", model: "provider/plain-model" }),
+          );
+        }
+        gateway = startFakeGateway([
+          () => {
+            if (creditsRespondedAtFirstRequest === null) creditsRespondedAtFirstRequest = creditsResponded;
+            releaseCredits();
+            return fakeGatewayFinalText(`CHOICE_${mode.toUpperCase()}`);
+          },
+        ], {
+          models: tokenPassPickerModels,
+          usage: (url) => {
+            if (url.pathname !== "/coding-agent/v1/credits") return null;
+            resolveCreditsSeen?.();
+            resolveCreditsSeen = null;
+            return credits.wait.then(() => {
+              creditsResponded = true;
+              return Response.json({
+                balance: "12.50",
+                total_used: "1.25",
+                token_pass: { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" },
+              });
+            });
+          },
+        });
+        try {
+          const env = tokenPassEnv(fixture, gateway, apiKey, tracePath);
+          if (mode === "env") (env as Record<string, string | undefined>).FX_MODEL = "provider/plain-model";
+          const cmd = mode === "cli_flag"
+            ? `${shellQuote(FX_BIN)} --model provider/plain-model`
+            : mode === "profile"
+              ? `${shellQuote(FX_BIN)} --profile custom`
+              : shellQuote(FX_BIN);
+          session = await TmuxSession.create({
+            cmd,
+            cwd: fixture.workspace,
+            stderrPath: fixture.stderrPath,
+            env,
+            width: 160,
+            height: 40,
+            startupWaitMs: 0,
+          });
+          await session.waitForComposer(10_000);
+          await creditsSeen;
+          await session.sendText("Go now.");
+          if (mode === "default") {
+            releaseCredits();
+          }
+          await session.waitForReplyAndTurnEnd(`CHOICE_${mode.toUpperCase()}`, 10_000);
+
+          if (mode === "default") {
+            expect(creditsRespondedAtFirstRequest).toBe(true);
+            expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+          } else {
+            expect(creditsRespondedAtFirstRequest, `mode=${mode}`).toBe(false);
+            expect(readFileSync(tracePath, "utf8"), `mode=${mode}`).not.toContain(
+              "first prompt sent before the check answered",
+            );
+            expect(gateway.requests.map(chatModelOf)).toEqual([
+              mode === "settings" ? "provider/fast-model" : "provider/plain-model",
+            ]);
+          }
+          expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+          await session.sendText("/quit");
+          expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+          session = null;
+        } finally {
+          releaseCredits();
+          await session?.kill();
+          session = null;
+          gateway?.stop();
+          gateway = undefined;
+        }
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a model picked while the Token Pass check runs keeps its place when the check answers",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-pick-during-check-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const picked = "deepseek/deepseek-v4.1-flash";
+      const creditsHeld = creditsGate();
+      gateway = startFakeGateway([fakeGatewayFinalText("PICKED_REPLY")], {
+        models: tokenPassPickerModels,
+        usage: tokenPassCredits(() => false, creditsHeld.wait),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+
+      await session.sendKeys("C-p");
+      await waitForModelsMenu(session, 4);
+      await session.sendLiteralText("deepseek");
+      await session.waitForPane((pane) => pane.split("\n").some((line) => !isComposerLine(line) && line.includes(picked)), 5_000);
+      await session.sendKeys("Enter");
+      await session.waitForPane((pane) => composerContains(pane, `/model ${picked}`) && pane.includes("normal") && pane.includes("fast"), 5_000);
+      await session.sendKeys("Enter");
+      await session.waitForText(`Switched to ${picked}`, 5_000);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("check answered");
+      creditsHeld.open();
+
+      await waitForTokenPassAnswer(tracePath, "no_pass");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("start model settled reason=model_choice");
+      expect(trace).not.toContain("start model=");
+      await session.sendText("Use the picked model.");
+      await session.waitForReplyAndTurnEnd("PICKED_REPLY", 10_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual([picked]);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "the catalog's Token Pass marks decide the Token Pass group",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-catalog-marks-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const paid = ["zai/glm-5.3", "provider/plain-model"];
+      gateway = startFakeGateway([], {
+        models: tokenPassPickerModels.map((model) => paid.includes(model.id) ? { ...model, token_pass: true } : model),
+        usage: tokenPassCredits(() => true),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_MODEL: "provider/fast-model" },
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+
+      await session.sendKeys("C-p");
+      const menu = await waitForModelsMenu(session, 4);
+      const index = (model: string) => menu.findIndex((line) => !isComposerLine(line) && line.split(/\s+/).includes(model));
+      const tokenPassHeading = menu.findIndex((line) => /^\s*Token Pass\s+2\s*$/.test(line));
+      const allModelsHeading = menu.findIndex((line) => /^\s*All Models\s+2\s*$/.test(line));
+      expect(tokenPassHeading).toBeGreaterThanOrEqual(0);
+      expect(allModelsHeading).toBeGreaterThan(tokenPassHeading);
+      for (const model of paid) {
+        expect(index(model)).toBeGreaterThan(tokenPassHeading);
+        expect(index(model)).toBeLessThan(allModelsHeading);
+      }
+      expect(index("deepseek/deepseek-v4.1-flash")).toBeGreaterThan(allModelsHeading);
+      expect(menu[index("deepseek/deepseek-v4.1-flash")]).toContain("Fast mode");
+      expect(menu[index("zai/glm-5.3")]).not.toContain("Fast");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a catalog with Token Pass marks tells fx the team has Token Pass when the credits check fails",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-catalog-only-key";
+      const tracePath = join(fixture.home, "trace.log");
+      gateway = startFakeGateway([fakeGatewayFinalText("CATALOG_PASS_REPLY")], {
+        models: markedPickerModels(),
+        usage: (url) => url.pathname === "/coding-agent/v1/credits"
+          ? new Response("unavailable", { status: 503 })
+          : null,
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: tokenPassEnv(fixture, gateway, apiKey, tracePath),
+        width: 160,
+        height: 40,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      const savedDeadline = Date.now() + 10_000;
+      while (savedTokenPassAnswer(fixture.home, apiKey) !== "has_pass" && Date.now() < savedDeadline) await Bun.sleep(50);
+      expect(savedTokenPassAnswer(fixture.home, apiKey)).toBe("has_pass");
+
+      await session.sendText("Use the catalog's answer.");
+      await session.waitForReplyAndTurnEnd("CATALOG_PASS_REPLY", 10_000);
+      expect(gateway.requests.map(chatModelOf)).toEqual(["deepseek/deepseek-v4.1-flash"]);
+      expect(readFileSync(tracePath, "utf8")).not.toContain("first prompt sent before the check answered");
+      await session.sendKeys("C-p");
+      const menu = await waitForModelsMenu(session, 4);
+      expect(menu.some((line) => /^\s*Token Pass\s+2\s*$/.test(line))).toBe(true);
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "/credits shows the Token Pass balance, and a reply without Token Pass drops its headings",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const apiKey = "fake-token-pass-credits-key";
+      const tracePath = join(fixture.home, "trace.log");
+      const tokenPassModel = "zai/glm-5.3-flash";
+      let creditsReplies = 0;
+      gateway = startFakeGateway([], {
+        models: () => [
+          { id: "provider/plain-model", type: "language", released: 200, tags: ["tool-use"] },
+          { id: tokenPassModel, type: "language", released: 100, tags: ["tool-use"], context_window: 1_000_000, ...(creditsReplies <= 2 ? { token_pass: true } : {}) },
+        ],
+        usage: tokenPassCredits(() => creditsReplies <= 2, undefined, () => { creditsReplies += 1; }),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: { ...tokenPassEnv(fixture, gateway, apiKey, tracePath), FX_MODEL: "provider/plain-model" },
+        width: 140,
+        height: 32,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+
+      await session.sendText("/credits");
+      await session.waitForText("token_pass_remaining=79.92906", 10_000);
+      await session.waitForText("token_pass_resets_at=2026-12-05T08:00:00.000Z", 5_000);
+
+      await session.sendKeys("C-p");
+      const menu = await waitForModelsMenu(session, 2);
+      const rows = menu.filter((line) => !isComposerLine(line) && (line.includes(tokenPassModel) || line.includes("provider/plain-model")));
+      expect(rows).toHaveLength(2);
+      expect(rows[0]).toContain(tokenPassModel);
+      expect(rows[1]).toContain("provider/plain-model");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+
+      await session.sendText("/credits");
+      await session.waitForPane(() => creditsReplies === 3, 10_000);
+      await session.waitForPane((pane) => (pane.match(/balance=12\.50/g) ?? []).length >= 2, 10_000);
+      await session.sendKeys("C-p");
+      const plain = await waitForModelsMenu(session, 2);
+      expect(plain.join("\n")).not.toContain("Token Pass");
+      expect(plain.join("\n")).not.toContain("All Models");
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      expect(gateway.requests).toHaveLength(0);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  for (const chosen of [null, "provider/plain-model"] as const) {
+    test(
+      chosen === null
+        ? "a team with Token Pass and no chosen model starts on the Token Pass default model"
+        : "a chosen model stays when the team has Token Pass",
+      async () => {
+        const fixture = createModelsMenuFixture();
+        const tokenPassDefault = "deepseek/deepseek-v4.1-flash";
+        let creditsReplies = 0;
+        gateway = startFakeGateway([], {
+          models: [
+            { id: "provider/plain-model", type: "language", released: 200, tags: ["tool-use"] },
+            { id: tokenPassDefault, type: "language", released: 100, tags: ["tool-use"], context_window: 1_000_000 },
+          ],
+          usage: (url) => {
+            if (url.pathname !== "/coding-agent/v1/credits") return null;
+            creditsReplies += 1;
+            return Response.json({
+              balance: "12.50",
+              total_used: "1.25",
+              token_pass: { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" },
+            });
+          },
+        });
+        session = await TmuxSession.create({
+          cwd: fixture.workspace,
+          stderrPath: fixture.stderrPath,
+          env: {
+            HOME: fixture.home,
+            AI_GATEWAY_API_KEY: "fake-token-pass-default-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+            FX_MODEL: chosen ?? undefined,
+            FX_AUTO_UPGRADE: "0",
+          },
+          width: 140,
+          height: 32,
+          startupWaitMs: 0,
+        });
+        await session.waitForComposer(10_000);
+
+        const notice = `Token Pass is active, so fx uses ${tokenPassDefault}. Change it with /model.`;
+        if (chosen === null) {
+          await session.waitForText(notice, 10_000);
+          await session.waitForPane((pane) => pane.includes("deepseek-v4.1-flash"), 5_000);
+          expect(creditsReplies).toBe(1);
+          const settingsPath = join(fixture.home, ".fx", "settings.json");
+          const saved = existsSync(settingsPath) ? readFileSync(settingsPath, "utf8") : "";
+          expect(saved).not.toContain(tokenPassDefault);
+        } else {
+          await session.waitForPane(() => savedTokenPassAnswers(fixture.home).includes("has_pass"), 10_000);
+          await session.waitForComposer(5_000);
+          expect(creditsReplies).toBe(1);
+          expect(await session.capturePane()).toContain("plain-model");
+          expect(await session.captureFullScrollback()).not.toContain(notice);
+        }
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+        await session.sendText("/quit");
+        expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+        session = null;
+      },
+      TEST_TIMEOUT,
+    );
+  }
+
+  test(
+    "a resumed session keeps its own model when the team has Token Pass",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const chosen = "provider/plain-model";
+      let creditsReplies = 0;
+      let hasTokenPass = false;
+      const usage = (url: URL) => {
+        if (url.pathname !== "/coding-agent/v1/credits") return null;
+        creditsReplies += 1;
+        return Response.json({
+          balance: "12.50",
+          total_used: "1.25",
+          token_pass: hasTokenPass ? { remaining: "79.92906", resets_at: "2026-12-05T08:00:00.000Z" } : null,
+        });
+      };
+      const models = [
+        { id: chosen, type: "language", released: 200, tags: ["tool-use"] },
+        { id: "deepseek/deepseek-v4.1-flash", type: "language", released: 100, tags: ["tool-use"], context_window: 1_000_000 },
+      ];
+      const env = {
+        HOME: fixture.home,
+        AI_GATEWAY_API_KEY: "fake-token-pass-resume-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+      };
+
+      gateway = startFakeGateway([fakeGatewayFinalText("RESUME_MODEL_REPLY")], { models, usage });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          ...env,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        },
+        width: 140,
+        height: 32,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await session.waitForPane(() => creditsReplies === 1, 10_000);
+      await session.sendText(`/model ${chosen}`);
+      await session.waitForText(`Switched to ${chosen}`, 10_000);
+      await session.sendText("remember this model");
+      await session.waitForReplyAndTurnEnd("RESUME_MODEL_REPLY", 15_000);
+      await session.waitForStableComposer();
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+      const sessionIds = savedSessionIds(fixture.home);
+      expect(sessionIds).toHaveLength(1);
+      gateway.stop();
+
+      writeFileSync(fixture.settingsPath, "{}\n");
+      hasTokenPass = true;
+      creditsReplies = 0;
+      gateway = startFakeGateway([], { models, usage });
+      session = await TmuxSession.create({
+        cmd: `${shellQuote(FX_BIN)} --resume ${sessionIds[0]}`,
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: {
+          ...env,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        },
+        width: 140,
+        height: 32,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await session.waitForPane((pane) => pane.includes("plain-model"), 5_000);
+      await session.waitForPane(() => savedTokenPassAnswers(fixture.home).includes("has_pass"), 10_000);
+      await session.waitForComposer(5_000);
+      expect(creditsReplies).toBe(1);
+      expect(await session.capturePane()).toContain("plain-model");
+      expect(await session.captureFullScrollback()).not.toContain("Token Pass is active");
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "model picker lines facts up in columns and drops whole columns on a narrow or short terminal",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      const models = [
+        { id: "moonshotai/kimi-k3", key: "kimi-k3", context: 1_000_000, output: 131_072, fast: true },
+        { id: "zai/glm-5.3-flash", key: "glm-5.3-flash", context: 1_000_000, output: 131_000, fast: false },
+        { id: "openai/gpt-6.1-terra", key: "gpt-6.1-terra", context: 1_050_000, output: 128_000, fast: true },
+        { id: "amazon/nova-pro", key: "nova-pro", context: 300_000, output: 8_192, fast: false },
+        { id: "anthropic/claude-opus-5.5-fast", key: "5.5-fast", context: 1_000_000, output: 128_000, fast: false },
+      ];
+      const tracePath = join(fixture.home, "trace.log");
+      gateway = startFakeGateway([], {
+        models: models.map((model, index) => ({
+          id: model.id,
+          type: "language",
+          released: 500 - index,
+          tags: ["tool-use"],
+          context_window: model.context,
+          max_tokens: model.output,
+          ...(model.fast ? { fast_options: [{ type: "toggle" }] } : {}),
+          ...(index < 2 ? { token_pass: true } : {}),
+        })),
+        usage: tokenPassCredits(() => true),
+      });
+      session = await TmuxSession.create({
+        cwd: fixture.workspace,
+        stderrPath: fixture.stderrPath,
+        env: { ...tokenPassEnv(fixture, gateway, "fake-model-columns-key", tracePath), FX_MODEL: "amazon/nova-pro" },
+        width: 120,
+        height: 32,
+        startupWaitMs: 0,
+      });
+      await session.waitForComposer(10_000);
+      await waitForTokenPassAnswer(tracePath, "has_pass");
+
+      const row = (lines: string[], key: string) => lines.find((line) => !isComposerLine(line) && line.includes(key)) ?? "";
+      const columnsOf = (lines: string[], label: string) => models.map((model) => row(lines, model.key).indexOf(label));
+      const expectOneColumn = (lines: string[], label: string) => {
+        const columns = columnsOf(lines, label);
+        expect(columns.every((column) => column > 0)).toBe(true);
+        expect(new Set(columns).size).toBe(1);
+      };
+
+      await session.sendKeys("C-p");
+      let menu = await waitForModelsMenu(session, 5);
+      expect(menu.some((line) => /^\s*Token Pass\s+2\s*$/.test(line))).toBe(true);
+      expect(menu.some((line) => /^\s*All Models\s+3\s*$/.test(line))).toBe(true);
+      expect(row(menu, "kimi-k3")).toContain("   1M context   128K output");
+      expect(row(menu, "kimi-k3")).not.toContain("Fast");
+      expect(row(menu, "kimi-k3")).not.toContain("Token Pass");
+      expect(row(menu, "gpt-6.1-terra")).toContain("1.05M context   128K output   Fast mode");
+      expect(row(menu, "nova-pro")).toContain("300K context     8K output");
+      expect(row(menu, "5.5-fast")).toContain("1M context   128K output   Fast");
+      expectOneColumn(menu, " context");
+      expectOneColumn(menu, " output");
+      expect(new Set([row(menu, "gpt-6.1-terra").indexOf("Fast mode"), row(menu, "5.5-fast").indexOf("Fast", row(menu, "5.5-fast").indexOf(" output"))]).size).toBe(1);
+
+      await session.resizeWindow(56, 32);
+      await session.waitForPane((pane) => pane.includes("Models 5") && pane.includes(" output") && !pane.includes("Fast mode"), 5_000);
+      menu = await session.capturePaneGrid();
+      expectOneColumn(menu, " context");
+      expectOneColumn(menu, " output");
+      expect(menu.every((line) => line.length <= 56)).toBe(true);
+
+      await session.resizeWindow(44, 32);
+      await session.waitForPane((pane) => pane.includes("Models 5") && pane.includes(" context") && !pane.includes(" output"), 5_000);
+      menu = await session.capturePaneGrid();
+      expectOneColumn(menu, " context");
+
+      await session.resizeWindow(56, 12);
+      await session.waitForPane((pane) => pane.includes("Models 5") && pane.includes("glm-5.3-flash"), 5_000);
+      menu = await session.capturePaneGrid();
+      expect(menu.length).toBeLessThanOrEqual(12);
+      expect(menu.some((line) => line.includes("Token Pass"))).toBe(true);
+      expect(row(menu, "glm-5.3-flash")).not.toBe("");
+
+      await session.sendKeys("Escape");
+      await session.waitForPane((pane) => !pane.includes("tab provider"), 5_000);
+      expect(gateway.requests).toHaveLength(0);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
+      session = null;
     },
     TEST_TIMEOUT,
   );
@@ -2907,7 +4708,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(stream.cancelled).toBe(false);
 
       stream.release?.();
-      await session.waitForText("catalog stream completed", 10_000);
+      await session.waitForReplyAndTurnEnd("catalog stream completed", 10_000);
       expect(stream.cancelled).toBe(false);
       expect(gateway.requests).toHaveLength(1);
 
@@ -3021,7 +4822,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       expect(session.isAlive()).toBe(true);
 
       await session.sendKeys("C-[");
-      await session.waitForText("catalog approval completed", 10_000);
+      await session.waitForReplyAndTurnEnd("catalog approval completed", 10_000);
       expect(existsSync(target)).toBe(false);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
 
@@ -3134,7 +4935,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         expect(await session.capturePane()).not.toContain("Space details");
 
         await session.sendKeys("Enter");
-        await session.waitForText("raw variable prompt complete", 10_000);
+        await session.waitForReplyAndTurnEnd("raw variable prompt complete", 10_000);
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.requests[0]!.body).toContain("Explain echo $HOME please");
 
@@ -3176,7 +4977,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         expect(await session.capturePane()).not.toContain("Space details");
 
         await session.sendKeys("Enter");
-        await session.waitForText("mention space prompt complete", 10_000);
+        await session.waitForReplyAndTurnEnd("mention space prompt complete", 10_000);
         expect(gateway.requests).toHaveLength(1);
         expect(gateway.requests[0]!.body).toContain("$man now");
 
@@ -3216,13 +5017,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
         height: 36,
       });
 
-      const diagnosticSummary =
-        "skills: 1 discovery issue; some skills may be missing (ctrl+o to view)";
-      await session.waitForText(diagnosticSummary, 10_000);
       await session.waitForComposer(10_000);
-      expect(await session.captureFullScrollback()).not.toContain(
-        "skill discovery warning:",
-      );
       await session.sendKeys("C-o");
       await session.waitForText("skill discovery warning:", 5_000);
       const tracePathPattern = tracePath
@@ -3234,6 +5029,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       await session.sendKeys("C-o");
       await session.waitForComposer(5_000);
+      const inline = await session.captureFullScrollback();
+      expect(inline).not.toContain("skills:");
+      expect(inline).not.toContain("skill discovery warning:");
       const startupDiagnosticCount = fileMarkerCount(
         tracePath,
         fixture.malformedMarker,
@@ -3284,12 +5082,9 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       );
       expect(loadScrollback).not.toContain("1 tool call");
 
-      expect(
-        countOccurrences(
-          await session.captureFullScrollback(),
-          diagnosticSummary,
-        ),
-      ).toBe(1);
+      const finalScrollback = await session.captureFullScrollback();
+      expect(finalScrollback).not.toContain("discovery issue");
+      expect(finalScrollback).not.toContain("skill discovery warning:");
       expect(session.isAlive()).toBe(true);
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
@@ -3322,7 +5117,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.waitForComposer(10_000);
 
       await session.sendLiteralText("/");
-      await session.waitForText("Commands 37", 5_000);
+      await session.waitForText("Commands 44", 5_000);
 
       for (let i = 0; i < 5; i += 1) {
         await session.sendKeys("Down");
@@ -3394,7 +5189,7 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
 
       const grid = await session.capturePaneGrid();
       const pane = grid.join("\n");
-      expect(pane).toContain("Commands 1");
+      expect(pane).toContain("Commands 2");
       expect(pane).toContain("/model");
       expect(pane).toContain("…");
       expect(pane).not.toMatch(/\sModel\s*$/m);
@@ -3404,6 +5199,599 @@ describe.skipIf(SKIP)("tui: slash menu", () => {
       await session.sendText("/quit");
       expect(await session.waitForSessionEnd(TIMEOUT)).toBe(true);
       session = null;
+    },
+    TEST_TIMEOUT,
+  );
+});
+
+describe.skipIf(SKIP)("tui: custom shortcuts", () => {
+  const ACTIVE_MODEL = "private-team/active-model";
+  const TARGET_MODEL = "private-team/target-model";
+  const CTRL_2 = ["1b", "5b", "35", "30", "3b", "35", "75"];
+  const CTRL_O = ["0f"];
+  const CTRL_3 = ["1b", "5b", "35", "31", "3b", "35", "75"];
+  const ALT_M = ["1b", "6d"];
+  const TARGET_PRESET = { provider: "gateway", model: TARGET_MODEL, effort: "high", fast_mode: true };
+  const SHORTCUTS = {
+    "ctrl+2": TARGET_PRESET,
+    "alt+m": "/model",
+  };
+  function setterCommand(fixture: { home: string }, chord: string, value: string): string {
+    const profileDir = join(fixture.home, ".fx");
+    return `HOME=${shellQuote(fixture.home)} FX_HOME=${shellQuote(profileDir)} ${shellQuote(FX_BIN)} ` +
+      `config set shortcuts.${chord} ${shellQuote(value)} && printf 'SETTER_%s\\n' OK`;
+  }
+
+  const CATALOG = [
+    { id: ACTIVE_MODEL, type: "language", released: 200, tags: ["tool-use"], context_window: 128_000 },
+    {
+      id: TARGET_MODEL,
+      type: "language",
+      released: 100,
+      tags: ["reasoning", "tool-use"],
+      reasoning_options: [{ type: "effort", values: ["low", "high", "xhigh"] }],
+      fast_options: [{ type: "toggle" }],
+      context_window: 1_000_000,
+    },
+  ];
+
+  function writeProfile(settingsPath: string, extra: Record<string, unknown> = {}) {
+    writeFileSync(settingsPath, `${JSON.stringify({ session_titles: false, ...extra })}\n`);
+  }
+
+  async function openShell(
+    fixture: ReturnType<typeof createModelsMenuFixture>,
+    fake: ReturnType<typeof startDynamicFakeGateway>,
+    model = ACTIVE_MODEL,
+  ): Promise<TmuxSession> {
+    gateway = fake;
+    const shell = await TmuxSession.create({
+      cwd: fixture.workspace,
+      stderrPath: fixture.stderrPath,
+      env: {
+        HOME: fixture.home,
+        FX_HOME: join(fixture.home, ".fx"),
+        AI_GATEWAY_API_KEY: "custom-shortcut-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_PROVIDER: "gateway",
+        FX_MODEL: model,
+        FX_GATEWAY_BASE_URL: fake.baseUrl,
+        FX_GATEWAY_CHAT_URL: fake.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${fake.baseUrl}/coding-agent/v1/models`,
+        FX_AUTO_UPGRADE: "0",
+        FX_PERMISSION_MODE: "auto",
+      },
+      width: 120,
+      height: 32,
+    });
+    await shell.waitForComposer(10_000);
+    return shell;
+  }
+
+  const replySettled = (text: string) => (pane: string) =>
+    pane.includes(text) && turnSettled(pane) && hasEmptyComposer(pane);
+
+  test(
+    "custom shortcut saved by the config setter during a turn applies on the key press after that turn",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath);
+      const setCommand = setterCommand(fixture, "ctrl+2", JSON.stringify(TARGET_PRESET));
+      let replies = 0;
+      const fake = startDynamicFakeGateway(
+        () => {
+          replies += 1;
+          if (replies === 1) return fakeShellRun("set-ctrl-2", setCommand);
+          return fakeGatewayFinalText(`REPLY_${replies}`);
+        },
+        { models: CATALOG },
+      );
+      session = await openShell(fixture, fake);
+
+      await session.sendText("configura Ctrl+2");
+      await session.waitForPane(replySettled("REPLY_2"), TIMEOUT);
+      expect(fake.requests.length).toBeGreaterThanOrEqual(2);
+
+      expect(fake.requests[1]!.body).toContain("SETTER_OK");
+      expect(JSON.parse(readFileSync(fixture.settingsPath, "utf8")).shortcuts).toEqual({ "ctrl+2": TARGET_PRESET });
+      expect(chatModelOf(fake.requests[1]!)).toBe(ACTIVE_MODEL);
+
+      await session.sendText("segundo pedido");
+      await session.waitForPane(replySettled("REPLY_3"), TIMEOUT);
+      expect(fake.requests.length).toBeGreaterThanOrEqual(3);
+      expect(chatModelOf(fake.requests[2]!)).toBe(ACTIVE_MODEL);
+      expect(JSON.parse(fake.requests[2]!.body)).not.toHaveProperty("reasoning");
+
+      await session.sendLiteralText("borrador en curso");
+      await session.waitForPane((pane) => composerContains(pane, "borrador en curso"), 5_000);
+      await session.sendHexBytes(CTRL_2);
+      await session.waitForPane(
+        (pane) => pane.includes("target-model") && composerContains(pane, "borrador en curso"),
+        TIMEOUT,
+      );
+      expect(fake.requests).toHaveLength(3);
+
+      await session.sendKeys("Enter");
+      await session.waitForPane(replySettled("REPLY_4"), TIMEOUT);
+      expect(fake.requests.length).toBeGreaterThanOrEqual(4);
+      const preset = fake.requests[3]!;
+      expect(chatModelOf(preset)).toBe(TARGET_MODEL);
+      expect(preset.body).toContain("borrador en curso");
+      expect(JSON.parse(preset.body)).toMatchObject({
+        reasoning: "high",
+        providerOptions: { gateway: { speed: "fast" } },
+      });
+      expect(session.isAlive()).toBe(true);
+      expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test.each([
+    { earlier: {}, outcome: "no shortcuts are active", wrong: "previous shortcuts stay active" },
+    { earlier: { "ctrl+f": "/fast" }, outcome: "your previous shortcuts stay active", wrong: "no shortcuts are active" },
+  ])(
+    "custom shortcut edit that does not parse says '$outcome' at the turn end",
+    async ({ earlier, outcome, wrong }) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: earlier });
+      const fake = startFakeGateway([fakeGatewayFinalText("EDIT_REPLY")], { models: CATALOG });
+      session = await openShell(fixture, fake);
+
+      writeProfile(fixture.settingsPath, { shortcuts: { ...earlier, "ctrl+not-a-key": "/fast" } });
+      await session.sendText("un pedido");
+      await session.waitForPane(replySettled("EDIT_REPLY"), TIMEOUT);
+      const notice = `profile shortcut "ctrl+not-a-key" is invalid; ${outcome}`;
+      await session.waitForPane((pane) => pane.includes(notice), TIMEOUT);
+      expect(await session.capturePane()).not.toContain(wrong);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test("custom shortcut from an existing profile cannot stage a permission command", async () => {
+    const fixture = createModelsMenuFixture();
+    writeProfile(fixture.settingsPath, {
+      shortcuts: { up: "/permissions ask" },
+    });
+    const before = readFileSync(fixture.settingsPath, "utf8");
+    const fake = startFakeGateway([fakeGatewayFinalText("UNCHANGED")], { models: CATALOG });
+    session = await openShell(fixture, fake);
+
+    await session.waitForPane((screen) => screen.includes("config: 1 configuration issue (ctrl+o to view)"), TIMEOUT);
+    await session.sendHexBytes(CTRL_O);
+    await session.waitForPane(
+      (screen) => screen.includes("invalid_shortcuts") && screen.includes("/permissions ask is not available from shortcuts"),
+      TIMEOUT,
+    );
+    await session.sendKeys("Escape");
+    await session.waitForPane((screen) => hasEmptyComposer(screen) && !screen.includes("invalid_shortcuts"), TIMEOUT);
+
+    await session.sendKeys("Up");
+    const pane = await session.capturePane();
+    expect(hasEmptyComposer(pane)).toBe(true);
+    expect(pane).toContain("auto · active-model");
+    expect(pane).not.toContain("/permissions ask");
+    expect(fake.requests).toHaveLength(0);
+    await session.sendKeys("Enter");
+    await session.sendLiteralText("still editing");
+    await session.waitForPane((screen) => composerContains(screen, "still editing"), TIMEOUT);
+    expect(fake.requests).toHaveLength(0);
+    expect(readFileSync(fixture.settingsPath, "utf8")).toBe(before);
+  }, TEST_TIMEOUT);
+
+  test("a refused command edited in mid-session is named at the turn end, and the last map stays", async () => {
+    const fixture = createModelsMenuFixture();
+    writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/fast" } });
+    const fake = startFakeGateway([fakeGatewayFinalText("REFUSED_EDIT")], { models: CATALOG });
+    session = await openShell(fixture, fake);
+
+    writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/fast", up: "/permissions ask" } });
+    await session.sendText("un pedido");
+    await session.waitForPane(replySettled("REFUSED_EDIT"), TIMEOUT);
+    await session.waitForPane(
+      (pane) =>
+        pane.includes('profile shortcut "up" is invalid; /permissions ask is not available from shortcuts;') &&
+        pane.includes("stay active"),
+      TIMEOUT,
+    );
+    expect(session.isAlive()).toBe(true);
+  }, TEST_TIMEOUT);
+
+  test(
+    "custom shortcut alt+m opens the model picker and returns the draft",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: SHORTCUTS });
+      const fake = startFakeGateway([], { models: CATALOG });
+      session = await openShell(fixture, fake);
+
+      await session.sendLiteralText("borrador");
+      await session.waitForPane((pane) => composerContains(pane, "borrador"), 5_000);
+      await session.sendHexBytes(ALT_M);
+      const pane = (await waitForModelsMenu(session, 2)).join("\n");
+      expect(pane).toContain("[All]");
+      expect(hasEmptyComposer(pane)).toBe(true);
+
+      await session.sendKeys("Escape");
+      await session.waitForPane(
+        (current) => composerContains(current, "borrador") && !current.includes("tab provider"),
+        5_000,
+      );
+      expect(fake.requests).toHaveLength(0);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut leaves a plain digit and an unassigned chord as composer text",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: SHORTCUTS });
+      const fake = startFakeGateway([fakeGatewayFinalText("DIGIT_REPLY")], { models: CATALOG });
+      session = await openShell(fixture, fake);
+
+      await session.sendLiteralText("pedido v2");
+      await session.sendHexBytes(CTRL_3);
+      await session.waitForPane((pane) => composerContains(pane, "pedido v2"), 5_000);
+
+      await session.sendKeys("Enter");
+      await session.waitForPane(replySettled("DIGIT_REPLY"), TIMEOUT);
+      expect(fake.requests.length).toBeGreaterThanOrEqual(1);
+      expect(fake.requests).toHaveLength(1);
+      expect(chatModelOf(fake.requests[0]!)).toBe(ACTIVE_MODEL);
+      expect(fake.requests[0]!.body).toContain("pedido v2");
+    },
+    TEST_TIMEOUT,
+  );
+
+  function turnContextModelOf(raw: string): string {
+    const messages: Array<{ content?: unknown }> = JSON.parse(raw).prompt ?? [];
+    const text = messages
+      .map((message) => (typeof message.content === "string" ? message.content : ""))
+      .find((content) => content.includes("<fx-turn-context>")) ?? "";
+    return /^model: (.*)$/m.exec(text)?.[1] ?? "";
+  }
+
+  const CURRENT_CATALOG = ["private-team/current-fast", "private-team/current-plain"].map((id) => ({
+    id,
+    type: "language",
+    released: 300,
+    tags: ["reasoning", "tool-use"],
+    reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+    fast_options: [{ type: "toggle" }],
+    context_window: 200_000,
+  }));
+
+  const CURRENT_SESSIONS = [
+    { model: "private-team/current-fast", effort: "high", fast: true },
+    { model: "private-team/current-plain", effort: "low", fast: false },
+  ];
+
+  test.each(CURRENT_SESSIONS)(
+    "the turn context names the session's model $model for 'mi modelo actual'",
+    async (config) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: config.effort, fast_mode: config.fast });
+      const fake = startFakeGateway([fakeGatewayFinalText("MODEL_REPLY")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, config.model);
+
+      await session.sendText("mi modelo actual");
+      await session.waitForPane(replySettled("MODEL_REPLY"), TIMEOUT);
+      expect(fake.requests).toHaveLength(1);
+      expect(turnContextModelOf(fake.requests[0]!.body)).toBe(config.model);
+      expect(chatModelOf(fake.requests[0]!)).toBe(config.model);
+    },
+    TEST_TIMEOUT,
+  );
+
+  const CURRENT_FAST = "private-team/current-fast";
+  const CTRL_B = ["02"];
+  const hexOf = (text: string) => [...Buffer.from(text)].map((byte) => byte.toString(16).padStart(2, "0"));
+  const CTRL_F_ENCODINGS = [
+    { name: "raw byte", keys: ["06"] },
+    { name: "CSI u", keys: hexOf("\x1b[102;5u") },
+  ];
+
+  test.each([
+    ...CTRL_F_ENCODINGS.map((encoding) => ({ ...encoding, shortcuts: {} })),
+    {
+      name: "Ctrl+Super+F with only Ctrl+F bound",
+      keys: hexOf("\x1b[102;13u"),
+      shortcuts: { "ctrl+f": "/fast" },
+    },
+  ])(
+    "custom shortcut keeps the cursor fallback for an unbound report, $name",
+    async (encoding) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false, shortcuts: encoding.shortcuts });
+      const fake = startFakeGateway([fakeGatewayFinalText("ANSWER_PLAIN")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+
+      await session.sendLiteralText("abcd");
+      await session.sendHexBytes(CTRL_B);
+      await session.sendHexBytes(CTRL_B);
+      await session.sendHexBytes(encoding.keys);
+      await session.sendLiteralText("X");
+      await session.waitForPane((pane) => composerContains(pane, "abcXd"), 5_000);
+
+      await session.sendKeys("Enter");
+      await session.waitForPane(replySettled("ANSWER_PLAIN"), TIMEOUT);
+      expect(fake.requests.length).toBeGreaterThanOrEqual(1);
+      const request = JSON.parse(fake.requests[0]!.body);
+      expect(fake.requests[0]!.body).toContain("abcXd");
+      expect(request).toMatchObject({ reasoning: "high" });
+      expect(request).not.toHaveProperty("providerOptions.gateway.speed");
+    },
+    TEST_TIMEOUT,
+  );
+
+  test.each(CTRL_F_ENCODINGS)(
+    "custom shortcut ctrl+f runs /fast for the next request, keeping the draft and effort, $name",
+    async (encoding) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, {
+        effort: "high",
+        fast_mode: false,
+        shortcuts: { "ctrl+f": "/fast" },
+      });
+      const fake = startFakeGateway(
+        [fakeGatewayFinalText("ANSWER_ONE"), fakeGatewayFinalText("ANSWER_TWO")],
+        { models: CURRENT_CATALOG },
+      );
+      session = await openShell(fixture, fake, CURRENT_FAST);
+
+      await session.sendLiteralText("primer borrador");
+      await session.sendHexBytes(encoding.keys);
+      await session.waitForPane((pane) => composerContains(pane, "primer borrador"), 5_000);
+      expect(fake.requests).toHaveLength(0);
+      await session.sendKeys("Enter");
+      await session.waitForPane(replySettled("ANSWER_ONE"), TIMEOUT);
+      expect(fake.requests.length).toBeGreaterThanOrEqual(1);
+
+      await session.sendLiteralText("segundo borrador");
+      await session.sendHexBytes(encoding.keys);
+      await session.waitForPane((pane) => composerContains(pane, "segundo borrador"), 5_000);
+      expect(fake.requests).toHaveLength(1);
+      await session.sendKeys("Enter");
+      await session.waitForPane(replySettled("ANSWER_TWO"), TIMEOUT);
+      expect(fake.requests.length).toBeGreaterThanOrEqual(2);
+
+      expect(chatModelOf(fake.requests[0]!)).toBe(CURRENT_FAST);
+      expect(chatModelOf(fake.requests[1]!)).toBe(CURRENT_FAST);
+      expect(fake.requests[0]!.body).toContain("primer borrador");
+      expect(fake.requests[1]!.body).toContain("segundo borrador");
+      expect(JSON.parse(fake.requests[0]!.body)).toMatchObject({
+        reasoning: "high",
+        providerOptions: { gateway: { speed: "fast" } },
+      });
+      expect(JSON.parse(fake.requests[1]!.body)).toMatchObject({ reasoning: "high" });
+      expect(JSON.parse(fake.requests[1]!.body)).not.toHaveProperty("providerOptions.gateway.speed");
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut ctrl+f to /version between two Esc presses ends the double-Esc clear, so the draft stays",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false, shortcuts: { "ctrl+f": "/version" } });
+      const fake = startFakeGateway([fakeGatewayFinalText("ANSWER_KEPT")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+
+      await session.sendLiteralText("keep-me");
+      await session.waitForPane((pane) => composerContains(pane, "keep-me"), 5_000);
+
+      await session.sendHexBytes(["1b"]);
+      await session.waitForText("esc again to clear", 2_000);
+      await session.sendHexBytes(["06"]);
+      await session.waitForPane((pane) => !pane.includes("esc again to clear"), 300);
+      await session.sendHexBytes(["1b"]);
+      const pane = await session.waitForText("esc again to clear", 2_000);
+      expect(composerContains(pane, "keep-me")).toBe(true);
+      expect(fake.requests).toHaveLength(0);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test.each([
+    { name: "Alt+J, which fx ignores", keys: ["1b", "6a"] },
+    { name: "Left", keys: ["1b", "5b", "44"] },
+  ])(
+    "$name between two Esc presses ends the double-Esc clear, so the draft stays",
+    async ({ keys }) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false });
+      const fake = startFakeGateway([fakeGatewayFinalText("ANSWER_KEPT")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+
+      await session.sendLiteralText("keep-me");
+      await session.waitForPane((pane) => composerContains(pane, "keep-me"), 5_000);
+
+      await session.sendHexBytes(["1b"]);
+      await session.waitForText("esc again to clear", 2_000);
+      await session.sendHexBytes(keys);
+      await session.waitForPane((pane) => !pane.includes("esc again to clear"), 300);
+      await session.sendHexBytes(["1b"]);
+      const pane = await session.waitForText("esc again to clear", 2_000);
+      expect(composerContains(pane, "keep-me")).toBe(true);
+      expect(fake.requests).toHaveLength(0);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut to a preview command refuses while history browsing holds a draft behind the empty composer",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/credits" } });
+      const fake = startFakeGateway([fakeGatewayFinalText("PRIOR_REPLY_DONE")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+      const liveComposer = (pane: string) => {
+        const grid = pane.split("\n");
+        return grid[composerRow(grid) - 1] ?? "";
+      };
+      await session.sendText("prior prompt");
+      await session.waitForPane(replySettled("PRIOR_REPLY_DONE"), TIMEOUT);
+
+      await session.sendLiteralText("keep my browsed draft");
+      await session.waitForPane((pane) => liveComposer(pane).includes("keep my browsed draft"), TIMEOUT);
+      await session.sendKeys("C-a");
+      await session.sendKeys("Up");
+      await session.waitForPane((pane) => liveComposer(pane).includes("prior prompt"), TIMEOUT);
+      await session.sendKeys("C-u");
+      await session.waitForPane((pane) => liveComposer(pane).trim().length === 1, TIMEOUT);
+
+      await session.sendHexBytes(["06"]);
+      const refused = await session.waitForText("clear the draft to use this shortcut's command", TIMEOUT);
+      expect(liveComposer(refused)).not.toContain("/credits");
+
+      await session.sendKeys("Down");
+      await session.waitForPane((pane) => liveComposer(pane).includes("keep my browsed draft"), TIMEOUT);
+      expect(fake.requests).toHaveLength(1);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test.each([
+    { draft: "typed", close: "Escape" },
+    { draft: "typed", close: "C-c" },
+    { draft: "browsed", close: "Escape" },
+  ])(
+    "custom shortcut to /help over a $draft draft sets it aside, and $close gives it back",
+    async ({ draft, close }) => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+f": "/help" } });
+      const fake = startFakeGateway([fakeGatewayFinalText("PRIOR_REPLY_DONE")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+      const liveComposer = (pane: string) => {
+        const grid = pane.split("\n");
+        return grid[composerRow(grid) - 1] ?? "";
+      };
+      await session.sendText("prior prompt");
+      await session.waitForPane(replySettled("PRIOR_REPLY_DONE"), TIMEOUT);
+
+      await session.sendLiteralText("keep my help draft");
+      await session.waitForPane((pane) => liveComposer(pane).includes("keep my help draft"), TIMEOUT);
+      if (draft === "browsed") {
+        await session.sendKeys("C-a");
+        await session.sendKeys("Up");
+        await session.waitForPane((pane) => liveComposer(pane).includes("prior prompt"), TIMEOUT);
+        await session.sendKeys("C-u");
+        await session.waitForPane((pane) => liveComposer(pane).trim().length === 1, TIMEOUT);
+      }
+
+      await session.sendHexBytes(["06"]);
+      await session.waitForPane(
+        (pane) => pane.includes("Commands ") && liveComposer(pane).trim().length === 1,
+        TIMEOUT,
+      );
+      await session.sendLiteral("mo");
+      await session.waitForPane((pane) => pane.includes("Commands ") && liveComposer(pane).includes("mo"), TIMEOUT);
+
+      await session.sendKeys(close);
+      await session.waitForPane((pane) => !pane.includes("Commands "), TIMEOUT);
+      if (draft === "browsed") {
+        await session.sendKeys("Down");
+      }
+      const pane = await session.waitForPane((current) => liveComposer(current).includes("keep my help draft"), TIMEOUT);
+      expect(liveComposer(pane)).not.toContain("mo");
+      expect(fake.requests).toHaveLength(1);
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut ctrl+f during a running turn ends the double-Esc interrupt, so the turn keeps running",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { effort: "high", fast_mode: false, shortcuts: { "ctrl+f": "/version" } });
+      const held = heldFakeGatewayFinalText();
+      const fake = startFakeGateway([held.response], { models: CURRENT_CATALOG });
+      try {
+        session = await openShell(fixture, fake, CURRENT_FAST);
+        await session.sendLiteralText("keep running");
+        await session.sendKeys("Enter");
+        await session.waitForPane(() => fake.requests.length === 1, TIMEOUT);
+
+        await session.sendHexBytes(["1b"]);
+        await session.waitForText("esc again to interrupt", TIMEOUT);
+        await session.sendHexBytes(["06"]);
+        await session.waitForPane((pane) => !pane.includes("esc again to interrupt"), 500);
+        await session.sendHexBytes(["1b"]);
+        await session.waitForText("esc again to interrupt", 2_000);
+
+        held.release("TURN_KEPT_RUNNING");
+        await session.waitForPane(replySettled("TURN_KEPT_RUNNING"), TIMEOUT);
+        expect(session.isAlive()).toBe(true);
+      } finally {
+        held.dispose();
+      }
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "custom shortcut ctrl+alt+k runs '/effort low' with its argument and keeps the draft",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, {
+        effort: "high",
+        fast_mode: false,
+        shortcuts: { "ctrl+alt+k": "/effort low" },
+      });
+      const fake = startFakeGateway([fakeGatewayFinalText("ANSWER_LOW")], { models: CURRENT_CATALOG });
+      session = await openShell(fixture, fake, CURRENT_FAST);
+
+      await session.sendLiteralText("borrador");
+      await session.sendHexBytes(hexOf("\x1b[107;7u"));
+      await session.waitForPane((pane) => composerContains(pane, "borrador"), 5_000);
+      expect(fake.requests).toHaveLength(0);
+
+      await session.sendKeys("Enter");
+      await session.waitForPane(replySettled("ANSWER_LOW"), TIMEOUT);
+      expect(fake.requests.length).toBeGreaterThanOrEqual(1);
+      expect(chatModelOf(fake.requests[0]!)).toBe(CURRENT_FAST);
+      expect(fake.requests[0]!.body).toContain("borrador");
+      expect(JSON.parse(fake.requests[0]!.body)).toMatchObject({ reasoning: "low" });
+      expect(session.isAlive()).toBe(true);
+    },
+    TEST_TIMEOUT,
+  );
+
+  test(
+    "a profile edit with an unknown chord is announced once and keeps the previous shortcuts",
+    async () => {
+      const fixture = createModelsMenuFixture();
+      writeProfile(fixture.settingsPath, { shortcuts: { "ctrl+2": TARGET_PRESET } });
+      let replies = 0;
+      const fake = startDynamicFakeGateway(
+        () => {
+          replies += 1;
+          return fakeGatewayFinalText(`REPLY_${replies}`);
+        },
+        { models: CATALOG },
+      );
+      session = await openShell(fixture, fake);
+
+      await session.sendText("primero");
+      await session.waitForPane(replySettled("REPLY_1"), TIMEOUT);
+
+      const notice = 'profile shortcut "bogus+1" is invalid; your previous shortcuts stay active';
+      writeProfile(fixture.settingsPath, { shortcuts: { "bogus+1": "/model" } });
+      await session.sendText("segundo");
+      await session.waitForPane((screen) => screen.includes(notice) && replySettled("REPLY_2")(screen), TIMEOUT);
+      expect((await session.captureFullScrollback()).split(notice).length - 1).toBe(1);
+
+      await session.sendText("tercero");
+      await session.waitForPane(replySettled("REPLY_3"), TIMEOUT);
+      expect((await session.captureFullScrollback()).split(notice).length - 1).toBe(1);
+      expect(session.isAlive()).toBe(true);
     },
     TEST_TIMEOUT,
   );

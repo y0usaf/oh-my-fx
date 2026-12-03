@@ -1,20 +1,4 @@
 #!/usr/bin/env python3
-"""Checks logs fx saved against TurnLifecycle.tla and Subagents.tla.
-
-usage: check_saved_logs.py ROOT...    each ROOT holds session folders
-                                      ({id}/log.jsonl), as ~/.fx/sessions/v2
-       check_saved_logs.py --selftest planted logs: each must get its verdict
-
-JOBS=N runs N TLC checks at once (default 6).
-
-Every session's log is checked against TurnLifecycle (TurnLifecycleLog.tla);
-a log with child lines is also checked against Subagents (SubagentsLog.tla),
-with each child's log existence read at the end. Only the disk is known, so
-TLC searches the process state in between (see the two wrappers). A torn
-tail is left out, as the manager reads it. A log that does not parse is
-reported as unreadable, not checked. Exit 0 when every readable log is
-accepted.
-"""
 import hashlib
 import json
 import os
@@ -49,8 +33,6 @@ class Unreadable(Exception):
 
 
 def read_lines(path, raw=False):
-    """The log's whole lines; a torn tail is left out. With `raw`, each line
-    comes with its exact bytes."""
     data = open(path, "rb").read()
     end = data.rfind(b"\n")
     out = []
@@ -63,9 +45,7 @@ def read_lines(path, raw=False):
     return out
 
 
-def fork_records(lines, upto=None):
-    """[k, h] records of lines 2.. (those with seq <= `upto`), snapshots left
-    out: a fork encodes its copied snapshots again."""
+def fork_records(lines, upto=None, timed=False):
     out = []
     for value, line in lines[1:]:
         if upto is not None and value.get("seq", 0) > upto:
@@ -73,19 +53,43 @@ def fork_records(lines, upto=None):
         kind = value.get("kind")
         if kind == "snapshot":
             continue
-        out.append({"k": TURN_KINDS.get(kind, kind), "h": hashlib.sha256(line).hexdigest()[:16]})
+        record = {"k": TURN_KINDS.get(kind, kind), "h": hashlib.sha256(line).hexdigest()[:16]}
+        if timed:
+            record["t"] = value.get("ts", 0)
+        out.append(record)
     return out
 
 
 def fork_target(lines, root):
-    """For a fork, its copied lines and its source's lines; else None."""
-    origin = lines[0][0].get("forked_from")
+    created = lines[0][0]
+    origin = created.get("forked_from")
     if not origin:
         return None
     source = os.path.join(root, origin["id"], "log.jsonl")
     if not os.path.isfile(source):
         raise Unreadable(f"fork source {origin['id']} is not in this root")
-    return fork_records(lines, origin["seq"]), fork_records(read_lines(source, raw=True))
+    if created.get("role") != "child":
+        return fork_records(lines, origin["seq"]), fork_records(read_lines(source, raw=True)), False, [], 0
+    after = [{"k": TURN_KINDS.get(v.get("kind"), v.get("kind")), "r": v.get("reason", "none")}
+             for v, _ in lines[1:] if v.get("seq", 0) > origin["seq"] and v.get("kind") != "snapshot"][:1]
+    copied = fork_records(lines, origin["seq"], timed=True)
+    return copied, fork_records(read_lines(source, raw=True), timed=True), True, after, fork_point_ms(created, root)
+
+
+def fork_point_ms(created, root):
+    parent = os.path.join(root, created.get("parent") or "", "log.jsonl")
+    if not os.path.isfile(parent):
+        raise Unreadable(f"child copy's parent {created.get('parent')} is not in this root")
+    origin = read_lines(parent)[0].get("forked_from")
+    if not origin:
+        raise Unreadable("a child copy's parent is not a fork")
+    source = os.path.join(root, origin["id"], "log.jsonl")
+    if not os.path.isfile(source):
+        raise Unreadable(f"fork source {origin['id']} is not in this root")
+    for value in read_lines(source):
+        if value.get("seq") == origin["seq"]:
+            return value.get("ts", 0)
+    raise Unreadable(f"fork source {origin['id']} has no line {origin['seq']}")
 
 
 def turn_target(lines):
@@ -135,9 +139,6 @@ def run_tlc(module, spec_files, generated, cfg, invariant="NotWritten"):
         open(os.path.join(work, module + ".cfg"), "w").write(cfg)
         java, jar = toolchain()
         proc = subprocess.run(
-            # Its own java.io.tmpdir: TLC unpacks its standard modules there,
-            # and parallel runs sharing one folder read each other's
-            # half-written files.
             [java, "-XX:+UseParallelGC", f"-Djava.io.tmpdir={work}", "-cp", jar, "tlc2.TLC", "-workers", "1", "-deadlock",
              "-metadir", os.path.join(work, "states"), "-config", module + ".cfg", module],
             cwd=work, capture_output=True, text=True, timeout=600,
@@ -176,10 +177,17 @@ def check_children(target, final):
     return run_tlc("SubagentsLog", specs, {"SavedChildren.tla": saved}, cfg)
 
 
-def check_fork(copied, source):
+def check_fork(copied, source, child=False, after=(), point=0):
+    if child:
+        rank = {t: n for n, t in enumerate(sorted({r["t"] for r in copied + source} | {point}))}
+        copied = [{**r, "t": rank[r["t"]]} for r in copied]
+        source = [{**r, "t": rank[r["t"]]} for r in source]
+        point = rank[point]
+
     def seq(rs):
         return ", ".join(tla_record(r) for r in rs)
-    saved = f"---- MODULE SavedFork ----\nCopied == <<{seq(copied)}>>\nSource == <<{seq(source)}>>\n====\n"
+    saved = (f"---- MODULE SavedFork ----\nCopied == <<{seq(copied)}>>\nSource == <<{seq(source)}>>\n"
+             f"Child == {'TRUE' if child else 'FALSE'}\nAfter == <<{seq(after)}>>\nPoint == {point}\n====\n")
     cfg = "SPECIFICATION LogSpec\nINVARIANT NotWritten\n"
     verdict, _ = run_tlc("ForkLog", [os.path.join(HERE, "ForkLog.tla")], {"SavedFork.tla": saved}, cfg)
     return verdict, len(copied)
@@ -253,6 +261,19 @@ def selftest():
         ("fork: before the first turn", "fork", (src[:1], src), "ACCEPTED"),
         ("planted: a copied line differs from the source's", "fork", (src[:2] + [rec("item", "x"), src[3]], src), "REJECTED"),
         ("planted: the copy ends inside a turn", "fork", (src[:3], src), "REJECTED"),
+    ]
+    def timed(k, h, t):
+        return {"k": k, "h": h, "t": t}
+    kid = [timed("start", "a", 1), timed("item", "b", 2), timed("commit", "c", 3), timed("start", "d", 5), timed("item", "e", 6)]
+    cancel = [{"k": "interrupt", "r": "cancel"}]
+    cases += [
+        ("child copy: the child's lines to the fork point, at a turn's end", "fork", (kid[:3], kid, True, [], 4), "ACCEPTED"),
+        ("child copy: cut inside a turn, which the copy ends as cancelled (D97)", "fork", (kid[:4], kid, True, cancel, 5), "ACCEPTED"),
+        ("child copy: a line in the point's own ms written after the copy", "fork", (kid[:3], kid, True, [], 5), "ACCEPTED"),
+        ("planted: a child copy takes a line after the fork point", "fork", (kid[:4], kid, True, cancel, 4), "REJECTED"),
+        ("planted: a child copy stops before the fork point", "fork", (kid[:3], kid, True, [], 6), "REJECTED"),
+        ("planted: a child copy leaves its cut turn open", "fork", (kid[:4], kid, True, [], 5), "REJECTED"),
+        ("planted: a root fork ends inside a turn, as only a child copy may", "fork", (src[:3], src, False, [{"k": "interrupt", "r": "cancel"}], 0), "REJECTED"),
     ]
     bad = 0
 

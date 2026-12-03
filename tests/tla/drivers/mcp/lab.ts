@@ -1,5 +1,3 @@
-// Shared builder for scenarios that run tests/tla/drivers/mcp/labs/stdio_lab.zig against the
-// scripted fake stdio server (U02 transport-level and U03 to U05 scenarios).
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -41,23 +39,16 @@ export interface LabCase {
   unit: string;
   description: string;
   rules?: Rule[];
-  /** Extra fake-server flags, or a full replacement command when `server` is set. */
   fakeFlags?: string[];
   server?: string[];
   labFlags?: string[];
   script: string[];
-  /** The model's failure limit; the lab's default is 8. */
   maxAttempts?: number;
   verdict?: "ACCEPTED" | "REJECTED";
-  /** Also check the request machine's trace (U02 over stdio). */
   requestTrace?: boolean;
-  /** Also check the era machine's trace (U04): how many preferred versions the lab has. */
   era?: { preferred: number; verdict?: "ACCEPTED" | "REJECTED" };
-  /** Also check the catalog machine's trace (U05): the lab's page limit. */
   catalog?: { maxPages: number; verdict?: "ACCEPTED" | "REJECTED" };
-  /** Also check the subscription machine's trace (U10). */
   subscription?: { maxTries?: number; verdict?: "ACCEPTED" | "REJECTED" };
-  /** Checks the lab's output and the fake server's log of every line it saw. */
   check?: (lines: Seen[], final: NonNullable<Seen["final"]>, serverLog: { dir: string; line: string }[]) => string | null;
   timeoutMs?: number;
   real?: boolean;
@@ -110,7 +101,6 @@ export function labScenario(c: LabCase): Scenario {
         try {
           serverLog = readFileSync(join(caseDir, "server.jsonl"), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
         } catch {
-          // No log: the server never started.
         }
         return c.check(lines, final, serverLog);
       },

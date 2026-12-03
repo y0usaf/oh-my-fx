@@ -1,30 +1,19 @@
-//! AI Gateway usage requests and responses. Pure: builds request paths and
-//! parses response bodies; the caller owns all I/O.
-
 const std = @import("std");
+const sort_utils = @import("../core/shared/sort_utils.zig");
+const durable_model = @import("../core/shared/durable_model.zig");
 
 const Allocator = std.mem.Allocator;
 
-/// Largest response body accepted from either endpoint.
 pub const max_body_bytes: usize = 1024 * 1024;
-/// Most model rows kept from one response.
 pub const max_models: usize = 256;
-const max_model_name_bytes: usize = 256;
+const max_model_name_bytes: usize = durable_model.max_bytes;
 
-/// Whose spend a report covers, chosen by how fx is signed in.
 pub const Scope = enum {
-    /// fx login: the signed-in member, fx login and user-attributed keys both
-    /// (`metered_scope=user` with the team header).
     member,
-    /// AI Gateway API key: that key only (`api_key_id=self`).
     api_key,
-    /// A ChatGPT plan through Codex: its limits, not AI Gateway reports.
     codex,
-    /// A Grok plan: its allowance and credits, not AI Gateway reports.
     grok,
 
-    /// Whether usage comes from AI Gateway reports rather than a provider's
-    /// plan.
     pub fn readsReports(self: Scope) bool {
         return self == .member or self == .api_key;
     }
@@ -38,15 +27,8 @@ pub const Totals = struct {
     cache_write_tokens: u64 = 0,
     reasoning_tokens: u64 = 0,
     total_cost: f64 = 0,
-    /// Requests that hit the prompt cache (`cache_hit_pct` times requests).
-    /// Counts add exactly across reports, unlike percentages.
     cache_hit_requests: f64 = 0,
-    /// Requests that failed: `http_failure_pct + malformed_response_pct`
-    /// times requests.
     failed_requests: f64 = 0,
-    /// `p90_ttft_ms` and `p90_tps` times the requests they describe. A p90
-    /// cannot be combined exactly, so a merged value is the request-weighted
-    /// mean of its parts (exact for a single report).
     ttft_weighted: f64 = 0,
     ttft_requests: u64 = 0,
     tps_weighted: f64 = 0,
@@ -72,12 +54,10 @@ pub const Totals = struct {
         self.tps_requests +|= other.tps_requests;
     }
 
-    /// Percent of requests that hit the cache, or null without requests.
     pub fn cacheHitPct(self: Totals) ?f64 {
         return percentOf(self.cache_hit_requests, self.request_count);
     }
 
-    /// Percent of requests that failed, or null without requests.
     pub fn errorPct(self: Totals) ?f64 {
         return percentOf(self.failed_requests, self.request_count);
     }
@@ -92,7 +72,6 @@ pub const Totals = struct {
         return self.tps_weighted / @as(f64, @floatFromInt(self.tps_requests));
     }
 
-    /// Whether every number is finite and not negative.
     pub fn valid(self: Totals) bool {
         inline for (.{ self.total_cost, self.cache_hit_requests, self.failed_requests, self.ttft_weighted, self.tps_weighted }) |v| {
             if (!std.math.isFinite(v) or v < 0) return false;
@@ -111,7 +90,6 @@ pub const ModelRow = struct {
     totals: Totals,
 };
 
-/// Rows owned by one allocation arena.
 pub const Rows = struct {
     arena: std.heap.ArenaAllocator,
     models: []const ModelRow,
@@ -129,9 +107,6 @@ pub const Budget = struct {
     period: RefreshPeriod,
 };
 
-/// Days since the Unix epoch, in UTC.
-/// Days since the Unix epoch for a civil date, from Howard Hinnant's
-/// days-from-civil algorithm with March as the first month.
 pub fn civilDay(y: i64, m: i64, d: i64) i64 {
     const year = if (m <= 2) y - 1 else y;
     const era = @divFloor(year, 400);
@@ -147,32 +122,27 @@ pub fn utcDay(ms: i64) i64 {
 
 pub const MonthDay = struct {
     year: u16,
-    /// 1 through 12.
     month: u4,
-    /// 1 through 31.
     day: u5,
 };
 
 pub fn monthDay(day: i64) MonthDay {
-    const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(@max(day, 0)) };
+    const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(std.math.clamp(day, 0, last_formattable_day)) };
     const year_day = epoch_day.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
     return .{ .year = year_day.year, .month = month_day.month.numeric(), .day = @as(u5, month_day.day_index) + 1 };
 }
 
-/// The first UTC day of the calendar month that holds `day`.
 pub fn monthStart(day: i64) i64 {
     return day - (monthDay(day).day - 1);
 }
 
-/// The first UTC day of the next calendar month.
 pub fn nextMonthStart(day: i64) i64 {
     var d = monthStart(day) + 27;
-    while (monthDay(d).day != 1) d += 1;
+    while (d <= last_formattable_day and monthDay(d).day != 1) d += 1;
     return d;
 }
 
-/// The UTC day a budget next resets, when the budget says.
 pub fn budgetResetDay(period: RefreshPeriod, today: i64) ?i64 {
     return switch (period) {
         .daily => today + 1,
@@ -181,8 +151,10 @@ pub fn budgetResetDay(period: RefreshPeriod, today: i64) ?i64 {
     };
 }
 
-/// `YYYY-MM-DD` for a UTC day number.
-pub fn formatDay(buf: *[10]u8, day: i64) []const u8 {
+pub const last_formattable_day: i64 = 2_932_896;
+
+fn formatDay(buf: *[10]u8, day: i64) error{YearOutOfRange}![]const u8 {
+    if (day > last_formattable_day) return error.YearOutOfRange;
     const epoch_day: std.time.epoch.EpochDay = .{ .day = @intCast(@max(day, 0)) };
     const year_day = epoch_day.calculateYearDay();
     const month_day = year_day.calculateMonthDay();
@@ -190,10 +162,9 @@ pub fn formatDay(buf: *[10]u8, day: i64) []const u8 {
         year_day.year,
         month_day.month.numeric(),
         @as(u32, month_day.day_index) + 1,
-    }) catch unreachable;
+    }) catch error.YearOutOfRange;
 }
 
-/// The `/v1/report` path for per-model usage over the UTC days `first..last`.
 pub fn reportPath(buf: []u8, scope: Scope, first: i64, last: i64) ![]const u8 {
     var a: [10]u8 = undefined;
     var b: [10]u8 = undefined;
@@ -203,25 +174,20 @@ pub fn reportPath(buf: []u8, scope: Scope, first: i64, last: i64) ![]const u8 {
         .codex, .grok => return error.NotAiGateway,
     };
     return std.mem.print(buf, "/v1/report?start_date={s}&end_date={s}&group_by=model&{s}", .{
-        formatDay(&a, first),
-        formatDay(&b, last),
+        try formatDay(&a, first),
+        try formatDay(&b, last),
         filter,
     });
 }
 
-/// The `usage-report` path that carries the member's budget. One day keeps
-/// the query small; the budget does not depend on the range.
 pub fn budgetPath(buf: []u8, team_id: []const u8, day: i64) ![]const u8 {
     var d: [10]u8 = undefined;
-    const date = formatDay(&d, day);
+    const date = try formatDay(&d, day);
     return std.mem.print(buf, "/ai-gateway/usage-report?teamId={s}&scope=user&start={s}&end={s}", .{ team_id, date, date });
 }
 
 pub const ParseError = error{ InvalidResponse, OutOfMemory };
 
-/// Parses a `/v1/report?group_by=model` body. Rows for the same model are
-/// summed; rows are sorted by cost, highest first. Caller owns the result,
-/// which copies every string, so `body` may be freed right after.
 pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
     if (body.len > max_body_bytes) return error.InvalidResponse;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -265,7 +231,6 @@ pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
             .tps_weighted = if (tps) |v| v * requests_f else 0,
             .tps_requests = if (tps != null) requests else 0,
         };
-        // Each number was finite, but a product or a sum can still overflow.
         if (!totals.valid()) return error.InvalidResponse;
         if (findRow(rows.items, model)) |row| {
             row.totals.add(totals);
@@ -275,12 +240,10 @@ pub fn parseModelRows(gpa: Allocator, body: []const u8) ParseError!Rows {
         if (rows.items.len == max_models) return error.InvalidResponse;
         try rows.append(alloc, .{ .model = model, .totals = totals });
     }
-    std.mem.sort(ModelRow, rows.items, {}, costDescending);
+    sort_utils.sort(ModelRow, rows.items, {}, costDescending);
     return .{ .arena = arena, .models = rows.items };
 }
 
-/// Parses the budget out of a `usage-report` body: `users[0].budget`, or null
-/// when the member has no budget.
 pub fn parseBudget(gpa: Allocator, body: []const u8) ParseError!?Budget {
     if (body.len > max_body_bytes) return error.InvalidResponse;
     var arena = std.heap.ArenaAllocator.init(gpa);
@@ -327,7 +290,6 @@ fn count(value: ?std.json.Value) ParseError!u64 {
     };
 }
 
-/// A non-negative finite number, or null when absent or `null`.
 fn optionalNumber(value: ?std.json.Value) ParseError!?f64 {
     const v = value orelse return null;
     if (v == .null) return null;
@@ -344,14 +306,11 @@ fn money(value: std.json.Value) ParseError!f64 {
     return f;
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-
 const testing = std.testing;
 
 test "paths pick the filter for how fx is signed in" {
     var buf: [256]u8 = undefined;
-    const day = utcDay(1_791_676_800_000); // 2026-10-11
+    const day = utcDay(1_791_676_800_000);
     try testing.expectEqualStrings(
         "/v1/report?start_date=2026-10-05&end_date=2026-10-10&group_by=model&metered_scope=user",
         try reportPath(&buf, .member, day - 6, day - 1),
@@ -365,6 +324,60 @@ test "paths pick the filter for how fx is signed in" {
         try budgetPath(&buf, "team_1", day),
     );
     try testing.expectError(error.NotAiGateway, reportPath(&buf, .codex, day, day));
+}
+
+test "paths refuse a day past the year 9999 instead of panicking" {
+    var buf: [256]u8 = undefined;
+    const last_day = 2_932_896;
+    try testing.expectEqualStrings(
+        "/ai-gateway/usage-report?teamId=team_1&scope=user&start=9999-12-31&end=9999-12-31",
+        try budgetPath(&buf, "team_1", last_day),
+    );
+    for ([_]i64{ last_day + 1, std.math.maxInt(i64) }) |day| {
+        try testing.expectError(error.YearOutOfRange, reportPath(&buf, .member, last_day, day));
+        try testing.expectError(error.YearOutOfRange, budgetPath(&buf, "team_1", day));
+    }
+    try testing.expectError(error.YearOutOfRange, reportPath(&buf, .member, last_day + 1, last_day));
+    try testing.expectEqualStrings(
+        "/ai-gateway/usage-report?teamId=team_1&scope=user&start=1970-01-01&end=1970-01-01",
+        try budgetPath(&buf, "team_1", -1),
+    );
+    try testing.expectEqualStrings(
+        "/ai-gateway/usage-report?teamId=team_1&scope=user&start=1970-01-01&end=1970-01-01",
+        try budgetPath(&buf, "team_1", std.math.minInt(i64)),
+    );
+}
+
+test "monthDay clamps a day outside the years 1970 to 9999 instead of panicking" {
+    try testing.expectEqual(MonthDay{ .year = 9999, .month = 12, .day = 31 }, monthDay(std.math.maxInt(i64)));
+    try testing.expectEqual(MonthDay{ .year = 1970, .month = 1, .day = 1 }, monthDay(std.math.minInt(i64)));
+}
+
+test "nextMonthStart after December 9999 is 10000-01-01 and returns" {
+    try testing.expectEqual(@as(i64, 2_932_897), nextMonthStart(2_932_896));
+}
+
+fn modelRowBody(alloc: Allocator, name_len: usize) ![]u8 {
+    const name = try alloc.alloc(u8, name_len);
+    defer alloc.free(name);
+    @memset(name, 'm');
+    return alloc.print("{{\"results\":[{{\"model\":\"{s}\",\"request_count\":1,\"total_cost\":1}}]}}", .{name});
+}
+
+test "usage report keeps a model name of 300 and 1024 bytes" {
+    inline for (.{ 300, 1024 }) |len| {
+        const body = try modelRowBody(testing.allocator, len);
+        defer testing.allocator.free(body);
+        var rows = try parseModelRows(testing.allocator, body);
+        defer rows.deinit();
+        try testing.expectEqual(@as(usize, len), rows.models[0].model.len);
+    }
+}
+
+test "usage report refuses a model name of 1025 bytes" {
+    const body = try modelRowBody(testing.allocator, 1025);
+    defer testing.allocator.free(body);
+    try testing.expectError(error.InvalidResponse, parseModelRows(testing.allocator, body));
 }
 
 test "model rows parse, merge duplicates and sort by cost" {
@@ -386,7 +399,6 @@ test "model rows parse, merge duplicates and sort by cost" {
     try testing.expectApproxEqAbs(@as(f64, 2.0), luna.total_cost, 1e-9);
     try testing.expectEqual(@as(u64, 37), luna.totalTokens());
     try testing.expectEqual(@as(u64, 5), luna.reasoning_tokens);
-    // 12.5% of 1484 requests hit the cache; the 1-request row reported none.
     try testing.expectApproxEqAbs(@as(f64, 12.5 * 1484.0 / 1485.0), luna.cacheHitPct().?, 1e-9);
     try testing.expect(luna.p90TtftMs() == null);
 }
@@ -412,7 +424,7 @@ test "perf percentages merge by request count; p90s by request weight" {
 }
 
 test "months start on the 1st and budgets reset on the next 1st" {
-    const oct_11 = utcDay(1_791_676_800_000); // 2026-10-11
+    const oct_11 = utcDay(1_791_676_800_000);
     const oct_1 = monthStart(oct_11);
     try testing.expectEqual(MonthDay{ .year = 2026, .month = 10, .day = 1 }, monthDay(oct_1));
     try testing.expectEqual(oct_1, monthStart(oct_1));
@@ -434,7 +446,6 @@ test "malformed reports are rejected instead of shown" {
         "{\"results\":[{\"model\":\"m\",\"total_cost\":-1}]}",
         "{\"results\":[{\"model\":\"m\",\"total_cost\":1,\"input_tokens\":-3}]}",
         "{\"results\":[{\"model\":\"\",\"total_cost\":1}]}",
-        // Finite numbers whose product or sum is not: the cache would refuse them.
         "{\"results\":[{\"model\":\"m\",\"request_count\":100000000000000000,\"total_cost\":1,\"p90_ttft_ms\":1e300}]}",
         "{\"results\":[{\"model\":\"m\",\"total_cost\":1.7e308},{\"model\":\"m\",\"total_cost\":1.7e308}]}",
     };

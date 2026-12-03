@@ -11,11 +11,7 @@ const Allocator = std.mem.Allocator;
 pub const FrameCell = struct {
     codepoint: u21,
     width: u8,
-    /// If non-zero, the id is owned by this FrameSurface's combining
-    /// suffix pool, not by a temporary source grid.
     combining_suffix_id: u32 = 0,
-    /// If `style.hyperlink_id != 0`, the id is owned by this
-    /// FrameSurface's hyperlink pool, not by a temporary source grid.
     style: vt_emulator.Style,
     owner: paint_plan.CellOwner,
 };
@@ -240,9 +236,6 @@ pub const FrameSurface = struct {
         self.cells[idx] = cell;
     }
 
-    /// Feeds ANSI bytes through a temporary VT grid, checks for overflow
-    /// before copying cells, then remaps grid-local hyperlink IDs into
-    /// this surface's hyperlink pool.
     pub fn writeAnsiBand(
         self: *FrameSurface,
         start_row: u16,
@@ -254,8 +247,6 @@ pub const FrameSurface = struct {
         return self.writeAnsiBandWithAutowrap(start_row, max_rows, bytes, owner, policy, true);
     }
 
-    /// Feed ANSI bytes with DECAWM disabled. Footer rows are painted as
-    /// terminal lines, and fx keeps autowrap disabled session-wide.
     pub fn writeAnsiBandNoWrap(
         self: *FrameSurface,
         start_row: u16,
@@ -345,8 +336,6 @@ pub const FrameSurface = struct {
         return target;
     }
 
-    /// Removes fx-owned color, emphasis, and hyperlink presentation while
-    /// preserving glyphs, geometry, ownership, and shell-owned cells.
     pub fn neutralizeFxOwnedPresentation(self: *FrameSurface) void {
         for (self.cells) |*cell| {
             if (cell.owner == .preserved_shell) continue;

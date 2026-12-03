@@ -1,19 +1,18 @@
 const std = @import("std");
 const stream_provider = @import("../agent/stream_provider.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
+const testing_allocator = @import("../shared/testing_allocator.zig");
 const tool_dispatch = @import("tool_dispatch.zig");
 const tool_set = @import("tool_set.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const max_tools: usize = 64;
 pub const max_name_bytes: usize = 64;
 pub const max_description_bytes: usize = 64 * 1024;
 pub const max_schema_bytes: usize = 64 * 1024;
 
 pub const ParseError = Allocator.Error || error{
-    TooManyHostTools,
     InvalidHostTool,
     InvalidHostToolName,
     DuplicateHostToolName,
@@ -40,7 +39,6 @@ pub const Runtime = struct {
     ) ParseError!Runtime {
         const tools_value = value orelse return .{};
         if (tools_value != .array) return error.InvalidHostTool;
-        if (tools_value.array.items.len > max_tools) return error.TooManyHostTools;
         if (tools_value.array.items.len == 0) return .{};
 
         var dynamic_count: usize = 0;
@@ -88,16 +86,10 @@ pub const Runtime = struct {
 
             const description_value = entry.object.get("description") orelse return error.InvalidHostTool;
             const schema_value = entry.object.get("inputSchema") orelse return error.InvalidHostTool;
-            // A tool whose calls are safe to run twice says so. Its calls may
-            // run again after a crash, and only its calls run beside others
-            // unless it declares otherwise.
             const idempotent = if (entry.object.get("idempotent")) |value_| switch (value_) {
                 .bool => |declared| declared,
                 else => return error.InvalidHostTool,
             } else false;
-            // A tool that writes is a fence: earlier calls finish before it
-            // starts, and later calls wait for it. A tool that does not say
-            // writes unless it is idempotent.
             const writes = if (entry.object.get("writes")) |value_| switch (value_) {
                 .bool => |declared| declared,
                 else => return error.InvalidHostTool,
@@ -111,7 +103,7 @@ pub const Runtime = struct {
             const description = try alloc.dupe(u8, description_value.string);
             var schema_out: std.Io.Writer.Allocating = .init(alloc);
             defer schema_out.deinit();
-            std.json.Stringify.value(schema_value, .{}, &schema_out.writer) catch
+            text_utils.writeJsonCompact(schema_value, &schema_out.writer) catch
                 return error.OutOfMemory;
             if (schema_out.written().len > max_schema_bytes) {
                 return error.HostToolSchemaTooLarge;
@@ -122,7 +114,10 @@ pub const Runtime = struct {
                 alloc,
                 schema_json,
                 .{},
-            ) catch return error.InvalidHostTool;
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidHostTool,
+            };
 
             order[index] = name;
             dynamic_tools[dynamic_index] = .{
@@ -176,8 +171,6 @@ pub const Runtime = struct {
     }
 };
 
-/// Retains a provider tool's model and Gateway contracts without linking its
-/// unreachable local executor into minimal libfx builds.
 pub fn providerProjection(tool: tool_dispatch.Tool) tool_dispatch.Tool {
     std.debug.assert(tool.provider_executed);
     std.debug.assert(tool.write_provider_advertisement_fn != null);
@@ -213,8 +206,10 @@ fn decode(
     ctx: tool_dispatch.DispatchContext,
     arguments_json: []const u8,
 ) tool_dispatch.DispatchError!tool_dispatch.DecodeResult {
-    const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, arguments_json, .{}) catch
-        return error.InvalidToolArguments;
+    const parsed = std.json.parseFromSlice(std.json.Value, ctx.scratch_allocator, arguments_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidToolArguments,
+    };
     defer parsed.deinit();
     if (parsed.value != .object) return error.InvalidToolArguments;
 
@@ -409,4 +404,43 @@ test "host tool runtime rejects duplicate and invalid names" {
             Runtime.init(alloc, parsed.value),
         );
     }
+}
+
+test "a host tool's decode returns OutOfMemory when the parse runs out of memory, and InvalidToolArguments only for bad JSON" {
+    var failing: std.testing.FailingAllocator = .init(testing_allocator.no_resize, .{ .fail_index = 0 });
+    try std.testing.expectError(
+        error.OutOfMemory,
+        decode(.{ .allocator = std.testing.allocator, .scratch_allocator = failing.allocator() }, "{\"note\":\"x\"}"),
+    );
+    try std.testing.expect(failing.has_induced_failure);
+
+    const scratch: tool_dispatch.DispatchContext = .{ .allocator = std.testing.allocator, .scratch_allocator = std.testing.allocator };
+    try std.testing.expectError(error.InvalidToolArguments, decode(scratch, "{\"note\":"));
+    try std.testing.expectError(error.InvalidToolArguments, decode(scratch, "[1]"));
+}
+
+test "a host tool's decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
+    const arguments_json = "{\"note\":\"" ++ text_utils.repeat("a line\\n", 4096) ++ "\"}";
+    var turn: testing_allocator.TurnArena = .init();
+    defer turn.deinit();
+    const input = switch (try decode(.{ .allocator = turn.allocator(), .scratch_allocator = std.testing.allocator }, arguments_json)) {
+        .input => |value| value.as(RawInput),
+        .failure => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqualStrings(arguments_json, input.json);
+    try std.testing.expect(turn.requested_bytes < input.json.len + 4096);
+}
+
+fn initRuntimeFromTools(alloc: Allocator, tools: std.json.Value) !void {
+    var runtime = try Runtime.init(alloc, tools);
+    runtime.deinit();
+}
+
+test "FXC-2206: a host tool's schema parse returns OutOfMemory at every allocation" {
+    const json =
+        \\[{"name":"lookup","description":"find a row","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}}}]
+    ;
+    const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, json, .{});
+    defer parsed.deinit();
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, initRuntimeFromTools, .{parsed.value});
 }

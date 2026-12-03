@@ -25,8 +25,6 @@ pub const SelectionEdge = enum {
     end,
 };
 
-/// Owns the composer text allocation and its layout-independent edit state.
-/// Call `deinit` with the allocator used by fallible edit methods.
 pub const State = struct {
     input: std.ArrayList(u8) = .empty,
     cursor: usize = 0,
@@ -51,7 +49,6 @@ pub const State = struct {
         self.selection_anchor = null;
     }
 
-    /// Exchanges owned text storage with `other` and resets transient edit state.
     pub fn swapInput(self: *State, other: *std.ArrayList(u8)) void {
         std.mem.swap(std.ArrayList(u8), &self.input, other);
         self.cursor = self.input.items.len;

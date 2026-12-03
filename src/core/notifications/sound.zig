@@ -6,29 +6,20 @@ const io_mod = @import("../shared/io.zig");
 
 const macos_player_path = "/usr/bin/afplay";
 
-// Sound defaults on only where a real audio player exists (macOS). Elsewhere
-// the fallback is the terminal bell, so notifications stay opt-in.
 pub const default_enabled: bool = builtin.target.os.tag == .macos;
 
-// One-shot notifications still construct Player directly. Keep these aliases
-// until that path moves behind its own provider boundary.
 pub const Cue = notification_contract.Cue;
 pub const Kind = notification_contract.Kind;
 
-// Chimes derived from cuelume's MIT-licensed recipes by Daniel Belyi, rendered
-// at 48kHz and encoded as AAC. `click` has no recipe to re-render from, so it
-// stays the original IMA4 CAF.
 fn embeddedChime(cue: Cue) []const u8 {
     return switch (cue) {
-        .click => @embedFile("click.caf"),
-        inline else => |named_cue| @embedFile(@tagName(named_cue) ++ ".m4a"),
+        inline else => |named_cue| @embedFile(@tagName(named_cue) ++ ".caf"),
     };
 }
 
 fn materializedName(cue: Cue) []const u8 {
     return switch (cue) {
-        .click => "fx-click.caf",
-        inline else => |named_cue| "fx-" ++ @tagName(named_cue) ++ ".m4a",
+        inline else => |named_cue| "fx-" ++ @tagName(named_cue) ++ ".caf",
     };
 }
 
@@ -36,7 +27,6 @@ var sound_path_mutex: std.Io.Mutex = .init;
 var materialized_paths: [std.enums.values(Cue).len]?[]const u8 = @splat(null);
 var sound_path_bufs: [std.enums.values(Cue).len][std.Io.Dir.max_path_bytes]u8 = undefined;
 
-// Materialize lazily to protect startup latency. Atomic replacement avoids following symlinks.
 fn ensureCueSoundPath(cue: Cue) ?[]const u8 {
     const idx = @backingInt(cue);
     sound_path_mutex.lockUncancelable(io_mod.getIo());
@@ -80,10 +70,10 @@ fn cueFileMatches(path: []const u8, expected: []const u8) bool {
     var offset: usize = 0;
     while (true) {
         const read_len = reader.interface.readSliceShort(&chunk) catch return false;
-        if (read_len == 0) return offset == expected.len;
         if (read_len > expected.len - offset) return false;
         if (!std.mem.eql(u8, chunk[0..read_len], expected[offset .. offset + read_len])) return false;
         offset += read_len;
+        if (read_len < chunk.len) return offset == expected.len;
     }
 }
 
@@ -164,8 +154,6 @@ pub const Player = struct {
         }
     }
 
-    // Attention notifications always include a terminal BEL so multiplexers
-    // can mark the pane, even when macOS also plays the configured chime.
     pub fn playAttention(self: *Player, cue: Cue) void {
         self.emitBell();
         if (self.dependencies.platform == .macos) {
@@ -413,6 +401,29 @@ test "cue cache match verifies content, not only size" {
     try std.testing.expect(!cueFileMatches(cue_path, "sound"));
     try writeCueFile(cue_path, "sound");
     try std.testing.expect(cueFileMatches(cue_path, "sound"));
+}
+
+test "FXC-2597: cue file match reads each chunk edge exactly" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const cue_path = try std.Io.Dir.path.join(alloc, &.{ root, "cue.wav" });
+    defer alloc.free(cue_path);
+
+    const sizes = [_]usize{ 0, 4095, 4096, 4097 };
+    for (sizes) |size| {
+        const expected = try alloc.alloc(u8, size);
+        defer alloc.free(expected);
+        @memset(expected, 'a');
+        try writeCueFile(cue_path, expected);
+        try std.testing.expect(cueFileMatches(cue_path, expected));
+        if (size > 0) {
+            expected[size - 1] = 'b';
+            try std.testing.expect(!cueFileMatches(cue_path, expected));
+        }
+    }
 }
 
 test "macOS sound plays the materialized chime and reaps the child" {

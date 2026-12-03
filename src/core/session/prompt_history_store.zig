@@ -3,6 +3,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const session_codec = @import("session_codec.zig");
+const testing_fifo = @import("../shared/testing_fifo.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -61,11 +62,11 @@ pub const Store = struct {
 
     pub fn initFromHome(alloc: Allocator, home_path: []const u8) !Store {
         const zio = io_mod.getIo();
-        var home = try std.Io.Dir.openDirAbsolute(zio, home_path, .{ .iterate = true });
+        var home = try std.Io.Dir.openDirAbsolute(zio, profile_paths.rootParent(home_path), .{ .iterate = true });
         defer home.close(zio);
 
         var durable_home: ?io_mod.VerifiedDir = null;
-        if (home.openDir(zio, profile_paths.root_dir_name, .{
+        if (home.openDir(zio, profile_paths.rootName(), .{
             .iterate = true,
             .follow_symlinks = false,
         })) |dir| {
@@ -221,12 +222,12 @@ pub const Store = struct {
             if (self.fail_layout_creation) return error.DurableLayoutFailed;
             const zio = io_mod.getIo();
             var home = io_mod.VerifiedDir{
-                .dir = std.Io.Dir.openDirAbsolute(zio, self.home_path, .{
+                .dir = std.Io.Dir.openDirAbsolute(zio, profile_paths.rootParent(self.home_path), .{
                     .iterate = true,
                 }) catch return error.DurableLayoutFailed,
             };
             defer home.close();
-            self.durable_home = io_mod.openOrCreateVerifiedPrivateDir(&home, profile_paths.root_dir_name) catch |err| switch (err) {
+            self.durable_home = io_mod.openOrCreateVerifiedPrivateDir(&home, profile_paths.rootName()) catch |err| switch (err) {
                 error.PrivateStatePermissionsUnsupported, error.DurablePathUnsafe => return err,
                 else => return error.DurableLayoutFailed,
             };
@@ -260,12 +261,12 @@ pub const Store = struct {
         if (self.durable_home == null) return null;
         const zio = io_mod.getIo();
         var created = false;
-        var file = self.durable_home.?.dir.openFile(zio, history_file, .{
-            .mode = if (writable) .read_write else .read_only,
+        var file = (if (writable) self.durable_home.?.dir.openFile(zio, history_file, .{
+            .mode = .read_write,
             .allow_directory = false,
             .follow_symlinks = false,
             .resolve_beneath = true,
-        }) catch |err| switch (err) {
+        }) else io_mod.openExistingReadOnlyRegularFile(self.durable_home.?.dir, history_file, .no_follow)) catch |err| switch (err) {
             error.FileNotFound => create: {
                 if (!create) return null;
                 const new_file = self.durable_home.?.dir.createFile(zio, history_file, .{
@@ -590,7 +591,7 @@ fn serializeRecord(
     try out.writer.writeAll("{\"schema_version\":1,\"timestamp_ms\":");
     try out.writer.print("{d}", .{timestamp_ms});
     try out.writer.writeAll(",\"workspace_root\":");
-    try std.json.Stringify.value(workspace_root, .{}, &out.writer);
+    try text_utils.writeJsonCompact(workspace_root, &out.writer);
     try out.writer.writeAll(",\"text\":");
     try session_codec.writeDurableBytes(&out.writer, text);
     try out.writer.writeAll("}\n");
@@ -602,7 +603,7 @@ fn parseRecord(alloc: Allocator, line: []const u8) !ParsedRecord {
         std.json.Value,
         alloc,
         line,
-        .{ .allocate = .alloc_always },
+        .{ .allocate = .alloc_if_needed },
     );
     defer parsed.deinit();
     if (parsed.value != .object or parsed.value.object.count() != 4) {
@@ -662,6 +663,7 @@ fn processCompleteLine(
     entries: *std.ArrayList(LoadedPromptHistoryEntry),
 ) !void {
     if (line.len + 1 > max_record_bytes) return;
+    if (!mayBelongToWorkspace(line, workspace_root)) return;
     var record = parseRecord(alloc, line) catch |err| {
         debug_trace.logf(
             "prompt_history",
@@ -680,6 +682,22 @@ fn processCompleteLine(
         alloc.free(text);
         return err;
     };
+}
+
+fn mayBelongToWorkspace(line: []const u8, workspace_root: []const u8) bool {
+    const key = "\"workspace_root\":\"";
+    var found = false;
+    var i: usize = 0;
+    while (std.mem.findScalarPos(u8, line, i, '"')) |quote| {
+        i = quote + 1;
+        if (!std.mem.startsWith(u8, line[quote..], key)) continue;
+        found = true;
+        const start = quote + key.len;
+        const end = std.mem.findAnyPos(u8, line, start, "\"\\") orelse return true;
+        if (line[end] == '\\' or std.mem.eql(u8, line[start..end], workspace_root)) return true;
+        i = end + 1;
+    }
+    return !found;
 }
 
 fn repairIncompleteTail(file: std.Io.File) !void {
@@ -949,6 +967,49 @@ test "reverse load filters workspace bounds results and preserves chronology" {
     defer freeLoadedEntries(alloc, other);
     try std.testing.expectEqual(@as(usize, 1), other.len);
     try std.testing.expectEqualStrings("other", other[0].text);
+}
+
+test "the workspace prefilter skips only lines that can't be the workspace's" {
+    const root = "/tmp/workspace-a";
+    try std.testing.expect(mayBelongToWorkspace("{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/tmp/workspace-a\",\"text\":\"x\"}", root));
+    try std.testing.expect(!mayBelongToWorkspace("{\"schema_version\":1,\"timestamp_ms\":1,\"workspace_root\":\"/tmp/workspace-b\",\"text\":\"x\"}", root));
+    try std.testing.expect(!mayBelongToWorkspace("{\"workspace_root\":\"/tmp/workspace\",\"text\":\"x\"}", root));
+    try std.testing.expect(!mayBelongToWorkspace("{\"workspace_root\":\"/tmp/workspace-a/sub\",\"text\":\"x\"}", root));
+    try std.testing.expect(!mayBelongToWorkspace("{\"workspace_root\":\"/tmp/workspace-b\",\"text\":\"\\\"workspace_root\\\":\\\"/tmp/workspace-a\\\"\"}", root));
+    try std.testing.expect(mayBelongToWorkspace("{\"workspace_root\":\"\\/tmp\\/workspace-a\"}", root));
+    try std.testing.expect(mayBelongToWorkspace("{\"workspace_root\" : \"/tmp/workspace-b\"}", root));
+    try std.testing.expect(mayBelongToWorkspace("{\"workspace_root\":\"/tmp/workspace-b\",\"workspace_root\":\"/tmp/workspace-a\"}", root));
+    try std.testing.expect(mayBelongToWorkspace("{\"workspace_root\":\"/tmp/workspace-a", root));
+    try std.testing.expect(mayBelongToWorkspace("{malformed}", root));
+}
+
+test "reverse load keeps a record whose workspace is written with escapes or spaces" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    const plain = try fixtureLine(alloc, 1, "/tmp/workspace-a", "plain");
+    defer alloc.free(plain);
+    const escaped = try fixtureLine(alloc, 2, "\\/tmp\\/workspace-a", "escaped");
+    defer alloc.free(escaped);
+    const other = try fixtureLine(alloc, 3, "/tmp/workspace-b", "other");
+    defer alloc.free(other);
+    const bytes = try std.mem.concat(alloc, u8, &.{
+        plain,
+        escaped,
+        "{\"schema_version\":1, \"timestamp_ms\":4, \"workspace_root\" : \"/tmp/workspace-a\", \"text\":\"spaced\"}\n",
+        other,
+    });
+    defer alloc.free(bytes);
+    try writeFixture(home, bytes);
+
+    var store = try Store.initFromHome(alloc, home);
+    defer store.deinit(alloc);
+    const entries = try store.loadRecentForWorkspace(alloc, "/tmp/workspace-a", 100);
+    defer freeLoadedEntries(alloc, entries);
+    try expectTexts(entries, &.{ "plain", "escaped", "spaced" });
 }
 
 test "reverse load scans beyond one mebibyte of newer interleaved workspace records" {
@@ -1397,6 +1458,33 @@ test "first append creates only private prompt history layout and reports layout
         error.DurableLayoutFailed,
         sync_failed.append(alloc, 1, "/tmp/workspace", "nope"),
     );
+}
+
+test "FXC-2736: a FIFO history file fails a read-only load at once, and the load never waits for a writer" {
+    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    const fx_dir = try profile_paths.rootDir(alloc, home);
+    defer alloc.free(fx_dir);
+    try io_mod.makeDirRecursive(fx_dir);
+    const history = try profile_paths.promptHistoryPath(alloc, home);
+    defer alloc.free(history);
+    const history_z = try alloc.dupeSentinel(u8, history, 0);
+    defer alloc.free(history_z);
+    try testing_fifo.makeFifo(history_z.ptr);
+
+    var guard: testing_fifo.WriterGuard = .{};
+    try guard.start(history_z.ptr);
+    defer guard.finish();
+
+    var store = try Store.initFromHome(alloc, home);
+    defer store.deinit(alloc);
+    const loaded = store.loadRecentForWorkspace(alloc, "/tmp/workspace", 100);
+    if (guard.fired.load(.seq_cst)) return error.FifoOpenBlocked;
+    try std.testing.expectError(error.DurablePathUnsafe, loaded);
 }
 
 test "symlinked durable home is rejected before prompt history reads or writes" {
